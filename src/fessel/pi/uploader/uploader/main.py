@@ -32,7 +32,14 @@ import threading
 import time
 
 from fessel_schemas import UploadGate
-from fessel_shared import ConfigReloader, MqttClient, Storage, load_component_config, topics
+from fessel_shared import (
+  ConfigReloader,
+  MqttClient,
+  Storage,
+  configure_logging,
+  load_component_config,
+  topics,
+)
 
 from .core import DEFAULT_BACKOFF_S, Uploader
 from .ingest import build_ingest_client
@@ -220,10 +227,7 @@ class UploaderApp:
 
 
 def main() -> None:
-  logging.basicConfig(
-    level=logging.INFO,
-    format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-  )
+  configure_logging()
   config = load_component_config(CONFIG_PATH, "uploader")
   UploaderApp(config).run()
 

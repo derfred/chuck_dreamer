@@ -191,10 +191,16 @@ function Td({ children }: { children: React.ReactNode }) {
   return <td style={{ padding: "4px 12px 4px 0", fontFamily: "monospace" }}>{children}</td>;
 }
 
-function fmtTime(iso: string | null): string {
+export function fmtTime(iso: string | null): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+  if (Number.isNaN(d.getTime())) return iso;
+  // DD.MM.YYYY HH:MM:SS in local time, whatever the browser locale.
+  const p = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  );
 }
 
 function fmtDuration(seconds: number | null): string {

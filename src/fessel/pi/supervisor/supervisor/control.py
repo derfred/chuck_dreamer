@@ -179,9 +179,11 @@ class ControlPlane:
   @staticmethod
   def validate_config(cfg: dict) -> None:
     """Reject a control config whose reloadable tunables are malformed. Raises
-    so the reloader keeps the running config. Restart-only keys (the plug
-    list, wiz.driver, jetson.base_url) are NOT validated here — they are
-    not applied on reload, so a change to them is inert until restart."""
+    so the reloader keeps the running config. The plug list is validated as a
+    whole (the same checks as at startup), so a reload never accepts a list
+    the next restart would refuse; its restart-only parts (which plugs exist,
+    their address, driver, label, auto-off) are still not applied on reload,
+    nor is jetson.base_url."""
     control = cfg.get("control", {})
     refresh = control.get("refresh", {})
     for key in ("jetson_s", "plug_s"):
@@ -189,24 +191,22 @@ class ControlPlane:
         isinstance(refresh[key], (int, float)) and refresh[key] > 0
       ):
         raise ValueError(f"control.refresh.{key} must be a positive number")
-    wiz = control.get("wiz", {})
-    if "retries" in wiz and not (isinstance(wiz["retries"], int) and wiz["retries"] >= 1):
-      raise ValueError("control.wiz.retries must be an int >= 1")
-    if "retry_delay_s" in wiz and not (
-      isinstance(wiz["retry_delay_s"], (int, float)) and wiz["retry_delay_s"] >= 0
-    ):
-      raise ValueError("control.wiz.retry_delay_s must be a non-negative number")
+    _reject_legacy_wiz(control)
+    _plug_entries(control.get("plugs"))
 
   def apply_config(self, cfg: dict) -> None:
     """Apply the hot-reloadable control tunables (§2.13 conservative scope):
-    the background-refresh intervals and the WiZ send-and-verify retry policy.
+    the background-refresh intervals and each plug's send-and-verify retry
+    policy (`retries` / `retry_delay_s` on its `control.plugs` entry, matched
+    by name).
 
-    NOT reloaded (restart-only, deliberately): the plug list (`control.plugs`:
-    which devices exist, their addresses, labels and auto-off durations), the
-    WiZ driver, and the Jetson base_url — re-binding an actuator or a control
-    endpoint at runtime is a footgun, so a change to those is inert until a
-    restart. The Jetson client
-    is also left as-is (rebuilding it is in the next scope tier, not this one)."""
+    NOT reloaded (restart-only, deliberately): which plugs exist and each
+    plug's address, driver, label and auto-off duration, and the Jetson
+    base_url — re-binding an actuator or a control endpoint at runtime is a
+    footgun, so a change to those is inert until a restart. A plug added to
+    the list is ignored until then; one removed from it keeps its current
+    retry policy. The Jetson client is also left as-is (rebuilding it is in
+    the next scope tier, not this one)."""
     control = cfg.get("control", {})
     refresh = control.get("refresh", {})
     with self._lock:
@@ -214,12 +214,10 @@ class ControlPlane:
         self._jetson_refresh_s = float(refresh["jetson_s"])
       if "plug_s" in refresh:
         self._plug_refresh_s = float(refresh["plug_s"])
-    wiz = control.get("wiz", {})
-    if "retries" in wiz or "retry_delay_s" in wiz:
-      retries = int(wiz.get("retries", 3))
-      delay = float(wiz.get("retry_delay_s", 0.2))
-      for plug in self._plugs.values():
-        plug.set_retry_policy(retries, delay)
+    for entry in _plug_entries(control.get("plugs")):
+      plug = self._plugs.get(entry["name"])
+      if plug is not None:
+        plug.set_retry_policy(*_retry_policy(entry))
 
   # --- read path -------------------------------------------------------------
 
@@ -419,10 +417,9 @@ def build_control_plane(config: dict, publish: PublishFn) -> ControlPlane:
           label: Room light         # dashboard display name (default: name)
           address: 192.168.1.60
           auto_off_after_s: 7200    # optional; omit for no auto-off
-      wiz:
-        driver: pywizlight          # 'pywizlight' (prod) | 'fake' (integration)
-        retries: 3
-        retry_delay_s: 0.2
+          driver: wiz               # optional; 'wiz' (prod, the default) | 'fake' (integration)
+          retries: 3                # optional send-and-verify attempts (default 3)
+          retry_delay_s: 0.2        # optional pause between attempts (default 0.2)
       jetson:
         base_url: http://192.168.1.40:8080
         timeout_s: 3.0
@@ -431,27 +428,27 @@ def build_control_plane(config: dict, publish: PublishFn) -> ControlPlane:
         jetson_s: 5.0
         plug_s: 10.0
 
-  Plug controllers are built via the pywizlight driver (real device) by
-  default. The integration harness sets `wiz.driver: fake` for an in-memory
-  bulb, and a plug may carry `mode: drop` to make it always fail verify (the
-  failure-path assertion); the fake driver needs no address. A malformed plug
-  entry raises ValueError: the plug list is restart-only, so failing loud at
-  startup beats silently dropping a plug.
+  Every plug setting lives on its own entry; there is no shared block (the
+  old `control.wiz` is rejected). Each plug is built with the wiz driver
+  (real device, UDP) by default. The integration harness sets `driver: fake`
+  for an in-memory bulb, and a fake plug may carry `mode: drop` to make it
+  always fail verify (the failure-path assertion); the fake driver needs no
+  address. A malformed plug entry raises ValueError: the plug list is
+  restart-only, so failing loud at startup beats silently dropping a plug.
   """
   from .wiz import PlugConfig, build_controller
 
   cc = config.get("control", {})
-  wiz_cfg = cc.get("wiz", {})
-  driver = wiz_cfg.get("driver", "pywizlight")
-  retries = int(wiz_cfg.get("retries", 3))
-  retry_delay = float(wiz_cfg.get("retry_delay_s", 0.2))
+  _reject_legacy_wiz(cc)
 
   plugs: dict[str, PlugController] = {}
   for pcfg in _plug_entries(cc.get("plugs")):
     name = pcfg["name"]
+    driver = pcfg.get("driver", "wiz")
     # Real driver needs an address; the fake driver synthesises the bulb.
     if driver != "fake" and not pcfg.get("address"):
       raise ValueError(f"control.plugs: plug {name!r} has no address")
+    retries, retry_delay = _retry_policy(pcfg)
     plugs[name] = build_controller(
       PlugConfig(
         name=name,
@@ -529,4 +526,32 @@ def _plug_entries(raw: object) -> list[dict]:
       isinstance(after, (int, float)) and not isinstance(after, bool) and after > 0
     ):
       raise ValueError(f"control.plugs[{i}].auto_off_after_s must be a positive number")
+    driver = entry.get("driver", "wiz")
+    if not isinstance(driver, str):
+      raise ValueError(f"control.plugs[{i}].driver must be a string")
+    retries = entry.get("retries")
+    if retries is not None and not (
+      isinstance(retries, int) and not isinstance(retries, bool) and retries >= 1
+    ):
+      raise ValueError(f"control.plugs[{i}].retries must be an int >= 1")
+    delay = entry.get("retry_delay_s")
+    if delay is not None and not (
+      isinstance(delay, (int, float)) and not isinstance(delay, bool) and delay >= 0
+    ):
+      raise ValueError(f"control.plugs[{i}].retry_delay_s must be a non-negative number")
   return raw
+
+
+def _retry_policy(entry: dict) -> tuple[int, float]:
+  """A validated plug entry's send-and-verify policy: (retries, retry_delay_s)."""
+  return int(entry.get("retries", 3)), float(entry.get("retry_delay_s", 0.2))
+
+
+def _reject_legacy_wiz(control: dict) -> None:
+  """Fail loud on the removed shared `control.wiz` block, so a stale
+  /etc/fessel/fessel.yaml is not silently run with default retry settings."""
+  if "wiz" in control:
+    raise ValueError(
+      "control.wiz is no longer supported: set driver, retries and retry_delay_s "
+      "on each control.plugs entry instead"
+    )

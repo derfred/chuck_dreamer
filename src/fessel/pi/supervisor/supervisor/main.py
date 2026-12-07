@@ -9,19 +9,14 @@ the single fessel.yaml (Requirements §6):
 
 from __future__ import annotations
 
-import logging
-
 import uvicorn
-from fessel_shared import load_component_config
+from fessel_shared import configure_logging, load_component_config
 
 from .app import CONFIG_PATH, create_app
 
 
 def main() -> None:
-  logging.basicConfig(
-    level=logging.INFO,
-    format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-  )
+  configure_logging()
   config = load_component_config(CONFIG_PATH, "supervisor")
   http_cfg = config.get("http", {})
   app = create_app(config)

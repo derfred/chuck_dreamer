@@ -265,42 +265,6 @@ def whip_sender_chain(*, whip_endpoint: str) -> str:
   return f'queue ! whipclientsink name={WHIP_SINK_NAME} signaller::whip-endpoint="{whip_endpoint}"'
 
 
-def recording_branch_chain(
-  *,
-  mode: ModeTriplet,
-  recording_dir: str,
-  bitrate_bps: int,
-  segment_seconds: int,
-  hls_name: str = RECORDING_HLS_NAME,
-  segment_template: str = "seg-%05d.ts",
-  allow_software_encoder: bool = False,
-) -> str:
-  """A SOURCELESS finite-HLS branch (playlist-length=0, max-files=0) to be linked
-  onto a tee_v request pad at runtime. `hls_name`/`segment_template` are
-  overridable for the anomaly forward-capture, which writes into a shared dir
-  with a high segment base.
-
-  TODO(anomaly): this dynamic-add path is broken the same way explicit recording
-  was — hlssink2/splitmuxsink fails its muxer→sink link when added to a running
-  pipeline. Explicit recording was moved off it to copy-from-ring (the always-on
-  ring already segments continuously; GstRecordingPipeline copies the window).
-  The anomaly forward-capture (gst_anomaly_handle.py) still uses this dynamic-add
-  path and needs the same treatment in a follow-up; left as-is here to keep that
-  path compiling and unchanged."""
-  prof = encoder_profile(allow_software=allow_software_encoder)
-  gop = _hls_gop(mode.fps, segment_seconds)
-  encoder = _encoder_chain(prof, bitrate_bps, gop, name=hls_name + "_enc")
-  sink = (
-    f"hlssink2 name={hls_name} "
-    f"playlist-location={recording_dir}/index.m3u8 "
-    f"location={recording_dir}/{segment_template} "
-    f"target-duration={segment_seconds} "
-    f"playlist-length=0 "
-    f"max-files=0"
-  )
-  return f"queue ! {encoder} ! {sink}"
-
-
 def build_capture_launch(
   *,
   mode: ModeTriplet,
@@ -329,8 +293,8 @@ def build_capture_launch(
   at runtime (whip_sender_chain). An EXPLICIT recording is NOT a pipeline
   branch at all:
   the recording state machine copies the ring's segments for the recording
-  window out of the always-on ring (GstRecordingPipeline, mirroring the anomaly
-  forward-capture) — hlssink2 cannot be added live to a running pipeline, and a
+  window out of the always-on ring (GstRecordingPipeline; anomaly recordings
+  do the same, anomaly_recording.py) — hlssink2 cannot be added live to a running pipeline, and a
   cold-built idle hlssink2 sink would block the pipeline from prerolling.
 
   Pure string builder (no gi), so it is unit-testable; build_pipeline() turns

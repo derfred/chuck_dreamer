@@ -55,21 +55,20 @@ supervisor:
     port: 8443
   # Slice 3 control plane wired to MOCKS so the per-PR harness exercises the
   # full chain (backend -> supervisor -> actuators) without real power. NO real
-  # WiZ / Jetson is dialed: `wiz.driver: fake` uses an in-memory bulb, and
+  # WiZ / Jetson is dialed: a plug's `driver: fake` uses an in-memory bulb, and
   # `jetson` is a mock HTTP server (integration/mocks/jetson_mock.py).
   control:
-    wiz:
-      driver: fake          # in-memory FakeBulb; production uses 'pywizlight'
-      retries: 3
-      retry_delay_s: 0.05
     plugs:
       # `room-light` is the happy-path plug (switched + verified in the test),
       # with a short auto-off so the test can watch the timer fire.
       # `broken-light` is wired to always DROP commands so
       # /api/control/plugs/broken-light/off deterministically fails verify
       # -> 503 — the failure-path assertion.
-      - { name: room-light, label: Room light, mode: ok, auto_off_after_s: 6 }
-      - { name: broken-light, label: Broken light, mode: drop }
+      # driver: fake = in-memory FakeBulb; production uses 'wiz' (the default).
+      - { name: room-light, label: Room light, driver: fake, mode: ok, auto_off_after_s: 6,
+          retries: 3, retry_delay_s: 0.05 }
+      - { name: broken-light, label: Broken light, driver: fake, mode: drop,
+          retries: 3, retry_delay_s: 0.05 }
     jetson:
       base_url: http://jetson-mock:8080
       timeout_s: 3.0

@@ -1,8 +1,8 @@
 """WiZ plug control over the local LAN, send-and-verify (S3.1).
 
-This is the most safety-critical code in Slice 3. WiZ plugs are driven by
-pywizlight over **UDP** (port 38899) — an unacknowledged, best-effort
-transport. A lost power-off command leaves the actuator in the wrong state
+This is the most safety-critical code in Slice 3. WiZ plugs are driven over
+**UDP** (port 38899, JSON requests; see WizBulb) — an unacknowledged,
+best-effort transport. A lost power-off command leaves the actuator in the wrong state
 with no indication. For a safety actuator, "sent" is not "done".
 
 Every state change is therefore **send-and-verify**:
@@ -15,15 +15,16 @@ Every state change is therefore **send-and-verify**:
   5. If all attempts fail -> raise PlugError. We do NOT pretend success;
      the operator and any future safety logic must see the failure.
 
-pywizlight is async-only; the sync FastAPI handlers call `set_state` which
-drives the async work to completion in its own event loop. The actual
-pywizlight bulb is hidden behind the `Bulb` protocol so tests can substitute
+The device I/O is async; the sync FastAPI handlers call `set_state` which
+drives the async work to completion in its own event loop. The real device
+is hidden behind the `Bulb` protocol so tests can substitute
 a fake (including one that drops commands, the failure mode we must surface).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, replace
 from typing import Protocol
@@ -32,10 +33,10 @@ log = logging.getLogger(__name__)
 
 
 class Bulb(Protocol):
-  """The slice of the pywizlight `wizlight` API we depend on.
+  """What the controller needs from a device: switch it, read it back.
 
-  Kept minimal so a fake bulb (tests) and the real pywizlight bulb are
-  interchangeable. All methods are async, matching pywizlight.
+  Kept minimal so a fake bulb (tests) and the real device (WizBulb) are
+  interchangeable. All methods are async.
   """
 
   async def turn_on(self) -> None: ...
@@ -77,7 +78,7 @@ class PlugConfig:
 class PlugController:
   """Send-and-verify controller for a single WiZ plug.
 
-  The bulb factory is injected so production uses pywizlight and tests use a
+  The bulb factory is injected so production talks to the device and tests use a
   fake. `set_state(on)` is the only mutating entry point; it returns the
   verified boolean state on success and raises PlugError on failure.
   """
@@ -125,7 +126,7 @@ class PlugController:
       try:
         await self._apply(on)
         observed = await self._bulb.is_on()
-      except Exception as e:  # noqa: BLE001 — pywizlight raises a broad set (network, timeout)
+      except Exception as e:  # noqa: BLE001 — network errors, timeouts, protocol errors
         observed = None
         last_detail = f"{type(e).__name__}: {e}"
         log.warning(
@@ -168,33 +169,115 @@ class PlugController:
     return asyncio.run(self.read_state_async())
 
 
-# --- pywizlight-backed bulb --------------------------------------------------
+# --- native WiZ UDP bulb ------------------------------------------------------
+
+# WiZ devices listen for JSON-RPC-style requests on this UDP port and reply to
+# the sender's address/port.
+WIZ_PORT = 38899
+
+
+class WizProtocolError(RuntimeError):
+  """The device answered, but with an error or a reply we can't interpret."""
+
+
+async def wiz_request(
+  address: str,
+  method: str,
+  params: dict | None = None,
+  *,
+  port: int = WIZ_PORT,
+  timeout_s: float = 0.5,
+  sends: int = 3,
+) -> dict:
+  """Send one WiZ request over UDP and return the reply's `result` object.
+
+  The wire format is a single JSON datagram each way:
+    -> {"method": "getPilot", "params": {}}
+    <- {"method": "getPilot", "env": "pro", "result": {"state": true, ...}}
+  An error reply carries `error` ({"code", "message"}) instead of `result`.
+
+  UDP is lossy, so the datagram is re-sent up to `sends` times, waiting
+  `timeout_s` for a reply after each. Every request we issue is idempotent
+  (setPilot to an absolute state, getPilot), so a duplicate is harmless.
+  Raises TimeoutError when nothing answers, WizProtocolError on an error or
+  malformed reply, OSError on a network error (e.g. ICMP unreachable).
+  """
+  loop = asyncio.get_running_loop()
+  payload = json.dumps({"method": method, "params": params or {}}).encode()
+  reply: asyncio.Future[dict] = loop.create_future()
+
+  class _Protocol(asyncio.DatagramProtocol):
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+      if reply.done():
+        return
+      try:
+        msg = json.loads(data)
+      except ValueError:
+        return  # not a WiZ reply; keep waiting
+      # Match on method so a late reply to some other request can't be
+      # mistaken for ours.
+      if isinstance(msg, dict) and msg.get("method") == method:
+        reply.set_result(msg)
+
+    def error_received(self, exc: Exception) -> None:
+      if not reply.done():
+        reply.set_exception(exc)
+
+  # A fresh connected socket per request: the remote_addr filter drops
+  # datagrams from other hosts, and no stale reply from an earlier request
+  # (or an earlier event loop — the sync wrappers use asyncio.run) can leak in.
+  transport, _ = await loop.create_datagram_endpoint(_Protocol, remote_addr=(address, port))
+  try:
+    for _ in range(max(1, sends)):
+      transport.sendto(payload)
+      try:
+        msg = await asyncio.wait_for(asyncio.shield(reply), timeout_s)
+        break
+      except TimeoutError:
+        continue
+    else:
+      raise TimeoutError(f"no reply from {address}:{port} to {method} after {sends} sends")
+  finally:
+    transport.close()
+    if not reply.done():
+      reply.cancel()
+
+  if "error" in msg:
+    raise WizProtocolError(f"{method} error from {address}: {msg['error']}")
+  result = msg.get("result")
+  if not isinstance(result, dict):
+    raise WizProtocolError(f"{method} reply from {address} has no result object")
+  return result
 
 
 class WizBulb:
-  """Real pywizlight bulb. Imported lazily so the dependency is only needed at
-  runtime on the Pi (tests inject a fake and never import pywizlight)."""
+  """A real WiZ device, spoken to directly over UDP (no third-party library:
+  the three requests we need are one JSON datagram each way)."""
 
-  def __init__(self, address: str) -> None:
-    from pywizlight import wizlight
+  def __init__(
+    self, address: str, *, port: int = WIZ_PORT, timeout_s: float = 0.5, sends: int = 3
+  ) -> None:
+    self._address = address
+    self._kw = {"port": port, "timeout_s": timeout_s, "sends": sends}
 
-    self._light = wizlight(address)
+  async def _set(self, on: bool) -> None:
+    result = await wiz_request(self._address, "setPilot", {"state": on}, **self._kw)
+    if result.get("success") is False:
+      raise WizProtocolError(f"setPilot state={on} rejected by {self._address}")
 
   async def turn_on(self) -> None:
-    from pywizlight import PilotBuilder
-
-    await self._light.turn_on(PilotBuilder())
+    await self._set(True)
 
   async def turn_off(self) -> None:
-    await self._light.turn_off()
+    await self._set(False)
 
   async def is_on(self) -> bool:
-    # getPilot refreshes and returns a PilotParser; get_state() is the power
-    # boolean. Force a fresh read (don't trust a cached pilot).
-    state = await self._light.updateState()
-    if state is None:
-      raise RuntimeError("getPilot returned no state")
-    return bool(state.get_state())
+    # getPilot is a fresh read from the device every call (nothing cached).
+    result = await wiz_request(self._address, "getPilot", **self._kw)
+    state = result.get("state")
+    if not isinstance(state, bool):
+      raise WizProtocolError(f"getPilot reply from {self._address} has no boolean state")
+    return state
 
 
 # --- in-memory fake bulb (integration test only) -----------------------------
@@ -205,7 +288,7 @@ class FakeBulb:
 
   It exists so the per-PR test can exercise the full send-and-verify loop, the
   cached-state update, the retained MQTT publish, and the /state reporting
-  without a real WiZ plug or any UDP. Only the ~10-line pywizlight call
+  without a real WiZ plug or any UDP. Only the UDP exchange
   (WizBulb) is bypassed.
 
   `mode` is the load-bearing knob:
@@ -234,17 +317,20 @@ class FakeBulb:
 
 
 def build_controller(
-  cfg: PlugConfig, *, driver: str = "pywizlight", mode: str = "ok"
+  cfg: PlugConfig, *, driver: str = "wiz", mode: str = "ok"
 ) -> PlugController:
   """Factory for a PlugController.
 
   `driver` selects the backing bulb:
-    - "pywizlight" (default, production): a real WizBulb dialing cfg.address.
+    - "wiz" (default, production): a real WizBulb dialing cfg.address over
+      UDP. Any value other than "fake" selects it, so configs still saying
+      the old "pywizlight" keep working.
     - "fake" (integration test only): an in-memory FakeBulb; `mode` ("ok" |
       "drop") sets whether it honours or silently drops commands.
 
   The production path is unchanged — `fake` is opt-in via config and never
-  reached unless `supervisor.control.wiz.driver` explicitly asks for it.
+  reached unless a plug's `driver` (its `supervisor.control.plugs` entry)
+  explicitly asks for it.
   """
   if driver == "fake":
     return PlugController(cfg, FakeBulb(mode=mode))

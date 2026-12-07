@@ -4,7 +4,7 @@
 
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Recordings } from "./Recordings";
+import { Recordings, fmtTime } from "./Recordings";
 
 const LIST = [
   {
@@ -325,5 +325,13 @@ describe("delete flow", () => {
     });
     // Row still listed (not optimistically removed).
     expect(screen.getByText("uploaded")).toBeTruthy();
+  });
+});
+
+describe("fmtTime", () => {
+  it("formats as DD.MM.YYYY HH:MM:SS in local time", () => {
+    const d = new Date(2026, 0, 5, 7, 3, 9);
+    expect(fmtTime(d.toISOString())).toBe("05.01.2026 07:03:09");
+    expect(fmtTime(null)).toBe("—");
   });
 });

@@ -195,9 +195,42 @@ describe("plug switches (config-defined)", () => {
 
   it("shows each plug's state, the unverified flag and the auto-off time", async () => {
     await renderReady();
-    const at = new Date(AUTO_OFF_AT).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const at = new Date(AUTO_OFF_AT).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
     expect(screen.getByText(`On · auto-off at ${at}`)).toBeTruthy();
     expect(screen.getByText("Off (unverified)")).toBeTruthy();
+    expect(screen.queryByText("(Status unknown)")).toBeNull();
+  });
+
+  it("marks the button matching the plug's known state as pressed", async () => {
+    await renderReady();
+    const pressed = (name: string) =>
+      screen.getByRole("button", { name }).getAttribute("aria-pressed");
+    expect(pressed("Room light on")).toBe("true");
+    expect(pressed("Room light off")).toBe("false");
+    // Unverified but known still reflects the last read state.
+    expect(pressed("Desk lamp on")).toBe("false");
+    expect(pressed("Desk lamp off")).toBe("true");
+  });
+
+  it("flags an unknown plug state on its label and presses neither button", async () => {
+    const saved = STATE.plugs;
+    (STATE as { plugs: object }).plugs = {
+      "room-light": { on: null, verified: false, verified_at: null, label: "Room light" },
+    };
+    try {
+      await renderReady();
+      expect(screen.getByText("(Status unknown)")).toBeTruthy();
+      expect(screen.queryByText("Unknown")).toBeNull();
+      for (const name of ["Room light on", "Room light off"]) {
+        expect(screen.getByRole("button", { name }).getAttribute("aria-pressed")).toBe("false");
+      }
+    } finally {
+      STATE.plugs = saved;
+    }
   });
 
   it("switches a plug without a confirmation modal", async () => {

@@ -82,6 +82,24 @@ def test_push_swallows_transport_and_status_errors():
   _pusher(handler).push(b"J", age_s=1.0)  # no raise
 
 
+@requires_httpx
+def test_failures_log_once_per_outage_and_recovery_once(caplog):
+  import httpx
+
+  status = {"code": 502}
+  p = _pusher(lambda req: httpx.Response(status["code"]))
+  with caplog.at_level("INFO", logger="video.snapshot_push"):
+    for _ in range(5):
+      p.push(b"J")
+    status["code"] = 204
+    p.push(b"J")
+    p.push(b"J")
+  msgs = [r.getMessage() for r in caplog.records if r.name == "video.snapshot_push"]
+  assert len(msgs) == 2
+  assert "HTTP 502" in msgs[0]
+  assert "recovered after 5" in msgs[1]
+
+
 # --- VideoApp wiring: the age comes from the CAPTURE instant -------------------
 
 

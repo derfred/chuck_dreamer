@@ -37,6 +37,25 @@ func TestForwardPreservesArrayBodies(t *testing.T) {
 	}
 }
 
+// Passthrough relays supervisor's bytes verbatim, so object key order (the
+// config-defined plug order in /state) survives — re-encoding the decoded map
+// would sort it alphabetically.
+func TestPassthroughPreservesKeyOrder(t *testing.T) {
+	const body = `{"plugs":{"room-light":{"on":true},"broken-light":{"on":false}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	res := New(srv.URL, time.Second).Get("/state")
+	out, err := json.Marshal(res.Passthrough())
+	if err != nil || string(out) != body {
+		t.Fatalf("%s %v", out, err)
+	}
+	if _, ok := res.Body.(map[string]any); !ok {
+		t.Fatalf("Body no longer decoded: %T", res.Body)
+	}
+}
+
 func TestForwardWrapsNonJSONAndScalars(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -53,6 +72,10 @@ func TestForwardWrapsNonJSONAndScalars(t *testing.T) {
 	}
 	if body := c.Get("/scalar").Body.(map[string]any); body["value"] != float64(42) {
 		t.Fatalf("%v", body)
+	}
+	// Synthesised bodies are what Passthrough relays.
+	if out, _ := json.Marshal(c.Get("/text").Passthrough()); string(out) != `{"detail":"plain text"}` {
+		t.Fatalf("%s", out)
 	}
 }
 

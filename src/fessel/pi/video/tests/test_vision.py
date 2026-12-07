@@ -130,3 +130,48 @@ def test_config_from_dict_parses_safe_box():
   assert cfg.safe_box == SafeBox(x=100, y=60, w=440, h=240)
   assert cfg.safe_box_threshold == 0.07
   assert cfg.rest_threshold == 0.02
+
+
+def test_lighting_change_resets_background_and_does_not_trip_safe_box():
+  # Switching the room light makes nearly every pixel "foreground" for a few
+  # frames: that must not latch (or later clear) a safe-box violation.
+  va = VisionAnalyzer(
+    VisionConfig(
+      safe_box=BOX,
+      safe_box_threshold=0.05,
+      safe_box_debounce_frames=4,
+      lighting_change_threshold=0.5,
+      lighting_settle_frames=3,
+    )
+  )
+  flash = FakeMask(total=1000, fg_inside=300, fg_outside=600)  # 90% of the frame
+  results = [va.process_mask(flash) for _ in range(6)]
+  assert all(r.reset_background for r in results)
+  # The re-learning model still flags a lot outside the box while it settles.
+  relearning = FakeMask(total=1000, fg_inside=50, fg_outside=200)
+  results += [va.process_mask(relearning) for _ in range(3)]
+  results += [va.process_mask(_still()) for _ in range(10)]
+  assert [e for r in results for e in r.events] == []
+  assert not any(r.reset_background for r in results[6:])
+
+
+def test_lighting_change_does_not_clear_a_latched_violation():
+  va = VisionAnalyzer(
+    VisionConfig(safe_box=BOX, safe_box_debounce_frames=2, lighting_settle_frames=2)
+  )
+  over = FakeMask(total=1000, fg_inside=0, fg_outside=100)
+  events = [e for _ in range(2) for e in va.process_mask(over).events]
+  assert [t for t, _ in events] == [AnomalyType.safe_box_violation]
+  flash = FakeMask(total=1000, fg_inside=300, fg_outside=600)
+  for m in [flash, _still(), _still()]:  # flash + settle window
+    assert va.process_mask(m).events == []
+  # Detectors resume after the settle window, with the violation still latched.
+  assert va.process_mask(over).events == []
+  cleared = [e for _ in range(2) for e in va.process_mask(_still()).events]
+  assert [t for t, _ in cleared] == [AnomalyType.safe_box_cleared]
+
+
+def test_config_from_dict_parses_lighting_tunables():
+  cfg = vision_config_from_dict({"lighting_change_threshold": 0.7, "lighting_settle_frames": 45})
+  assert cfg.lighting_change_threshold == 0.7
+  assert cfg.lighting_settle_frames == 45

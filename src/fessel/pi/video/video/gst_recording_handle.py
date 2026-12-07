@@ -6,8 +6,8 @@ cold-built idle hlssink2 sink blocks the whole pipeline from prerolling. So
 instead of muxing a second time, we reuse the ALWAYS-ON ring: it already encodes
 + segments continuously. Recording just remembers when it started and, on stop,
 copies the ring `.ts` segments covering [start, stop] into the recording dir and
-assembles a finite VOD playlist (mirroring the anomaly forward-capture's
-copy-from-ring, anomaly_recording.py).
+assembles a finite VOD playlist (anomaly recordings are assembled the same
+way, anomaly_recording.py).
 
 The RecordingStateMachine contract is unchanged: start() eventually causes
 on_segment() (-> recording) or on_failed(); stop() eventually causes on_exited()

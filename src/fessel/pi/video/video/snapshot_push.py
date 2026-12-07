@@ -15,11 +15,16 @@ purpose — an age is measured entirely with the Pi's monotonic clock and
 resolved against the webui's wall clock on arrival, so a Pi whose wall clock is
 skewed (no NTP yet after a boot, cellular-only) can't misreport freshness.
 
-Best-effort: a failed PUT (cellular blip, webui down) is logged and dropped —
-the next tick tries again with a fresher frame, so there is nothing to retry or
+Best-effort: a failed PUT (cellular blip, webui down) is dropped — the next
+tick tries again with a fresher frame, so there is nothing to retry or
 queue (mirrors the uploader's ingest client shape, minus the retry taxonomy,
 which that module needs for recordings but a snapshot does not: a stale-by-one-
 tick miss is invisible to the operator).
+
+Logging is on state changes only: the first failure of a run is a warning,
+the following ones are silent, and the first success after them logs one
+"recovered after N failures" line. A webui outage is therefore two lines in
+the journal, not one per interval.
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ class SnapshotPusher:
     self._client = httpx.Client(
       timeout=timeout_s, verify=verify_tls, headers={"User-Agent": "fessel-video-snapshot"}
     )
+    # Consecutive failed pushes; logging happens on the 0 -> 1 and N -> 0 edges.
+    self._failures = 0
 
   def push(self, jpeg: bytes, age_s: float = 0.0) -> None:
     """PUT the frame, declaring how old it already is (seconds since capture).
@@ -50,7 +57,16 @@ class SnapshotPusher:
     try:
       resp = self._client.put(self._url, content=jpeg, headers=headers)
     except httpx.HTTPError as e:
-      log.warning("snapshot push failed: %s: %s", type(e).__name__, e)
+      self._failed(f"{type(e).__name__}: {e}")
       return
     if resp.status_code not in (200, 201, 204):
-      log.warning("snapshot push -> %d", resp.status_code)
+      self._failed(f"HTTP {resp.status_code}")
+      return
+    if self._failures:
+      log.info("snapshot push recovered after %d failed attempt(s)", self._failures)
+      self._failures = 0
+
+  def _failed(self, detail: str) -> None:
+    self._failures += 1
+    if self._failures == 1:
+      log.warning("snapshot push failed: %s (further failures are not logged until it recovers)", detail)

@@ -130,8 +130,12 @@ def test_build_controller_selects_fake_driver():
   cfg = PlugConfig(name="arm", address="fake", retries=1, retry_delay_s=0.0)
   fake = build_controller(cfg, driver="fake", mode="drop")
   assert isinstance(fake._bulb, ModuleFakeBulb)
-  # (The pywizlight branch constructs a real WizBulb -> wizlight(), which grabs
-  # an event loop and is exercised only on the Pi; not unit-tested here.)
+  # Any other driver (the default "wiz", or the legacy "pywizlight") is the
+  # real UDP device.
+  from supervisor.wiz import WizBulb
+
+  for driver in ("wiz", "pywizlight"):
+    assert isinstance(build_controller(cfg, driver=driver)._bulb, WizBulb)
 
 
 def test_build_control_plane_fake_driver_no_address_needed():
@@ -142,8 +146,16 @@ def test_build_control_plane_fake_driver_no_address_needed():
   ctl = build_control_plane(
     {
       "control": {
-        "wiz": {"driver": "fake", "retries": 1, "retry_delay_s": 0.0},
-        "plugs": [{"name": "light"}, {"name": "light-fail", "mode": "drop"}],
+        "plugs": [
+          {"name": "light", "driver": "fake", "retries": 1, "retry_delay_s": 0.0},
+          {
+            "name": "light-fail",
+            "driver": "fake",
+            "mode": "drop",
+            "retries": 1,
+            "retry_delay_s": 0.0,
+          },
+        ],
       }
     },
     lambda *a: published.append(a),
