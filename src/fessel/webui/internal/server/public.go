@@ -143,7 +143,7 @@ func (p *Public) Handler() http.Handler {
 			return
 		}
 		result := p.Supervisor.Get("/state")
-		writeJSON(w, result.StatusCode, result.Body)
+		writeJSON(w, result.StatusCode, result.Passthrough())
 	})
 
 	mux.HandleFunc("GET /api/health/pi", func(w http.ResponseWriter, r *http.Request) {
@@ -183,7 +183,7 @@ func (p *Public) Handler() http.Handler {
 			return
 		}
 		result := p.Supervisor.Get("/anomalies")
-		writeJSON(w, result.StatusCode, result.Body)
+		writeJSON(w, result.StatusCode, result.Passthrough())
 	})
 
 	// --- Monitor freeze-frame (Monitor UX: a recent still before Stream On,
@@ -295,7 +295,7 @@ func (p *Public) Handler() http.Handler {
 			return
 		}
 		result := p.Supervisor.Get("/recordings/" + r.PathValue("id") + "/upload")
-		writeJSON(w, result.StatusCode, result.Body)
+		writeJSON(w, result.StatusCode, result.Passthrough())
 	})
 
 	// (No ring-playback endpoints: the ring buffer lives on the Pi behind the
@@ -339,6 +339,14 @@ func spaFileServer(dir string) http.Handler {
 	fs := http.FileServer(http.Dir(dir))
 	index := filepath.Join(dir, "index.html")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Static assets are read-only. Without this, any write to an unrouted
+		// path (e.g. PUT /recording-ingest/... on the public listener — that
+		// route exists only on the ingest listener) would get index.html + 200.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeDetail(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
 		// Map the request path to an on-disk file. A real asset (index.html,
 		// /assets/*.js, favicon) is served as-is; anything else is a client
 		// route and gets index.html so the SPA boots and routes in the browser.
@@ -675,7 +683,7 @@ func (p *Public) forwardRecording(action, supPath string) http.HandlerFunc {
 			recID = body["recording_id"]
 		}
 		auditRecording(action, identity.User, auditOutcome(result.StatusCode), recID, t0)
-		writeJSON(w, result.StatusCode, result.Body)
+		writeJSON(w, result.StatusCode, result.Passthrough())
 	}
 }
 
@@ -763,7 +771,7 @@ func (p *Public) forwardControl(w http.ResponseWriter, r *http.Request, action, 
 	result := p.Supervisor.Post(supPath, nil)
 	auditControl(action, identity.User, auditOutcome(result.StatusCode), t0)
 	// Pass supervisor's status + body straight through to the frontend.
-	writeJSON(w, result.StatusCode, result.Body)
+	writeJSON(w, result.StatusCode, result.Passthrough())
 }
 
 // auditOutcome maps a forwarded status to an audit outcome tag: 2xx ->

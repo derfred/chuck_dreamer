@@ -27,6 +27,19 @@ const UserAgent = "fessel-webui"
 type ForwardResult struct {
 	StatusCode int
 	Body       any
+	// raw is supervisor's original bytes when they were a JSON object/array.
+	raw []byte
+}
+
+// Passthrough is the body to relay to the frontend: supervisor's original
+// JSON bytes when it sent an object/array (so key order survives — e.g. the
+// config-defined plug order in /state, which re-encoding a Go map would sort
+// alphabetically), otherwise the synthesised Body.
+func (r ForwardResult) Passthrough() any {
+	if r.raw != nil {
+		return json.RawMessage(r.raw)
+	}
+	return r.Body
 }
 
 // ProxyResult is a proxied binary response: status + body bytes + the subset
@@ -82,7 +95,12 @@ func (c *Client) forward(method, path string, jsonBody any) ForwardResult {
 	if err != nil {
 		return unreachable(err)
 	}
-	return ForwardResult{StatusCode: resp.StatusCode, Body: jsonOrText(raw)}
+	parsed, container := jsonOrText(raw)
+	res := ForwardResult{StatusCode: resp.StatusCode, Body: parsed}
+	if container {
+		res.raw = raw
+	}
+	return res
 }
 
 func unreachable(err error) ForwardResult {
@@ -209,16 +227,17 @@ func (c *Client) ConnectionCheck() ConnectionCheckResult {
 
 // jsonOrText mirrors the FastAPI backend's _json_or_text: preserve object and
 // array bodies; wrap non-JSON text as {"detail": ...} and bare scalars as
-// {"value": ...} so the result is always a JSON container.
-func jsonOrText(raw []byte) any {
+// {"value": ...} so the result is always a JSON container. container reports
+// whether raw itself was a JSON object/array (i.e. Body was not synthesised).
+func jsonOrText(raw []byte) (body any, container bool) {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return map[string]any{"detail": string(raw)}
+		return map[string]any{"detail": string(raw)}, false
 	}
 	switch parsed.(type) {
 	case map[string]any, []any:
-		return parsed
+		return parsed, true
 	default:
-		return map[string]any{"value": parsed}
+		return map[string]any{"value": parsed}, false
 	}
 }
