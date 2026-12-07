@@ -22,6 +22,16 @@ The three analyses share one foreground mask per frame (the architecture's
 Each detector is self-clearing: it emits a `*_violation` on entry and a
 `*_cleared` on a sustained return below threshold, so the Slice-6 state machine
 sees both edges.
+
+**Lighting changes.** Switching the room light (or the camera re-exposing)
+changes the brightness of every pixel at once, so the background subtractor
+flags nearly the whole frame as foreground until it re-learns, which would
+latch a safe-box (or rest) violation and clear it a second later. A frame whose
+foreground covers more than `lighting_change_threshold` of the image is treated
+as a lighting change, not motion: the analyzer asks the handle to reset the
+background model, and the safe-box and rest detectors are frozen (not fed) for
+`lighting_settle_frames` frames after the last such frame, while the new model
+settles. No real motion in this scene covers most of the frame.
 """
 
 from __future__ import annotations
@@ -56,6 +66,9 @@ class FrameResult:
   activity_score: float  # raw per-frame foreground fraction, [0,1]
   activity_score_ema: float
   events: list[tuple[AnomalyType, dict]]
+  # The frame looked like a lighting change: the caller should reset its
+  # background model so it re-learns the scene under the new light.
+  reset_background: bool = False
 
 
 class _Debouncer:
@@ -110,6 +123,8 @@ class VisionConfig:
   safe_box_debounce_frames: int = 12
   rest_threshold: float = 0.03
   rest_debounce_frames: int = 30
+  lighting_change_threshold: float = 0.5
+  lighting_settle_frames: int = 30
 
 
 class VisionAnalyzer:
@@ -129,6 +144,8 @@ class VisionAnalyzer:
     self._rest = _Debouncer(cfg.rest_debounce_frames)
     self._in_rest = False
     self._rest_reason: str | None = None
+    # Frames left during which the detectors stay frozen after a lighting change.
+    self._settle_left = 0
 
   # --- rest-period state, driven by MQTT subscriptions (V5.4) ---------------
 
@@ -173,6 +190,18 @@ class VisionAnalyzer:
       self._ema = a * score + (1.0 - a) * self._ema
 
     events: list[tuple[AnomalyType, dict]] = []
+
+    # --- lighting change: freeze the detectors while the background re-learns.
+    # The debouncers are not fed, so a latched violation neither clears nor
+    # re-fires because of the light.
+    if score > self._cfg.lighting_change_threshold:
+      self._settle_left = max(0, self._cfg.lighting_settle_frames)
+      return FrameResult(
+        activity_score=score, activity_score_ema=self._ema, events=events, reset_background=True
+      )
+    if self._settle_left > 0:
+      self._settle_left -= 1
+      return FrameResult(activity_score=score, activity_score_ema=self._ema, events=events)
 
     # --- safe box (V5.3): foreground OUTSIDE the box over threshold ----------
     if self._cfg.safe_box is not None:
@@ -245,4 +274,6 @@ def vision_config_from_dict(d: dict) -> VisionConfig:
     safe_box_debounce_frames=int(d.get("safe_box_debounce_frames", 12)),
     rest_threshold=float(d.get("rest_threshold", 0.03)),
     rest_debounce_frames=int(d.get("rest_debounce_frames", 30)),
+    lighting_change_threshold=float(d.get("lighting_change_threshold", 0.5)),
+    lighting_settle_frames=int(d.get("lighting_settle_frames", 30)),
   )

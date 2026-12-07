@@ -100,6 +100,11 @@ video:
     # lower — "essentially still") for the debounce window is a rest violation.
     rest_threshold: 0.03
     rest_debounce_frames: 30
+    # A frame with more than this fraction in motion is a lighting change (room
+    # light switched, camera re-exposing), not motion: the background model is
+    # reset and the safe-box/rest detectors pause for the settle window.
+    lighting_change_threshold: 0.5
+    lighting_settle_frames: 30
 
   # Slice 5 audio analysis (V5.6). Runs on the always-on level branch.
   audio:
