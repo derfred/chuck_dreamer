@@ -1,48 +1,48 @@
 Architectures: all arm64
 Codename: stable
 Components: main prerelease
-Date: Wed, 28 Oct 2026 19:22:23 +0000
+Date: Mon, 07 Dec 2026 14:00:58 +0000
 Description: Fessel Pi monitoring packages
 Label: Fessel
 Origin: Fessel
 Suite: stable
 MD5Sum:
- 2310df99665b665671db1206b5098a50              194 Release
+ 484590c152a7ca2a78da1f01da53144c              194 Release
  a9cb38a98d46515b4465b2dd8aaf2393            16828 main/binary-all/Packages
- 960f5efb44bf6f134b55f01b33f492e0             3521 main/binary-all/Packages.gz
+ c68c44e35b01b119220e313fdc8b934a             3521 main/binary-all/Packages.gz
  a9cb38a98d46515b4465b2dd8aaf2393            16828 main/binary-arm64/Packages
- 960f5efb44bf6f134b55f01b33f492e0             3521 main/binary-arm64/Packages.gz
- 429ad9c3cd61b5ae912532db3211a694            14929 prerelease/binary-all/Packages
- 618bfcc8ed304608e774ee96e72b0cb1             2582 prerelease/binary-all/Packages.gz
- 429ad9c3cd61b5ae912532db3211a694            14929 prerelease/binary-arm64/Packages
- 618bfcc8ed304608e774ee96e72b0cb1             2582 prerelease/binary-arm64/Packages.gz
+ c68c44e35b01b119220e313fdc8b934a             3521 main/binary-arm64/Packages.gz
+ 354fb74254dea99b06445bdab2467ecd            16586 prerelease/binary-all/Packages
+ 608a72bd7684fe9684c32a3c66e8a871             2773 prerelease/binary-all/Packages.gz
+ 354fb74254dea99b06445bdab2467ecd            16586 prerelease/binary-arm64/Packages
+ 608a72bd7684fe9684c32a3c66e8a871             2773 prerelease/binary-arm64/Packages.gz
 SHA1:
- 7e4199d7ec11a713c1fb9aefb4106c162518e0a1              194 Release
+ e415dab4daedaba26cf6adc90490b15fd32f50cb              194 Release
  309e71acc3a19f1061cd0e2903f37a6b8da9b36a            16828 main/binary-all/Packages
- c3a694cd2f25b56f2a897863c48cbd33fb9ca3f0             3521 main/binary-all/Packages.gz
+ f57819444e5f23f8e463a4dcfd25656d8896e2d1             3521 main/binary-all/Packages.gz
  309e71acc3a19f1061cd0e2903f37a6b8da9b36a            16828 main/binary-arm64/Packages
- c3a694cd2f25b56f2a897863c48cbd33fb9ca3f0             3521 main/binary-arm64/Packages.gz
- 134ec8d541209911fec66a5cb793690d6ce7b714            14929 prerelease/binary-all/Packages
- e26641c9573c887b57d990d50341c859c9a5baf9             2582 prerelease/binary-all/Packages.gz
- 134ec8d541209911fec66a5cb793690d6ce7b714            14929 prerelease/binary-arm64/Packages
- e26641c9573c887b57d990d50341c859c9a5baf9             2582 prerelease/binary-arm64/Packages.gz
+ f57819444e5f23f8e463a4dcfd25656d8896e2d1             3521 main/binary-arm64/Packages.gz
+ 71e0e9a379bb8c1d760eb1e966db937d19d49376            16586 prerelease/binary-all/Packages
+ 7e29b3345b4f9c07b88870dae9b7f83758176c53             2773 prerelease/binary-all/Packages.gz
+ 71e0e9a379bb8c1d760eb1e966db937d19d49376            16586 prerelease/binary-arm64/Packages
+ 7e29b3345b4f9c07b88870dae9b7f83758176c53             2773 prerelease/binary-arm64/Packages.gz
 SHA256:
- 083057a64784de26a7521608ed18f3b90b6a783a52122dca1cbfe29bc0b7c27b              194 Release
+ 9cd790608cce9eeb9053e3d900484e6b5e7beca9c553b2882e87e02b4b708ae7              194 Release
  306238734248ade135260dbad2f22c8d77ac326847392683fe141e89aa30a013            16828 main/binary-all/Packages
- 1f6c91117f1b1e5c411f234ab35b492c7cf1d8aa94bdaef46da47f9040fa2b88             3521 main/binary-all/Packages.gz
+ d523dd116a9294322db8ba7f28a1a237fc0576bc63fd543eacbd4381b77fb82d             3521 main/binary-all/Packages.gz
  306238734248ade135260dbad2f22c8d77ac326847392683fe141e89aa30a013            16828 main/binary-arm64/Packages
- 1f6c91117f1b1e5c411f234ab35b492c7cf1d8aa94bdaef46da47f9040fa2b88             3521 main/binary-arm64/Packages.gz
- fa6a83891c33ac055073d6899d8c3ca3e90667b3cbe4ceb0b368a1e1113200bf            14929 prerelease/binary-all/Packages
- 69784595e5ce560fc2181eccba7e8e3b396913551f1208aba6b55f10f915e818             2582 prerelease/binary-all/Packages.gz
- fa6a83891c33ac055073d6899d8c3ca3e90667b3cbe4ceb0b368a1e1113200bf            14929 prerelease/binary-arm64/Packages
- 69784595e5ce560fc2181eccba7e8e3b396913551f1208aba6b55f10f915e818             2582 prerelease/binary-arm64/Packages.gz
+ d523dd116a9294322db8ba7f28a1a237fc0576bc63fd543eacbd4381b77fb82d             3521 main/binary-arm64/Packages.gz
+ cbb4590a71e4c240edb6ce3616e472784a531629c5253d13ce848cb0494ec098            16586 prerelease/binary-all/Packages
+ a1d494795fb832592dd957f00c474628ae09db5890ae351d8b229edfb6df14a4             2773 prerelease/binary-all/Packages.gz
+ cbb4590a71e4c240edb6ce3616e472784a531629c5253d13ce848cb0494ec098            16586 prerelease/binary-arm64/Packages
+ a1d494795fb832592dd957f00c474628ae09db5890ae351d8b229edfb6df14a4             2773 prerelease/binary-arm64/Packages.gz
 SHA512:
- 0b914aee7a41d1520ecf86d3ac98314c49ce847a0039d6622aa07b2169aa6cf53cc9cb8f8fe2aea787e642c09d6e65d54c62adc855b712d9b1105c7fa72c4ce4              194 Release
+ 459bcea033196f43f7533b8ec6bbb2b3a98496c415d13a68850a21d65d9996af1a0114297f653a7a37cb91ee08f94e145b3165713dd2d77327a4c71d655b1171              194 Release
  d7a0eebc9b8561d26e2f6e523e56a05805e2da4e1bcddd1a894aa639880f2f95b341bd4186e7fecbaa3c980590bdbb730d4b070ab5243a674a22bcfe4d8f1008            16828 main/binary-all/Packages
- 2ff54c5e388bdbe28a9022c87e605a5e8ef7796b787f7cf20aef467c0a47a69ec1808f89c46ed7fd8eea6c0774ce4c59ed043bef174e095a640a1e58f614b768             3521 main/binary-all/Packages.gz
+ 1da04e686a4cd17dea8f9e614caca6c0acfcfda3281e4adf200318fd52761ff56d1dfdd8f4e922e22208242d0da037f8943c5e700dfa0c675a185b1dce9b7518             3521 main/binary-all/Packages.gz
  d7a0eebc9b8561d26e2f6e523e56a05805e2da4e1bcddd1a894aa639880f2f95b341bd4186e7fecbaa3c980590bdbb730d4b070ab5243a674a22bcfe4d8f1008            16828 main/binary-arm64/Packages
- 2ff54c5e388bdbe28a9022c87e605a5e8ef7796b787f7cf20aef467c0a47a69ec1808f89c46ed7fd8eea6c0774ce4c59ed043bef174e095a640a1e58f614b768             3521 main/binary-arm64/Packages.gz
- a01e4d62d432e22f964d4c433792072e184b3efc08fa8aec872778f170b4a2b7822fa96217825df51946af0203545cfcf8e7083a3419a04d535d089a813e327c            14929 prerelease/binary-all/Packages
- 79d6f2e239143f384e5d962c021fb09c842b6e83202b304f67dcd6d67abea322b992f6524fa77fd7e93edbc025463092fca0fe1cf89c53f2c788ac4ebf4ca376             2582 prerelease/binary-all/Packages.gz
- a01e4d62d432e22f964d4c433792072e184b3efc08fa8aec872778f170b4a2b7822fa96217825df51946af0203545cfcf8e7083a3419a04d535d089a813e327c            14929 prerelease/binary-arm64/Packages
- 79d6f2e239143f384e5d962c021fb09c842b6e83202b304f67dcd6d67abea322b992f6524fa77fd7e93edbc025463092fca0fe1cf89c53f2c788ac4ebf4ca376             2582 prerelease/binary-arm64/Packages.gz
+ 1da04e686a4cd17dea8f9e614caca6c0acfcfda3281e4adf200318fd52761ff56d1dfdd8f4e922e22208242d0da037f8943c5e700dfa0c675a185b1dce9b7518             3521 main/binary-arm64/Packages.gz
+ 546e8051a1cc94c5daeb389907178519156f36d787da45db57fd2aae905404da4da236ea3c3f2abda035edcccb7d6de1c4fd740c431e8ca5010fbb487403d2bc            16586 prerelease/binary-all/Packages
+ e83fbdbeb8694079cf50472ad2ce3aa25dcc04d3e28736b4406221e2a598c7af3c87fa6ead64fb644c2004b5d3b7f9cc76d74ab96fe74b92c2770b1ba9bed0d7             2773 prerelease/binary-all/Packages.gz
+ 546e8051a1cc94c5daeb389907178519156f36d787da45db57fd2aae905404da4da236ea3c3f2abda035edcccb7d6de1c4fd740c431e8ca5010fbb487403d2bc            16586 prerelease/binary-arm64/Packages
+ e83fbdbeb8694079cf50472ad2ce3aa25dcc04d3e28736b4406221e2a598c7af3c87fa6ead64fb644c2004b5d3b7f9cc76d74ab96fe74b92c2770b1ba9bed0d7             2773 prerelease/binary-arm64/Packages.gz
