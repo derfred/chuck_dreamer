@@ -420,7 +420,7 @@ def build_control_plane(config: dict, publish: PublishFn) -> ControlPlane:
           address: 192.168.1.60
           auto_off_after_s: 7200    # optional; omit for no auto-off
       wiz:
-        driver: pywizlight          # 'pywizlight' (prod) | 'fake' (integration)
+        driver: wiz                 # 'wiz' (prod, the default) | 'fake' (integration)
         retries: 3
         retry_delay_s: 0.2
       jetson:
@@ -431,7 +431,7 @@ def build_control_plane(config: dict, publish: PublishFn) -> ControlPlane:
         jetson_s: 5.0
         plug_s: 10.0
 
-  Plug controllers are built via the pywizlight driver (real device) by
+  Plug controllers are built via the wiz driver (real device, UDP) by
   default. The integration harness sets `wiz.driver: fake` for an in-memory
   bulb, and a plug may carry `mode: drop` to make it always fail verify (the
   failure-path assertion); the fake driver needs no address. A malformed plug
@@ -442,7 +442,7 @@ def build_control_plane(config: dict, publish: PublishFn) -> ControlPlane:
 
   cc = config.get("control", {})
   wiz_cfg = cc.get("wiz", {})
-  driver = wiz_cfg.get("driver", "pywizlight")
+  driver = wiz_cfg.get("driver", "wiz")
   retries = int(wiz_cfg.get("retries", 3))
   retry_delay = float(wiz_cfg.get("retry_delay_s", 0.2))
 

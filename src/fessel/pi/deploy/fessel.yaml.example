@@ -155,7 +155,7 @@ supervisor:
   # Omit the jetson block to disable the matching endpoints rather than have
   # them pretend an actuator exists.
   control:
-    # WiZ smart plugs on the local LAN (pywizlight over UDP, port 38899),
+    # WiZ smart plugs on the local LAN (JSON over UDP, port 38899),
     # switched on/off from the dashboard (e.g. the room lighting). The
     # dashboard shows one row per entry, in this order. Restart-only: changes
     # to this list take effect when supervisor restarts, not on SIGHUP.

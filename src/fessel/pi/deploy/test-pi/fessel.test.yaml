@@ -59,7 +59,7 @@ supervisor:
   # `jetson` is a mock HTTP server (integration/mocks/jetson_mock.py).
   control:
     wiz:
-      driver: fake          # in-memory FakeBulb; production uses 'pywizlight'
+      driver: fake          # in-memory FakeBulb; production uses 'wiz' (the default)
       retries: 3
       retry_delay_s: 0.05
     plugs:

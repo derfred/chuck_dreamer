@@ -576,7 +576,7 @@ def test_build_control_plane_rejects_bad_plug_config():
     _build([{"name": "a", "auto_off_after_s": "2h"}])
   # The real driver needs an address.
   with pytest.raises(ValueError, match="address"):
-    _build([{"name": "a"}], driver="pywizlight")
+    _build([{"name": "a"}], driver="wiz")
 
 
 # --- §2.13 SIGHUP reload: hot-reloadable control tunables --------------------

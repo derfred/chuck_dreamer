@@ -25,7 +25,7 @@ as the Slice 1.5/2 driver). Configure via env:
   FESSEL_AUTH_USER_HEADER / FESSEL_TEST_OPERATOR   identity header + value
   PLUG_NAME             which configured plug to switch (default 'room-light',
                         the name in the shipped fessel.yaml.example)
-  WIZ_PLUG_ADDRESS      if set, cross-check the plug directly via pywizlight
+  WIZ_PLUG_ADDRESS      if set, cross-check the plug directly (WiZ getPilot over UDP)
   ACTION_TIMEOUT_S      per-action wait for the expected state (default 15)
 
 Exit code 0 on success, 1 on the first failed assertion.
@@ -102,16 +102,16 @@ def plug_on(state: dict, name: str) -> bool | None:
 
 def verify_plug_directly(address: str, expect_on: bool) -> None:
   """Cross-check the WiZ plug independently of supervisor's cached view."""
-  import asyncio
+  import json
+  import socket
 
-  from pywizlight import wizlight
-
-  async def read() -> bool:
-    light = wizlight(address)
-    st = await light.updateState()
-    return bool(st.get_state())
-
-  observed = asyncio.run(read())
+  # One getPilot datagram to the plug's WiZ port; the reply's result.state is
+  # the power state. Kept stdlib-only so the smoke runner needs no extra deps.
+  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(2.0)
+    sock.sendto(b'{"method":"getPilot","params":{}}', (address, 38899))
+    reply = json.loads(sock.recv(4096))
+  observed = bool(reply["result"]["state"])
   if observed != expect_on:
     raise AssertionError(
       f"direct getPilot disagrees: plug reports on={observed}, expected {expect_on}"

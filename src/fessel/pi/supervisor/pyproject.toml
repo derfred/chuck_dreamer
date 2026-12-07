@@ -8,11 +8,9 @@ dependencies = [
   "fessel-shared",
   "fastapi>=0.110",
   "uvicorn[standard]>=0.29",
-  # Slice 3: Jetson HTTP control client (httpx) and WiZ plug control over UDP
-  # (pywizlight). pywizlight is only imported at runtime on the Pi; tests
-  # inject fakes and never import it.
+  # Slice 3: Jetson HTTP control client (httpx). WiZ plugs are driven over
+  # UDP with the stdlib (supervisor/wiz.py), no third-party client.
   "httpx>=0.27",
-  "pywizlight>=0.5",
 ]
 
 [project.scripts]
