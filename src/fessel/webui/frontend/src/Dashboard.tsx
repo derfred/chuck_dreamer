@@ -50,6 +50,8 @@ interface ActionDef {
   destructive: boolean;
   // Span both columns of the group grid (Stop).
   fullWidth?: boolean;
+  // Highlighted as the current state (a plug's On or Off, when known).
+  active?: boolean;
   // Modal copy for destructive actions: names the specific action + target and
   // makes the operator responsible for the resulting safe state (F3.3).
   confirm?: string;
@@ -64,6 +66,9 @@ interface ActionGroup {
   label?: string;
   // Optional status line under the buttons (a plug's current state).
   status?: string;
+  // The group's state could not be read (a plug with `on: null`): flagged in
+  // red at the right of the label instead of a status line.
+  statusUnknown?: boolean;
   // Full-width actions render across both columns (Stop); the rest pair up.
   actions: ActionDef[];
 }
@@ -91,25 +96,34 @@ const ACTION_GROUPS: ActionGroup[] = [
 function plugGroups(plugs: Record<string, PlugState> | undefined): ActionGroup[] {
   return Object.entries(plugs ?? {}).map(([name, ps]) => {
     const label = ps.label ?? name;
+    const known = ps.on != null;
     return {
       label,
-      status: plugStatus(ps),
+      status: known ? plugStatus(ps) : undefined,
+      statusUnknown: !known,
       actions: [
-        { action: `plugs/${name}/on`, label: "On", ariaLabel: `${label} on`, destructive: false },
+        {
+          action: `plugs/${name}/on`,
+          label: "On",
+          ariaLabel: `${label} on`,
+          destructive: false,
+          active: ps.on === true,
+        },
         {
           action: `plugs/${name}/off`,
           label: "Off",
           ariaLabel: `${label} off`,
           destructive: false,
+          active: ps.on === false,
         },
       ],
     };
   });
 }
 
-// "On · auto-off at 21:30", "Off", "On (unverified)", "Unknown".
+// "On · auto-off at 21:30", "Off", "On (unverified)". Only called for a known
+// state; an unknown one is flagged on the group label instead.
 function plugStatus(ps: PlugState): string {
-  if (ps.on == null) return "Unknown";
   let s = ps.on ? "On" : "Off";
   if (!ps.verified) s += " (unverified)";
   if (ps.auto_off_at) {
@@ -208,6 +222,10 @@ export function Dashboard({
             {group.label && (
               <div
                 style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "baseline",
+                  gap: 8,
                   fontSize: 11,
                   letterSpacing: "0.05em",
                   textTransform: "uppercase",
@@ -216,7 +234,19 @@ export function Dashboard({
                   marginBottom: 7,
                 }}
               >
-                {group.label}
+                <span>{group.label}</span>
+                {group.statusUnknown && (
+                  <span
+                    style={{
+                      color: "#c0392b",
+                      textTransform: "none",
+                      letterSpacing: "normal",
+                      fontWeight: 550,
+                    }}
+                  >
+                    (Status unknown)
+                  </span>
+                )}
               </div>
             )}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -449,14 +479,15 @@ function ControlButton({
         onClick={onClick}
         disabled={inflight}
         aria-label={def.ariaLabel}
+        aria-pressed={def.active === undefined ? undefined : def.active}
         style={{
           font: "inherit",
           fontSize: 13,
-          fontWeight: 550,
+          fontWeight: def.active ? 700 : 550,
           padding: "9px 10px",
           borderRadius: 9,
-          border: `1px solid ${def.destructive ? "#e3b7b1" : "#dde3e6"}`,
-          background: "#fff",
+          border: `1px solid ${def.destructive ? "#e3b7b1" : def.active ? "#16211f" : "#dde3e6"}`,
+          background: def.active ? "#e9efed" : "#fff",
           color: def.destructive ? "#c0392b" : "#16211f",
           cursor: inflight ? "default" : "pointer",
         }}

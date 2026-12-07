@@ -146,8 +146,16 @@ def test_build_control_plane_fake_driver_no_address_needed():
   ctl = build_control_plane(
     {
       "control": {
-        "wiz": {"driver": "fake", "retries": 1, "retry_delay_s": 0.0},
-        "plugs": [{"name": "light"}, {"name": "light-fail", "mode": "drop"}],
+        "plugs": [
+          {"name": "light", "driver": "fake", "retries": 1, "retry_delay_s": 0.0},
+          {
+            "name": "light-fail",
+            "driver": "fake",
+            "mode": "drop",
+            "retries": 1,
+            "retry_delay_s": 0.0,
+          },
+        ],
       }
     },
     lambda *a: published.append(a),
