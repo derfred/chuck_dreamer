@@ -64,10 +64,10 @@ interface ActionDef {
 interface ActionGroup {
   // Optional small caps label above the group; motion has none (it's the lead).
   label?: string;
-  // Optional status line under the buttons (a plug's current state).
+  // Optional status, right-aligned in the group heading (a plug's current state).
   status?: string;
   // The group's state could not be read (a plug with `on: null`): flagged in
-  // red at the right of the label instead of a status line.
+  // red in place of the status.
   statusUnknown?: boolean;
   // Full-width actions render across both columns (Stop); the rest pair up.
   actions: ActionDef[];
@@ -235,16 +235,17 @@ export function Dashboard({
                 }}
               >
                 <span>{group.label}</span>
-                {group.statusUnknown && (
+                {(group.statusUnknown || group.status) && (
                   <span
                     style={{
-                      color: "#c0392b",
+                      color: group.statusUnknown ? "#c0392b" : "#5b6866",
                       textTransform: "none",
                       letterSpacing: "normal",
                       fontWeight: 550,
+                      textAlign: "right",
                     }}
                   >
-                    (Status unknown)
+                    {group.statusUnknown ? "(Status unknown)" : group.status}
                   </span>
                 )}
               </div>
@@ -259,9 +260,6 @@ export function Dashboard({
                 />
               ))}
             </div>
-            {group.status && (
-              <div style={{ fontSize: 12, color: "#5b6866", marginTop: 6 }}>{group.status}</div>
-            )}
           </div>
         ))}
       </div>
