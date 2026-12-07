@@ -587,6 +587,14 @@ func TestSPAStaticFallback(t *testing.T) {
 	if w := do(t, h, "GET", "/api/me", "", false); w.Code != 401 {
 		t.Fatalf("api route swallowed by SPA fallback: %d", w.Code)
 	}
+
+	// Writes never hit the static fallback: a PUT to the ingest route on the
+	// public listener must not get index.html + 200 (T5.5.3 bypass check).
+	for _, method := range []string{"PUT", "POST", "DELETE"} {
+		if w := do(t, h, method, "/recording-ingest/x/index.m3u8", "#EXTM3U", true); w.Code != 405 {
+			t.Fatalf("%s via SPA fallback: %d", method, w.Code)
+		}
+	}
 }
 
 // --- playlist URI rewriting (the F5.5.1 playback regression) ------------------
