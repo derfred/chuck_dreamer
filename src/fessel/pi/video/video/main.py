@@ -27,6 +27,8 @@ into the shape below:
       # latest JPEG to webui's tailnet ingest listener at most once per
       # interval_s. ingest_url_base defaults to the shared webui_base (below)
       # unless snapshot: sets its own (including "" to disable the push).
+  watchdog: {frame_stall_s}  # exit (-> systemd restart) when no camera frame
+                             # reached vision for this long; 0 disables
   webui_base: "http://..."  # shared; also whip.endpoint's base + the
                             # uploader's default ingest_url_base
 """
@@ -58,7 +60,13 @@ from fessel_schemas import (
   UploadStateValue,
   VisionHeartbeat,
 )
-from fessel_shared import ConfigReloader, MqttClient, Storage, load_component_config
+from fessel_shared import (
+  ConfigReloader,
+  MqttClient,
+  Storage,
+  configure_logging,
+  load_component_config,
+)
 from fessel_shared import topics
 
 from .analysis import AnalysisCoordinator
@@ -127,6 +135,13 @@ DEFAULT_SNAPSHOT = {
   "timeout_s": 10.0,
   "verify_tls": True,
 }
+# Frame watchdog: if the vision branch has delivered no frame for this long, the
+# capture pipeline is wedged (a blocked streaming thread stalls the shared tee,
+# so the ring, snapshot and live view stop too). The process exits non-zero
+# and systemd (Restart=on-failure) restarts it. 0 disables the watchdog.
+DEFAULT_WATCHDOG = {
+  "frame_stall_s": 30.0,
+}
 
 
 class VideoApp:
@@ -166,6 +181,10 @@ class VideoApp:
       connect_timeout_s=float(live_cfg.get("connect_timeout_s", 15.0)),
     )
     self._stop = threading.Event()
+    self._watchdog_cfg = {**DEFAULT_WATCHDOG, **(config.get("watchdog") or {})}
+    # time.monotonic() when vision attached: the watchdog's reference until
+    # the first frame arrives.
+    self._vision_started_at: float | None = None
 
     # --- Slice 4: storage, ring buffer, recording state machine --------------
     storage_cfg = config.get("storage", {})
@@ -209,14 +228,14 @@ class VideoApp:
     self._recorder = AnomalyRecorder(
       ring_dir=self._storage.ring_dir,
       anomaly_dir=self._storage.anomaly_dir,
-      forward_capture_factory=self._make_forward_capture,
       publish_event=self._publish_anomaly_recording,
       window=AnomalyWindow(
         before_seconds=float(self._anomaly_cfg["before_seconds"]),
         after_seconds=float(self._anomaly_cfg["after_seconds"]),
       ),
+      # Anomaly recordings are copied from the ring, so they share its segments.
+      segment_seconds=int(self._rec_cfg["segment_seconds"]),
       mode=self._recording_mode(),
-      count_segments=self._storage.count_anomaly_segments,
       auto_upload=bool(self._anomaly_cfg["auto_upload"]),
       flag_for_upload=self._flag_anomaly_for_upload,
     )
@@ -429,24 +448,6 @@ class VideoApp:
     """Generic MQTT publish the analysis coordinator + recorder share."""
     self._mqtt.publish(topic, payload, qos=qos, retain=retain)
 
-  def _make_forward_capture(self, rec_dir, after_seconds, on_closed):  # noqa: ANN001, ANN202
-    """Factory for the anomaly forward-capture branch (V5.7). The forward
-    capture is a recording branch on the shared capture tee (§2.2) — it needs
-    camera frames, which only the shared pipeline has. Lazily imports the
-    GStreamer handle so the analysis core stays testable without gi."""
-    from .gst_anomaly_handle import GstAnomalyForwardCapture
-
-    return GstAnomalyForwardCapture(
-      capture=self._capture,
-      rec_dir=rec_dir,
-      after_seconds=after_seconds,
-      on_closed=on_closed,
-      mode=self._recording_mode(),
-      bitrate_bps=int(self._rec_cfg["bitrate_bps"]),
-      segment_seconds=int(self._rec_cfg["segment_seconds"]),
-      allow_software_encoder=self._allow_software_encoder,
-    )
-
   def _publish_anomaly_recording(
     self, anomaly_recording_id: str, anomaly_event_type: AnomalyType, trigger_ts: str
   ) -> None:
@@ -499,6 +500,7 @@ class VideoApp:
         morph_kernel=int((self._vision_cfg.get("morphology") or {}).get("kernel", 3)),
       )
       self._gst_vision.start()
+      self._vision_started_at = time.monotonic()
       log.info("vision analysis started")
     except Exception:  # noqa: BLE001
       log.exception("vision analysis failed to start (continuing without it)")
@@ -575,6 +577,28 @@ class VideoApp:
     # callback), so the difference is the frame's true age at push time — the
     # webui dates the snapshot from that, not from when the PUT landed.
     self._snapshot_pusher.push(jpeg, age_s=now_monotonic - captured_at)
+
+  def _frame_stall_seconds(self, now: float) -> float | None:
+    """How long the vision appsink has delivered no frame (`now` is
+    time.monotonic()), if that exceeds the watchdog limit; None while frames
+    flow, or when the watchdog is off or vision never started (a vision start
+    failure is degraded mode, not a wedge)."""
+    limit = float(self._watchdog_cfg.get("frame_stall_s") or 0)
+    if limit <= 0 or self._gst_vision is None or self._vision_started_at is None:
+      return None
+    last = self._gst_vision.last_sample_at or self._vision_started_at
+    stalled = now - last
+    return stalled if stalled > limit else None
+
+  def _exit_wedged(self, stalled_for: float) -> None:
+    """Exit hard so systemd restarts the process. The normal shutdown path is
+    skipped on purpose: tearing down a pipeline whose streaming thread is
+    blocked can itself block forever."""
+    log.critical(
+      '{"event":"watchdog","reason":"no vision frame for %.0fs","action":"exit"}', stalled_for
+    )
+    logging.shutdown()
+    os._exit(1)
 
   def _publish_vision_heartbeat(self) -> None:
     """Publish the vision thread heartbeat (V5.1). Absence -> supervisor marks
@@ -762,6 +786,7 @@ class VideoApp:
     # add branches onto its tee.
     self._start_capture()
     self._start_vision_audio()
+    self._recorder.start()
     self._start_snapshot()
     self._publish_capabilities()
 
@@ -789,6 +814,9 @@ class VideoApp:
         last_proc_hb = now
       self._publish_vision_heartbeat()
       self._maybe_push_snapshot(now)
+      stalled_for = self._frame_stall_seconds(time.monotonic())
+      if stalled_for is not None:
+        self._exit_wedged(stalled_for)
       self._stop.wait(VISION_HEARTBEAT_INTERVAL_S)
 
     log.info("video shutting down")
@@ -815,10 +843,7 @@ class VideoApp:
 
 
 def main() -> None:
-  logging.basicConfig(
-    level=logging.INFO,
-    format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-  )
+  configure_logging()
   config = load_component_config(CONFIG_PATH, "video")
   VideoApp(config).run()
 

@@ -114,6 +114,10 @@ class GstVisionPipeline:
     self.frames_processed = 0
     self.frames_dropped = 0
     self.last_frame_at: float | None = None
+    # time.monotonic() of the last sample the appsink delivered, processed or not:
+    # the watchdog's signal that the capture pipeline is still streaming (an
+    # analysis error on every frame is degraded vision, not a wedge).
+    self.last_sample_at: float | None = None
     self._stopping = False
     self._handler_id: int | None = None
     self._appsink = self._capture.get_by_name(VISION_APPSINK_NAME)
@@ -176,6 +180,7 @@ class GstVisionPipeline:
     sample = appsink.emit("pull-sample")
     if sample is None:
       return Gst.FlowReturn.OK
+    self.last_sample_at = time.monotonic()
     try:
       self._process_sample(sample)
     except Exception:  # noqa: BLE001 — a single bad frame must not wedge the thread
@@ -208,12 +213,17 @@ class GstVisionPipeline:
     finally:
       buf.unmap(mapinfo)
 
-    hint = latest_ring_segment_safe(self._ring_dir)
-    result = self._analyzer.process_mask(mask, ring_segment_hint=hint)
+    result = self._analyzer.process_mask(mask)
     with self._lock:
       self.frames_processed += 1
       self.last_frame_at = time.time()
     if result.events:
+      # Stamp the ring-segment hint only when there is an event to carry it:
+      # it is a directory scan, too costly to do on every frame.
+      hint = latest_ring_segment_safe(self._ring_dir)
+      for _etype, details in result.events:
+        if "ring_segment_hint" in details:
+          details["ring_segment_hint"] = hint
       self._on_events(result.events)
     self._on_summary(result)
 

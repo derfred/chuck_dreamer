@@ -15,7 +15,6 @@ from video.pipeline import (
   build_ring_launch,
   build_vision_launch,
   live_warm_branch,
-  recording_branch_chain,
   whip_sender_chain,
 )
 from video.platform import encoder_profile
@@ -290,31 +289,6 @@ def test_live_warm_branch_uses_its_own_fixed_profile():
   assert "fakesink sync=false" in branch
   assert "key-int-max=15" in branch  # ~1s GOP at the live fps
   assert "bitrate=1500 " in branch  # kbit/s (x264enc seam)
-
-
-def test_recording_branch_chain_is_sourceless_finite_hls():
-  chain = recording_branch_chain(
-    mode=MODE,
-    recording_dir="/mnt/ssd/recordings/explicit/r1",
-    bitrate_bps=8_000_000,
-    segment_seconds=2,
-    allow_software_encoder=True,
-  )
-  assert chain.startswith("queue ! ")
-  assert "v4l2src" not in chain and "videotestsrc" not in chain
-  assert "playlist-length=0" in chain and "max-files=0" in chain
-  # Overridable hls name + segment template (anomaly forward-capture uses these).
-  anomaly = recording_branch_chain(
-    mode=MODE,
-    recording_dir="/mnt/ssd/recordings/anomaly/a1",
-    bitrate_bps=1_500_000,
-    segment_seconds=2,
-    hls_name="anomaly_fwd_hls",
-    segment_template="seg-9%04d.ts",
-    allow_software_encoder=True,
-  )
-  assert "hlssink2 name=anomaly_fwd_hls" in anomaly
-  assert "location=/mnt/ssd/recordings/anomaly/a1/seg-9%04d.ts" in anomaly
 
 
 def test_live_branch_pins_constrained_baseline():
