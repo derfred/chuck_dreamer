@@ -329,7 +329,8 @@ def build_controller(
       "drop") sets whether it honours or silently drops commands.
 
   The production path is unchanged — `fake` is opt-in via config and never
-  reached unless `supervisor.control.wiz.driver` explicitly asks for it.
+  reached unless a plug's `driver` (its `supervisor.control.plugs` entry)
+  explicitly asks for it.
   """
   if driver == "fake":
     return PlugController(cfg, FakeBulb(mode=mode))

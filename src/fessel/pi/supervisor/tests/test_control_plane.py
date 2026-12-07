@@ -534,9 +534,9 @@ def test_refresh_does_not_restart_a_running_timer():
 def _build(plugs, driver="fake"):
   from supervisor.control import build_control_plane
 
-  return build_control_plane(
-    {"control": {"plugs": plugs, "wiz": {"driver": driver}}}, lambda *a: None
-  )
+  if isinstance(plugs, list):
+    plugs = [{"driver": driver, **p} for p in plugs]
+  return build_control_plane({"control": {"plugs": plugs}}, lambda *a: None)
 
 
 def test_build_control_plane_reads_plug_list_in_order():
@@ -577,6 +577,37 @@ def test_build_control_plane_rejects_bad_plug_config():
   # The real driver needs an address.
   with pytest.raises(ValueError, match="address"):
     _build([{"name": "a"}], driver="wiz")
+  with pytest.raises(ValueError, match="retries"):
+    _build([{"name": "a", "retries": 0}])
+  with pytest.raises(ValueError, match="retry_delay_s"):
+    _build([{"name": "a", "retry_delay_s": -1}])
+
+
+def test_build_control_plane_reads_per_plug_driver_and_retry_policy():
+  from supervisor.wiz import FakeBulb, WizBulb
+
+  ctl = _build(
+    [
+      {"name": "a", "retries": 5, "retry_delay_s": 0.5},
+      {"name": "b", "driver": "wiz", "address": "192.168.1.61"},
+    ]
+  )
+  assert isinstance(ctl._plugs["a"]._bulb, FakeBulb)
+  assert (ctl._plugs["a"]._cfg.retries, ctl._plugs["a"]._cfg.retry_delay_s) == (5, 0.5)
+  assert isinstance(ctl._plugs["b"]._bulb, WizBulb)
+  # Defaults when a plug sets no retry policy.
+  assert (ctl._plugs["b"]._cfg.retries, ctl._plugs["b"]._cfg.retry_delay_s) == (3, 0.2)
+
+
+def test_build_control_plane_rejects_legacy_wiz_block():
+  import pytest
+  from supervisor.control import build_control_plane
+
+  with pytest.raises(ValueError, match="control.wiz"):
+    build_control_plane(
+      {"control": {"plugs": [{"name": "a", "driver": "fake"}], "wiz": {"retries": 3}}},
+      lambda *a: None,
+    )
 
 
 # --- §2.13 SIGHUP reload: hot-reloadable control tunables --------------------
@@ -588,16 +619,22 @@ def test_apply_config_updates_refresh_and_retry_policy():
     {
       "control": {
         "refresh": {"jetson_s": 11.0, "plug_s": 22.0},
-        "wiz": {"retries": 5, "retry_delay_s": 0.5},
+        "plugs": [
+          {"name": "room-light", "retries": 5, "retry_delay_s": 0.5},
+          {"name": "desk-lamp"},
+          {"name": "new-plug", "retries": 9},  # not running: ignored until restart
+        ],
       }
     }
   )
   assert ctl._jetson_refresh_s == 11.0
   assert ctl._plug_refresh_s == 22.0
-  # Each plug controller's retry policy was updated in place.
-  for plug in ctl._plugs.values():
-    assert plug._cfg.retries == 5
-    assert plug._cfg.retry_delay_s == 0.5
+  # Each plug's retry policy comes from its own entry, updated in place; an
+  # entry without one falls back to the defaults.
+  room, desk = ctl._plugs["room-light"]._cfg, ctl._plugs["desk-lamp"]._cfg
+  assert (room.retries, room.retry_delay_s) == (5, 0.5)
+  assert (desk.retries, desk.retry_delay_s) == (3, 0.2)
+  assert "new-plug" not in ctl._plugs
 
 
 def test_apply_config_does_not_rebind_plug_addresses():
@@ -607,8 +644,7 @@ def test_apply_config_does_not_rebind_plug_addresses():
   ctl.apply_config(
     {
       "control": {
-        "plugs": [{"name": "room-light", "address": "999.999.999.999"}],
-        "wiz": {"retries": 4},
+        "plugs": [{"name": "room-light", "address": "999.999.999.999", "retries": 4}],
       }
     }
   )
@@ -621,11 +657,19 @@ def test_validate_config_rejects_bad_tunables():
 
   with pytest.raises(ValueError):
     ControlPlane.validate_config({"control": {"refresh": {"jetson_s": 0}}})
-  with pytest.raises(ValueError):
-    ControlPlane.validate_config({"control": {"wiz": {"retries": 0}}})
-  with pytest.raises(ValueError):
-    ControlPlane.validate_config({"control": {"wiz": {"retry_delay_s": -1}}})
+  with pytest.raises(ValueError, match="retries"):
+    ControlPlane.validate_config({"control": {"plugs": [{"name": "a", "retries": 0}]}})
+  with pytest.raises(ValueError, match="retry_delay_s"):
+    ControlPlane.validate_config({"control": {"plugs": [{"name": "a", "retry_delay_s": -1}]}})
+  # The removed shared block is refused on reload too.
+  with pytest.raises(ValueError, match="control.wiz"):
+    ControlPlane.validate_config({"control": {"wiz": {"retries": 3}}})
   # A good config validates clean.
   ControlPlane.validate_config(
-    {"control": {"refresh": {"jetson_s": 5, "plug_s": 10}, "wiz": {"retries": 3}}}
+    {
+      "control": {
+        "refresh": {"jetson_s": 5, "plug_s": 10},
+        "plugs": [{"name": "a", "retries": 3, "retry_delay_s": 0.2}],
+      }
+    }
   )
