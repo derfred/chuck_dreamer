@@ -18,7 +18,7 @@ they forward into `note_jetson_event` / `note_supervisor_state` here.
 This class is GStreamer-free and unit-testable: the GstVision/GstAudio handles
 call its `on_vision_*` / `on_audio_*` methods; tests call them directly. The
 only injected dependencies are the MQTT publish callable and the AnomalyRecorder
-(itself testable with a fake forward capture).
+(itself GStreamer-free; it copies from the ring on its own worker thread).
 """
 
 from __future__ import annotations

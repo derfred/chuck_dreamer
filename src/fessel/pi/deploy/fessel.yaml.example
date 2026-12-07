@@ -121,8 +121,9 @@ video:
     publish_level_hz: 2
 
   # Slice 5 anomaly-triggered recordings (V5.7). On any anomaly, bracket the
-  # moment with a finite HLS recording: T_before from the ring + T_after of fresh
-  # forward capture, under recordings/anomaly/<id>/.
+  # moment with a finite HLS recording covering T_before .. T_after around it,
+  # copied from the ring as it is written, under recordings/anomaly/<id>/.
+  # Shares the ring's encode (recording.* resolution/bitrate/segment_seconds).
   anomaly:
     before_seconds: 30
     after_seconds: 60
@@ -139,6 +140,12 @@ video:
     interval_s: 25
     timeout_s: 10
     verify_tls: true
+
+  # Frame watchdog: if no camera frame reaches the vision branch for this many
+  # seconds, the capture pipeline is wedged — video exits non-zero and systemd
+  # restarts it. 0 disables the watchdog.
+  watchdog:
+    frame_stall_s: 30
 
 # --- supervisor -------------------------------------------------------------
 

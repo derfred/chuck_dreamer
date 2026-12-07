@@ -10,11 +10,10 @@ pipeline's `tee`, not its own source. `GstCapturePipeline` owns that pipeline:
                           ├─ live encoder (WARM, always-on, linked at build)
                           │    ! tee_live ├─ fakesink (drop, always linked)
                           │               └─ WHIP sender (added/removed at runtime)
-                          └─ anomaly forward-capture (added/removed at runtime)
   alsasrc ! ... ! tee_a   └─ level  (always-on)
 
-On-demand branches (the live WHIP sender on `tee_live`, the anomaly
-forward-capture on `tee_v`) are attached/detached on the RUNNING pipeline via
+The on-demand branch (the live WHIP sender on `tee_live`) is
+attached/detached on the RUNNING pipeline via
 tee request pads + a blocking pad probe (the standard GStreamer
 dynamic-branch dance): request a tee src pad, link a parsed branch bin onto
 it, `sync_state_with_parent()`; to remove, block the tee pad, unlink, send EOS
