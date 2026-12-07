@@ -130,6 +130,7 @@ function plugStatus(ps: PlugState): string {
     const at = new Date(ps.auto_off_at).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
+      hourCycle: "h23",
     });
     s += ` · auto-off at ${at}`;
   }
@@ -450,7 +451,7 @@ function fmtTimeShort(ts: string | null | undefined): string {
   if (!ts) return "—";
   const d = new Date(ts);
   if (isNaN(d.getTime())) return ts;
-  return d.toLocaleTimeString();
+  return d.toLocaleTimeString([], { hourCycle: "h23" });
 }
 
 // --- control button (F3.2) ---------------------------------------------------

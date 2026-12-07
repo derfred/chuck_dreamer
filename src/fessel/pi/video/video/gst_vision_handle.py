@@ -214,6 +214,10 @@ class GstVisionPipeline:
       buf.unmap(mapinfo)
 
     result = self._analyzer.process_mask(mask)
+    if result.reset_background:
+      # Lighting change: start a fresh model so it learns the new brightness
+      # in a few frames instead of over `history` frames.
+      self._subtractor = self._make_subtractor()
     with self._lock:
       self.frames_processed += 1
       self.last_frame_at = time.time()

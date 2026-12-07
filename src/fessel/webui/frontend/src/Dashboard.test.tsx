@@ -195,7 +195,11 @@ describe("plug switches (config-defined)", () => {
 
   it("shows each plug's state, the unverified flag and the auto-off time", async () => {
     await renderReady();
-    const at = new Date(AUTO_OFF_AT).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const at = new Date(AUTO_OFF_AT).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
     expect(screen.getByText(`On · auto-off at ${at}`)).toBeTruthy();
     expect(screen.getByText("Off (unverified)")).toBeTruthy();
     expect(screen.queryByText("(Status unknown)")).toBeNull();
