@@ -44,6 +44,7 @@ export function App() {
   return (
     <div style={{ fontFamily: "sans-serif" }}>
       <header
+        className="fx-header"
         style={{
           display: "flex",
           alignItems: "center",
@@ -74,7 +75,11 @@ export function App() {
                 href={n.path}
                 aria-current={active ? "page" : undefined}
                 onClick={(e) => (e.preventDefault(), navigate(n.path))}
+                className="fx-touch-sm"
                 style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  boxSizing: "border-box",
                   fontSize: 14,
                   fontWeight: 550,
                   textDecoration: "none",

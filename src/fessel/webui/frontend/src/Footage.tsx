@@ -8,8 +8,13 @@ import { Recordings } from "./Recordings";
 
 export function Footage() {
   return (
-    <div style={{ padding: 16, maxWidth: 1080, margin: "0 auto" }}>
-      <h1 style={{ fontSize: 22, letterSpacing: "-0.02em", margin: "10px 0 18px" }}>Footage</h1>
+    <div className="fx-page" style={{ padding: 16, maxWidth: 1080, margin: "0 auto" }}>
+      <h1
+        className="fx-page-title"
+        style={{ fontSize: 22, letterSpacing: "-0.02em", margin: "10px 0 18px" }}
+      >
+        Footage
+      </h1>
       <Recordings embedded />
     </div>
   );

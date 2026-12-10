@@ -141,7 +141,9 @@ export function Recordings({ embedded = false }: { embedded?: boolean } = {}) {
           No recordings yet. Start one from Monitor with “Start recording”.
         </p>
       ) : (
-        <table style={{ borderCollapse: "collapse", width: "100%", maxWidth: 960 }}>
+        // On phones the table restyles into stacked cards (index.html,
+        // .fx-rec-table): each cell's data-label becomes its inline caption.
+        <table className="fx-rec-table" style={{ borderCollapse: "collapse", width: "100%", maxWidth: 960 }}>
           <thead>
             <tr style={{ textAlign: "left", borderBottom: "1px solid #ddd" }}>
               <Th>Type</Th>
@@ -187,8 +189,12 @@ function Th({ children }: { children: React.ReactNode }) {
   return <th style={{ padding: "4px 12px 4px 0", color: "#666", fontWeight: 600 }}>{children}</th>;
 }
 
-function Td({ children }: { children: React.ReactNode }) {
-  return <td style={{ padding: "4px 12px 4px 0", fontFamily: "monospace" }}>{children}</td>;
+function Td({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <td data-label={label} style={{ padding: "4px 12px 4px 0", fontFamily: "monospace" }}>
+      {children}
+    </td>
+  );
 }
 
 export function fmtTime(iso: string | null): string {
@@ -284,22 +290,22 @@ function Row({
   const deletable = canDelete(rec);
   return (
     <tr style={{ borderBottom: "1px solid #f0f0f0" }}>
-      <Td>
+      <Td label="Type">
         <TypeBadge type={rec.type} />
       </Td>
-      <Td>{fmtTime(rec.started_at)}</Td>
-      <Td>{fmtTime(rec.ended_at)}</Td>
-      <Td>{fmtDuration(rec.duration_seconds)}</Td>
-      <Td>{rec.operator ?? "—"}</Td>
-      <Td>{rec.upload_state}</Td>
-      <td style={{ padding: "4px 0" }}>
+      <Td label="Started">{fmtTime(rec.started_at)}</Td>
+      <Td label="Ended">{fmtTime(rec.ended_at)}</Td>
+      <Td label="Duration">{fmtDuration(rec.duration_seconds)}</Td>
+      <Td label="Operator">{rec.operator ?? "—"}</Td>
+      <Td label="Upload">{rec.upload_state}</Td>
+      <td className="fx-rec-actions" style={{ padding: "4px 0" }}>
         {playable && (
-          <button onClick={onPlay} style={{ marginRight: 8 }}>
+          <button onClick={onPlay} className="fx-touch-sm" style={{ marginRight: 8 }}>
             Play
           </button>
         )}
         {(flaggable || flagging) && (
-          <button onClick={onFlag} disabled={flagging}>
+          <button onClick={onFlag} disabled={flagging} className="fx-touch-sm">
             {flagging ? "…" : rec.upload_state === "failed" ? "Re-flag" : "Flag for upload"}
           </button>
         )}
@@ -308,6 +314,7 @@ function Row({
             onClick={onDelete}
             disabled={deleting}
             title="Delete the cluster copy of this recording"
+            className="fx-touch-sm"
             style={{ marginLeft: 8, color: "crimson" }}
           >
             {deleting ? "…" : "Delete"}
@@ -340,6 +347,7 @@ function PlayerModal({ rec, onClose }: { rec: RecordingItem; onClose: () => void
     <div
       role="dialog"
       aria-modal="true"
+      className="fx-dialog-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -350,17 +358,33 @@ function PlayerModal({ rec, onClose }: { rec: RecordingItem; onClose: () => void
       }}
       onClick={onClose}
     >
-      <div style={{ background: "#fff", padding: 12, borderRadius: 4 }} onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-          <strong style={{ fontFamily: "monospace" }}>{rec.recording_id}</strong>
-          <button onClick={onClose}>Close</button>
+      <div
+        className="fx-dialog"
+        style={{ background: "#fff", padding: 12, borderRadius: 4, width: 960 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+            marginBottom: 8,
+          }}
+        >
+          <strong style={{ fontFamily: "monospace", overflowWrap: "anywhere", minWidth: 0 }}>
+            {rec.recording_id}
+          </strong>
+          <button onClick={onClose} className="fx-touch-sm">
+            Close
+          </button>
         </div>
         <video
           ref={videoRef}
           controls
           autoPlay
           playsInline
-          style={{ width: "80vw", maxWidth: 960, background: "#000" }}
+          style={{ display: "block", width: "100%", maxHeight: "75vh", background: "#000" }}
         />
       </div>
     </div>
@@ -397,6 +421,7 @@ function ConfirmDeleteModal({
       role="dialog"
       aria-modal="true"
       aria-label="Confirm delete"
+      className="fx-dialog-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -408,20 +433,23 @@ function ConfirmDeleteModal({
       onClick={onCancel}
     >
       <div
+        className="fx-dialog"
         style={{ background: "#fff", padding: 16, borderRadius: 4, maxWidth: 460 }}
         onClick={(e) => e.stopPropagation()}
       >
         <h3 style={{ marginTop: 0 }}>Delete recording?</h3>
-        <p style={{ fontFamily: "monospace", fontSize: 13 }}>{rec.recording_id}</p>
+        <p style={{ fontFamily: "monospace", fontSize: 13, overflowWrap: "anywhere" }}>
+          {rec.recording_id}
+        </p>
         <p style={{ fontSize: 13, color: "#444" }}>
           This permanently deletes the stored copy of this recording. It cannot be undone, and the
           footage will no longer be playable.
         </p>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button onClick={onCancel} disabled={busy}>
+          <button onClick={onCancel} disabled={busy} className="fx-touch">
             Cancel
           </button>
-          <button onClick={onConfirm} disabled={busy} style={{ color: "crimson" }}>
+          <button onClick={onConfirm} disabled={busy} className="fx-touch" style={{ color: "crimson" }}>
             {busy ? "Deleting…" : "Delete"}
           </button>
         </div>
