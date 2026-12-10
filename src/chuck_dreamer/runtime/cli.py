@@ -20,6 +20,18 @@ POLICY_SHORTHANDS = {
   "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
 }
 
+BACKEND_SHORTHANDS = {
+  "fake":    "chuck_dreamer.runtime.backend:FakeBackend",
+  "mujoco":  "chuck_dreamer.runtime.mujoco_backend:MujocoBackend",
+  "feetech": "chuck_dreamer.runtime.feetech_backend:FeetechBackend",
+  "sim":     "chuck_dreamer.runtime.sim_so101:SimSO101Backend",
+}
+
+
+def _backend_target(backend: str | None) -> str | None:
+  """Resolve a --backend shorthand to an import path; pass anything else through."""
+  return None if backend is None else BACKEND_SHORTHANDS.get(backend, backend)
+
 
 def _policy_target(policy: str | None) -> str | None:
   """Resolve a --policy shorthand to an import path; pass anything else through."""
@@ -28,8 +40,9 @@ def _policy_target(policy: str | None) -> str | None:
 
 @click.command("run")
 @click.option("--backend", default=None, type=str,
-              help="Backend import path (alias for -o runtime.backend.target=...). "
-                   "e.g. chuck_dreamer.runtime.mujoco_backend:MujocoBackend")
+              help="Backend: the shorthands 'fake' | 'mujoco' | 'feetech' | 'sim' "
+                   "(ideal simulated SO-101 behind the real Feetech backend), or any "
+                   "import path (alias for -o runtime.backend.target=...).")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
                    "'sine_sweep' | 'manual' | 'poses', or any import path (alias for "
@@ -66,7 +79,7 @@ def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, rrd_dir, seed
     overrides=overrides,
     aliases={
       "seed":                       seed,
-      "runtime.backend.target":     backend,
+      "runtime.backend.target":     _backend_target(backend),
       "runtime.policy.target":      _policy_target(policy),
       "runtime.leader.enabled":     leader_enabled,
       "runtime.leader.target":      leader_target,
