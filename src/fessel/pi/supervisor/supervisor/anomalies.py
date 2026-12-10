@@ -36,6 +36,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timezone
+from itertools import islice
 
 from fessel_schemas import (
   AnomalyLogEntry,
@@ -85,6 +86,15 @@ class AnomalyTracker:
     # Live audio value (from the ~2 Hz retained level) + freshness.
     self._audio_level_db: float | None = None
     self._audio_at: float | None = None
+
+  def configure(self, *, log_cap: int, recent_cap: int, staleness_s: float) -> None:
+    """Apply reloaded limits (SIGHUP, §2.13). Shrinking the log keeps the
+    newest entries (the log is newest-first, see note_event)."""
+    with self._lock:
+      if self._log.maxlen != log_cap:
+        self._log = deque(islice(self._log, log_cap), maxlen=log_cap)
+      self._recent_cap = recent_cap
+      self._staleness_s = staleness_s
 
   # --- MQTT inputs (called by the relay) -------------------------------------
 

@@ -613,43 +613,255 @@ def test_build_control_plane_rejects_legacy_wiz_block():
 # --- §2.13 SIGHUP reload: hot-reloadable control tunables --------------------
 
 
-def test_apply_config_updates_refresh_and_retry_policy():
+# The config make_control's plugs were built from: applying it unchanged must
+# keep both controllers.
+BASE_PLUGS = [
+  {
+    "name": "room-light",
+    "address": "x",
+    "label": "Room light",
+    "auto_off_after_s": AUTO_OFF_S,
+    "retries": 2,
+    "retry_delay_s": 0.0,
+  },
+  {"name": "desk-lamp", "address": "y", "label": "Desk lamp", "retries": 2, "retry_delay_s": 0.0},
+]
+
+
+def _plugs(**changes):
+  """BASE_PLUGS with per-plug overrides: _plugs(room_light={"label": "L"})."""
+  return [{**p, **changes.get(p["name"].replace("-", "_"), {})} for p in BASE_PLUGS]
+
+
+def test_apply_config_updates_refresh_and_plug_settings_in_place():
   ctl, _, _ = make_control()
+  before = dict(ctl._plugs)
   ctl.apply_config(
     {
       "control": {
         "refresh": {"jetson_s": 11.0, "plug_s": 22.0},
-        "plugs": [
-          {"name": "room-light", "retries": 5, "retry_delay_s": 0.5},
-          {"name": "desk-lamp"},
-          {"name": "new-plug", "retries": 9},  # not running: ignored until restart
-        ],
+        "plugs": _plugs(
+          room_light={"retries": 5, "retry_delay_s": 0.5, "label": "Ceiling"},
+          desk_lamp={"retries": None, "retry_delay_s": None},
+        ),
       }
     }
   )
   assert ctl._jetson_refresh_s == 11.0
   assert ctl._plug_refresh_s == 22.0
-  # Each plug's retry policy comes from its own entry, updated in place; an
-  # entry without one falls back to the defaults.
+  # Same binding: the running controllers are kept and reconfigured.
+  assert ctl._plugs["room-light"] is before["room-light"]
+  assert ctl._plugs["desk-lamp"] is before["desk-lamp"]
   room, desk = ctl._plugs["room-light"]._cfg, ctl._plugs["desk-lamp"]._cfg
   assert (room.retries, room.retry_delay_s) == (5, 0.5)
+  # An entry without a retry policy falls back to the defaults.
   assert (desk.retries, desk.retry_delay_s) == (3, 0.2)
-  assert "new-plug" not in ctl._plugs
+  assert ctl.state().plugs["room-light"].label == "Ceiling"
 
 
-def test_apply_config_does_not_rebind_plug_addresses():
-  # Restart-only: the physical device a plug actuates must NOT change on reload.
-  ctl, _, _ = make_control()
-  before = {name: p._cfg.address for name, p in ctl._plugs.items()}
+def test_reloaded_auto_off_counts_from_turn_on():
+  clock = _Clock()
+  ctl, _, _ = make_control(now=clock)
+  ctl.plug_on("room-light")
+  clock.t += 600
+  # Shortened to 15 min: 5 min left, not a fresh 15.
+  ctl.apply_config({"control": {"plugs": _plugs(room_light={"auto_off_after_s": 900})}})
+  clock.t += 299
+  ctl.check_auto_off()
+  assert ctl.state().plugs["room-light"].on is True
+  clock.t += 1
+  ctl.check_auto_off()
+  assert ctl.state().plugs["room-light"].on is False
+
+
+def test_reload_adding_auto_off_to_a_plug_long_on_switches_it_off():
+  clock = _Clock()
+  ctl, _, _ = make_control(now=clock)
+  ctl.plug_on("desk-lamp")  # no auto-off configured
+  assert ctl.state().plugs["desk-lamp"].auto_off_at is None
+  clock.t += 2 * 86400
+  ctl.apply_config({"control": {"plugs": _plugs(desk_lamp={"auto_off_after_s": 3600})}})
+  assert ctl.state().plugs["desk-lamp"].auto_off_at is not None
+  ctl.check_auto_off()
+  assert ctl.state().plugs["desk-lamp"].on is False
+
+
+def test_reload_removing_auto_off_stops_the_timer():
+  clock = _Clock()
+  ctl, _, _ = make_control(now=clock)
+  ctl.plug_on("room-light")
+  ctl.apply_config({"control": {"plugs": _plugs(room_light={"auto_off_after_s": None})}})
+  assert ctl.state().plugs["room-light"].auto_off_at is None
+  clock.t += AUTO_OFF_S * 2
+  ctl.check_auto_off()
+  assert ctl.state().plugs["room-light"].on is True
+
+
+def test_reload_adds_a_plug_and_reads_its_state(monkeypatch):
+  published = []
+  ctl, _, pub = make_control(published=published)
   ctl.apply_config(
     {
       "control": {
-        "plugs": [{"name": "room-light", "address": "999.999.999.999", "retries": 4}],
+        "plugs": [*BASE_PLUGS, {"name": "fan", "driver": "fake", "auto_off_after_s": 60}],
       }
     }
   )
-  after = {name: p._cfg.address for name, p in ctl._plugs.items()}
-  assert after == before  # addresses unchanged (reload ignores plug bindings)
+  assert list(ctl._plugs) == ["room-light", "desk-lamp", "fan"]
+  fan = ctl.state().plugs["fan"]
+  # The fake bulb starts on; read straight away, so the timer is running.
+  assert fan.on is True and fan.verified is True and fan.auto_off_at is not None
+  assert any(t == "arm/supervisor/plug/fan" for t, *_ in pub)
+  client, _ = make_client(monkeypatch, control=ctl)
+  with client:
+    assert client.post("/control/plugs/fan/off").status_code == 200
+
+
+def test_reload_removes_a_plug(monkeypatch):
+  clock = _Clock()
+  ctl, _, _ = make_control(now=clock)
+  ctl.plug_on("room-light")
+  ctl.apply_config({"control": {"plugs": BASE_PLUGS[1:]}})
+  assert list(ctl.state().plugs) == ["desk-lamp"]
+  clock.t += AUTO_OFF_S
+  ctl.check_auto_off()  # its timer went with it: no KeyError
+  client, _ = make_client(monkeypatch, control=ctl)
+  with client:
+    assert client.post("/control/plugs/room-light/on").status_code == 404
+
+
+def test_reload_follows_config_order():
+  ctl, _, _ = make_control()
+  ctl.apply_config({"control": {"plugs": list(reversed(BASE_PLUGS))}})
+  assert list(ctl.state().plugs) == ["desk-lamp", "room-light"]
+
+
+def test_reload_rebinding_a_plug_builds_a_new_controller():
+  from supervisor.wiz import WizBulb
+
+  clock = _Clock()
+  ctl, _, _ = make_control(now=clock)
+  old = ctl._plugs["room-light"]
+  ctl.plug_on("room-light")
+  clock.t += 1000
+  ctl.apply_config({"control": {"plugs": _plugs(room_light={"driver": "fake"})}})
+  new = ctl._plugs["room-light"]
+  assert new is not old and new.binding == ("x", "fake", "ok")
+  # The state was re-read from the new device and its countdown starts now.
+  light = ctl.state().plugs["room-light"]
+  assert light.on is True and light.verified is True
+  clock.t += AUTO_OFF_S - 1
+  ctl.check_auto_off()
+  assert ctl.state().plugs["room-light"].on is True
+  # And a changed address with the real driver gets a real bulb for it.
+  ctl.apply_config(
+    {"control": {"plugs": _plugs(room_light={"driver": "wiz", "address": "192.0.2.1"})}}
+  )
+  assert isinstance(ctl._plugs["room-light"]._bulb, WizBulb)
+  assert ctl._plugs["room-light"]._bulb is not new._bulb
+
+
+def test_command_finishing_after_its_plug_was_removed_is_not_cached():
+  ctl, _, pub = make_control()
+  bulb = ctl._plugs["desk-lamp"]._bulb
+  real_turn_on = bulb.turn_on
+
+  async def turn_on_racing_a_reload():
+    ctl.apply_config({"control": {"plugs": BASE_PLUGS[:1]}})
+    await real_turn_on()
+
+  bulb.turn_on = turn_on_racing_a_reload
+  ps = ctl.plug_on("desk-lamp")
+  assert ps.on is True  # the old device did switch
+  assert "desk-lamp" not in ctl.state().plugs
+  assert "desk-lamp" not in ctl._on_since
+  assert not any(t == "arm/supervisor/plug/desk-lamp" for t, *_ in pub)
+
+
+def test_refresh_result_for_a_replaced_plug_is_dropped():
+  ctl, _, _ = make_control()
+  old = ctl._plugs["room-light"]
+  ctl.apply_config({"control": {"plugs": _plugs(room_light={"driver": "fake", "mode": "drop"})}})
+  before = ctl.state().plugs["room-light"]
+  old._bulb._on = False
+  ctl._refresh_plug("room-light", old)  # a refresh that started before the swap
+  assert ctl.state().plugs["room-light"] == before
+
+
+def test_reload_rebuilds_jetson_client_only_when_its_config_changes():
+  import supervisor.control as control_mod
+
+  built = []
+
+  class RecordingClient:
+    def __init__(self, cfg):
+      self.cfg = cfg
+      self.closed = False
+      built.append(self)
+
+    def close(self):
+      self.closed = True
+
+  ctl, fake, _ = make_control()
+  ctl._jetson_state = {"state": "active"}
+  orig = control_mod.JetsonClient
+  control_mod.JetsonClient = RecordingClient
+  try:
+    # No jetson block, as at startup in make_control: the client is untouched.
+    ctl.apply_config({"control": {}})
+    assert ctl._jetson is fake
+
+    jetson = {"base_url": "http://192.0.2.40:8080", "timeout_s": 0.01}
+    ctl.apply_config({"control": {"jetson": jetson}})
+    first = ctl._jetson
+    assert first is built[0] and first.cfg.base_url == "http://192.0.2.40:8080"
+    assert ctl.state().jetson is None  # cached view of the old Jetson dropped
+
+    ctl.apply_config({"control": {"jetson": dict(jetson)}})
+    assert ctl._jetson is first and len(built) == 1
+
+    ctl.apply_config({"control": {"jetson": {**jetson, "auth_token": "t"}}})
+    assert ctl._jetson is built[1]
+    ctl.apply_config({"control": {}})
+    assert ctl._jetson is None
+  finally:
+    control_mod.JetsonClient = orig
+  import pytest
+
+  with pytest.raises(JetsonError):
+    ctl.pause()
+  # Old clients are closed after the grace period (timeout_s + 1s).
+  import time
+
+  time.sleep(1.2)
+  assert first.closed and built[1].closed
+
+
+def test_reload_applies_anomaly_limits():
+  from fessel_schemas import AnomalyType
+
+  ctl, _, _ = make_control()
+  for i in range(5):
+    ctl.anomalies.note_event(AnomalyType.safe_box_violation, {"ts": str(i)})
+  ctl.apply_config({"anomalies": {"log_cap": 3, "recent_cap": 2, "heartbeat_staleness_s": 1.5}})
+  # Newest first; shrinking keeps the newest.
+  assert [e.ts for e in ctl.anomalies.recent()] == ["4", "3"]
+  assert [e.ts for e in ctl.anomalies._log] == ["4", "3", "2"]
+  assert ctl.anomalies._staleness_s == 1.5
+
+
+def test_reload_logs_restart_only_changes(caplog):
+  import logging
+
+  from supervisor.app import _log_restart_only_changes
+
+  running = {"mqtt": {"host": "a"}, "http": {"port": 8443}, "control": {}}
+  with caplog.at_level(logging.WARNING, logger="supervisor.app"):
+    _log_restart_only_changes(running, {**running, "control": {"refresh": {"plug_s": 1}}})
+    assert not caplog.records
+    _log_restart_only_changes(running, {**running, "http": {"port": 9000}, "storage": {}})
+  (rec,) = caplog.records
+  assert "restart_required" in rec.getMessage() and "http,storage" in rec.getMessage()
 
 
 def test_validate_config_rejects_bad_tunables():
@@ -658,9 +870,26 @@ def test_validate_config_rejects_bad_tunables():
   with pytest.raises(ValueError):
     ControlPlane.validate_config({"control": {"refresh": {"jetson_s": 0}}})
   with pytest.raises(ValueError, match="retries"):
-    ControlPlane.validate_config({"control": {"plugs": [{"name": "a", "retries": 0}]}})
+    ControlPlane.validate_config(
+      {"control": {"plugs": [{"name": "a", "address": "x", "retries": 0}]}}
+    )
   with pytest.raises(ValueError, match="retry_delay_s"):
-    ControlPlane.validate_config({"control": {"plugs": [{"name": "a", "retry_delay_s": -1}]}})
+    ControlPlane.validate_config(
+      {"control": {"plugs": [{"name": "a", "address": "x", "retry_delay_s": -1}]}}
+    )
+  # A real plug without an address is refused on reload as at startup.
+  with pytest.raises(ValueError, match="address"):
+    ControlPlane.validate_config({"control": {"plugs": [{"name": "a"}]}})
+  with pytest.raises(ValueError, match="jetson.timeout_s"):
+    ControlPlane.validate_config({"control": {"jetson": {"base_url": "http://j", "timeout_s": 0}}})
+  with pytest.raises(ValueError, match="jetson.base_url"):
+    ControlPlane.validate_config({"control": {"jetson": {"base_url": 5}}})
+  with pytest.raises(ValueError, match="jetson.base_url"):
+    ControlPlane.validate_config({"control": {"jetson": {"base_url": "192.168.1.40:8080"}}})
+  with pytest.raises(ValueError, match="log_cap"):
+    ControlPlane.validate_config({"anomalies": {"log_cap": 0}})
+  with pytest.raises(ValueError, match="heartbeat_staleness_s"):
+    ControlPlane.validate_config({"anomalies": {"heartbeat_staleness_s": "6s"}})
   # The removed shared block is refused on reload too.
   with pytest.raises(ValueError, match="control.wiz"):
     ControlPlane.validate_config({"control": {"wiz": {"retries": 3}}})
@@ -669,7 +898,9 @@ def test_validate_config_rejects_bad_tunables():
     {
       "control": {
         "refresh": {"jetson_s": 5, "plug_s": 10},
-        "plugs": [{"name": "a", "retries": 3, "retry_delay_s": 0.2}],
-      }
+        "plugs": [{"name": "a", "address": "x", "retries": 3, "retry_delay_s": 0.2}],
+        "jetson": {"base_url": "http://j", "timeout_s": 3.0},
+      },
+      "anomalies": {"log_cap": 50, "recent_cap": 5, "heartbeat_staleness_s": 6.0},
     }
   )
