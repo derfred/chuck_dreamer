@@ -110,7 +110,9 @@ def cmd_info(cfg, backend) -> None:
       continue
     half = (c.range_max - c.range_min) / 2 * 360.0 / 4095.0
     print(f"  {name:<14s} {c.range_min:>7d} {c.range_max:>7d} {-half:>8.1f} {half:>8.1f}")
-    lim = math.radians(max(half - _MARGIN_DEG, 0.0))
+    # Rounded *inward* to the printed precision, so pasting the printed
+    # numbers can never land a hair outside the servo range.
+    lim = math.floor(math.radians(max(half - _MARGIN_DEG, 0.0)) * 1000.0) / 1000.0
     lo_s.append(-lim)
     hi_s.append(lim)
   lo, hi = backend.joint_limits()
@@ -123,7 +125,10 @@ def cmd_info(cfg, backend) -> None:
   print("configured joint_limits:")
   print(f"  lower: {_fmt_pose(lo)}")
   print(f"  upper: {_fmt_pose(hi)}")
-  outside = [JOINTS[i] for i in range(5) if lo[i] < lo_s[i] - 1e-6 or hi[i] > hi_s[i] + 1e-6]
+  # Tolerance of 1e-3 rad (0.06 deg): limits are typed in at 3 decimals, and
+  # nothing below that is a real disagreement with the servo range.
+  tol = 1e-3
+  outside = [JOINTS[i] for i in range(5) if lo[i] < lo_s[i] - tol or hi[i] > hi_s[i] + tol]
   narrower = [JOINTS[i] for i in range(5) if lo[i] > lo_s[i] + 0.05 or hi[i] < hi_s[i] - 0.05]
   if outside:
     print(f"  ! wider than the servo range on: {', '.join(outside)} (servo will clip; runtime won't know)")
