@@ -17,6 +17,7 @@ POLICY_SHORTHANDS = {
   "go_to_pose": "chuck_dreamer.runtime.sources:GoToPose",
   "sine_sweep": "chuck_dreamer.runtime.sources:SineSweep",
   "manual":     "chuck_dreamer.runtime.sources:ManualPolicy",
+  "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
 }
 
 
@@ -31,7 +32,7 @@ def _policy_target(policy: str | None) -> str | None:
                    "e.g. chuck_dreamer.runtime.mujoco_backend:MujocoBackend")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
-                   "'sine_sweep' | 'manual', or any import path (alias for "
+                   "'sine_sweep' | 'manual' | 'poses', or any import path (alias for "
                    "-o runtime.policy.target=...). Params in config that the "
                    "chosen policy does not take are ignored with a warning; "
                    "tune it with -o runtime.policy.params.X=...")

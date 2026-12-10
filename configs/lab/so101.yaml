@@ -1,0 +1,61 @@
+# Lab overlay for the real SO-101 follower -- see docs/lab/hardware-playbook.md.
+#
+# Copy to configs/local_arm.yaml (gitignored) and fill in the ??? values:
+#   cp configs/lab/so101.yaml configs/local_arm.yaml
+#   python main.py -c configs/local_arm.yaml run --policy poses ...
+#
+# Values marked ??? are per-arm; the runtime refuses to start until they are
+# set. `scripts/lab/probe_joints.py ... info|pose` prints them.
+runtime:
+  policy_rate_hz: 10
+
+  backend:
+    target: "chuck_dreamer.runtime.feetech_backend:FeetechBackend"
+    params:
+      port: ???              # e.g. /dev/ttyACM0 (Linux), /dev/tty.usbmodemXXXX (macOS)
+      # MUST be the same id the arm was calibrated / teleoperated with
+      # (lerobot-teleoperate --robot.id=<this>). A different id = a different
+      # calibration file = every angle shifted.
+      calibration_id: ???
+      # Rest pose, radians, follower order. Take it from `probe_joints.py pose`
+      # with the arm resting where it should start every run (playbook 1.4).
+      home_qpos: ???
+      use_degrees: true
+      # Keep holding the last pose when the runtime exits, instead of dropping
+      # the arm. Make it limp on purpose with `probe_joints.py watch`.
+      disable_torque_on_disconnect: false
+      # Servo position-loop gains, written on every connect. null = lerobot's
+      # default (P=16, I=0, D=32). Playbook step 2.4 raises P if joints sag.
+      position_p_coefficient: null
+      position_i_coefficient: null
+      position_d_coefficient: null
+
+  control_loop:
+    rate_hz: 50.0
+    # Real-arm envelope in lerobot's frame (= so101_new_calib URDF). These are
+    # the URDF ranges; REPLACE them with the `suggested joint_limits` printed by
+    # `probe_joints.py info` (playbook 1.2). The defaults in default.yaml are
+    # the MuJoCo model's and clip shoulder_lift above ~+10 deg on this arm.
+    joint_limits:
+      lower: [-1.92, -1.74, -1.69, -1.65, -2.74, -0.174]
+      upper: [ 1.92,  1.74,  1.69,  1.65,  2.84,  1.745]
+    safety:
+      max_velocity: 0.5        # rad/s -- gentle while debugging; raise in phase 5
+      max_acceleration: 1.0    # rad/s^2
+      coast_to_stop_time: 0.2
+      workspace: null          # enable only after FK is validated (playbook phase 6)
+      workspace_margin_m: 0.05
+    read:
+      budget_s: max
+      stale_hold_s: 0.1
+
+  # Default policy: hold the home pose (playbook overrides it per step).
+  policy:
+    target: "chuck_dreamer.runtime.sources:GoToPose"
+    params:
+      q_goal: null
+      duration_s: 4.0
+
+  logging:
+    rerun:
+      rrd_dir: "runtime_logs/lab"

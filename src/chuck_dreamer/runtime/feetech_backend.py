@@ -163,6 +163,9 @@ class FeetechBackend:
     calibrate: bool = True,
     max_relative_target: float | None = None,
     disable_torque_on_disconnect: bool = True,
+    position_p_coefficient: int | None = None,
+    position_i_coefficient: int | None = None,
+    position_d_coefficient: int | None = None,
   ) -> None:
     lo = np.asarray(lower, dtype=np.float64)
     hi = np.asarray(upper, dtype=np.float64)
@@ -204,6 +207,16 @@ class FeetechBackend:
     self._calibrate                       = bool(calibrate)
     self._max_relative_target             = max_relative_target
     self._disable_torque_on_disconnect    = bool(disable_torque_on_disconnect)
+    # Servo position-loop gains, written by lerobot's configure() on every
+    # connect. None keeps lerobot's own default (P=16, I=0, D=32 in 0.6.1); a
+    # low P is the usual reason a joint sags short of its target under gravity.
+    self._servo_gains                     = {
+      k: int(v) for k, v in (
+        ("position_p_coefficient", position_p_coefficient),
+        ("position_i_coefficient", position_i_coefficient),
+        ("position_d_coefficient", position_d_coefficient),
+      ) if v is not None
+    }
 
     # Bus state. The control thread owns the bus (read_state /
     # write_positions); other threads observe via last_positions (cache only).
@@ -307,6 +320,7 @@ class FeetechBackend:
       use_degrees=self._use_degrees,
       max_relative_target=self._max_relative_target,
       disable_torque_on_disconnect=self._disable_torque_on_disconnect,
+      **self._servo_gains,
     )
     self._follower = SO101Follower(cfg)
     self._follower.connect(calibrate=self._calibrate)

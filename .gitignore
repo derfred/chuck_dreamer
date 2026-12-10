@@ -115,3 +115,6 @@ store
 docs/
 .kanbots/
 tmp
+
+# runtime telemetry recordings
+runtime_logs/
