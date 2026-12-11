@@ -213,6 +213,30 @@ runtime:
   #             slow_decimation: 25, slow_max_skips: 200, stale_after_s: 0.1,
   #             # Health thresholds raised as flags on the ControlState.
   #             temp_limit_c: 65.0, load_limit: 0.9, volt_min: 9.0 }
+  # Or an ideal simulated SO-101 (`--backend sim`): the real FeetechBackend
+  # driving an emulated lerobot follower + servo bus, so bus timing, budgeted
+  # reads, quantisation and command latency behave as on hardware while the
+  # arm itself is ideal (no gravity, trapezoidal servo profiles). Every param
+  # is optional; home_qpos defaults to joint_limits.home_qpos, else the box
+  # centre. FeetechBackend's scheduling/health params apply too.
+  #   target: "chuck_dreamer.runtime.sim_so101:SimSO101Backend"
+  #   params: { seed: 0, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0],
+  #             # Seconds per bus transaction (see sim_so101.BusTiming).
+  #             timing: { baudrate: 1000000, usb_latency_s: 0.0015, jitter_s: 0.0002,
+  #                       spike_prob: 0.0, spike_s: 0.005, error_prob: 0.0, timeout_s: 0.010 },
+  #             # Ideal STS3215 profile in encoder steps (see sim_so101.ServoDynamics).
+  #             dynamics: { max_speed: 3000, acceleration: 25400 },
+  #             # Ground truth (exact joint states, commands, bus reads, FK) as its
+  #             # own recording in runtime.logging.dir, named like the episode's:
+  #             # trace_name, or trace_prefix/trace_suffix (prefix defaults to
+  #             # the episode's, suffix to "episode-sim"; {episode} is the
+  #             # episode recording's name). Open both files to overlay them.
+  #             trace: true, trace_name: null, trace_prefix: null, trace_suffix: null,
+  #             # History kept in memory to rebuild it (~150 MB/h); the trace
+  #             # covers this last stretch. 0: keep none, write no trace.
+  #             trace_window_s: 3600,
+  #             # Joint-state resampling, and forward kinematics (0: none).
+  #             trace_rate_hz: 1000, trace_fk_rate_hz: 100 }
   backend:
     target: "chuck_dreamer.runtime.backend:FakeBackend"
     params: {}
@@ -329,11 +353,27 @@ runtime:
     #   params: { port: "/dev/tty.usbmodemXXX", calibration_id: null,
     #             use_degrees: true }
 
-  # Telemetry -> Rerun (spec §3.11)
+  # Recording: control telemetry + policy observations, one file per episode
+  # (spec §3.11).
   logging:
+    enabled: true          # false: record nothing (also: --no-log)
+    format: "rerun"        # rerun (.rrd) | hdf5 (reserved: recordings training can load; no writer yet)
+    dir: "runtime_logs/rrd"   # also: --log-dir
+    # File name, from a template. Either the whole template as `name`, or a
+    # `prefix` and/or `suffix` that compose as {prefix}-{suffix}-{time} (an
+    # unset prefix drops out with its dash; suffix defaults to "episode"):
+    #   (defaults)                         -> episode-20261211-055552
+    #   prefix: "lift"                     -> lift-episode-20261211-055552
+    #   name: "{policy}-{time:%H%M%S}"     -> go_to_pose-055552
+    # Placeholders: {time} (%Y%m%d-%H%M%S, or {time:<strftime>}), {policy},
+    # {backend} (CLI shorthand, else the class name in snake_case), {seed}.
+    # A taken name gets -1, -2, ... appended. Quote templates that start with
+    # "{", in YAML and on the command line: -o 'runtime.logging.name="{policy}-{time}"'.
+    name: null
+    prefix: null
+    suffix: null
     queue_maxsize: 10000
     rerun:
-      rrd_dir: "runtime_logs/rrd"
       obs_queue_maxsize: 256
 
   # Optional MuJoCo viewer (off by default -> headless / test-safe)

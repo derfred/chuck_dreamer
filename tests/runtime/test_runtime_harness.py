@@ -67,7 +67,7 @@ def _cfg(tmp_path: Path, **runtime_overrides):
     "control_loop": {"rate_hz": 200},
     "policy_rate_hz": 50,
     "sensors": [],   # explicit: no camera in these FakeBackend tests
-    "logging": {"rerun": {"rrd_dir": str(tmp_path / "rrd")}},
+    "logging": {"dir": str(tmp_path / "rrd")},
     "viewer": {"enabled": False},
   }
   cfg.runtime = merge_runtime(cfg.runtime, base, runtime_overrides)
@@ -188,7 +188,7 @@ def test_policy_observes_the_control_loops_own_state(tmp_path, fake_rerun):
   rt.policy_loop = PolicyLoop(
     rt.policy, rt.channel, rt.backend,
     rate_hz=float(cfg.runtime.policy_rate_hz), leader=rt.leader,
-    sensors=rt.sensors, perception=rt.perception, rerun_sink=rt.sink)
+    sensors=rt.sensors, perception=rt.perception, sink=rt.sink)
   rt.run()
 
   assert seen, "policy never ran"
@@ -406,7 +406,7 @@ def test_sim_camera_does_not_stall_control_loop(tmp_path):
                             "render_size": "240x320"}}],
     "perception": [{"target": "chuck_dreamer.runtime.perception:EePoseModule"}],
     "required_modalities": ["image", "ee"],
-    "logging": {"rerun": {"rrd_dir": str(tmp_path / "rrd")}},
+    "logging": {"dir": str(tmp_path / "rrd")},
     "viewer": {"enabled": False},
   }
   cfg.runtime = OmegaConf.merge(cfg.runtime, OmegaConf.create(base))

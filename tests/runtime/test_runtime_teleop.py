@@ -449,7 +449,7 @@ def _manual_cfg(tmp_path: Path, pose, **runtime_overrides):
     "control_loop": {"rate_hz": 200},
     "policy_rate_hz": 100,
     "sensors": [],   # FakeBackend has no MuJoCo scene for SimCameraSensor
-    "logging": {"rerun": {"rrd_dir": str(tmp_path / "rrd")}},
+    "logging": {"dir": str(tmp_path / "rrd")},
     "viewer": {"enabled": False},
     **_manual_policy(),
     "leader": {
@@ -566,7 +566,7 @@ def test_leader_health_reaches_the_policy_observation(tmp_path, fake_rerun):
   rt.policy_loop = PolicyLoop(
     rt.policy, rt.channel, rt.backend,
     rate_hz=float(rt.cfg.runtime.policy_rate_hz), leader=rt.leader,
-    sensors=rt.sensors, perception=rt.perception, rerun_sink=rt.sink)
+    sensors=rt.sensors, perception=rt.perception, sink=rt.sink)
   rt.run()
 
   assert seen, "policy never ran"
@@ -640,7 +640,7 @@ def test_estop_freezes_teleop(tmp_path, fake_rerun):
 def _build_only_cfg(tmp_path, **runtime_overrides):
   cfg = load_config()
   base = {"duration_s": 0.1, "sensors": [],
-          "logging": {"rerun": {"rrd_dir": str(tmp_path / "rrd")}}}
+          "logging": {"dir": str(tmp_path / "rrd")}}
   cfg.runtime = OmegaConf.merge(cfg.runtime, OmegaConf.create(base),
                                 OmegaConf.create(runtime_overrides))
   return cfg

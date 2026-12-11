@@ -283,3 +283,42 @@ class CsvSink(ManagedThread):
       for rec in self._queue.drain():
         write(rec)
       f.flush()
+
+
+class DiscardSink(ManagedThread):
+  """A :class:`~chuck_dreamer.runtime.recording.RecordingSink` that keeps
+  nothing (recording disabled).
+
+  The control loop always emits telemetry; this drains the queue so it does
+  not fill up and report drops when ``runtime.logging.enabled`` is false.
+  """
+
+  def __init__(self, queue_: TelemetryQueue) -> None:
+    super().__init__("runtime-discard")
+    self._queue = queue_
+    self._t0    = 0.0
+
+  @property
+  def path(self) -> Path | None:
+    return None
+
+  @property
+  def t0(self) -> float:
+    return self._t0
+
+  @property
+  def dropped(self) -> int:
+    return 0
+
+  def start(self, recording_id: str | None = None) -> None:   # type: ignore[override]
+    del recording_id
+    self._t0 = time.monotonic()
+    super().start()
+
+  def log_observation(self, obs: Any, *, step: int, t: float) -> None:
+    del obs, step, t
+
+  def _run(self) -> None:
+    while not self._stop.is_set():
+      self._queue.get(timeout=0.1)
+    self._queue.drain()

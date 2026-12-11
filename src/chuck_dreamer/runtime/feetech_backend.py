@@ -306,7 +306,15 @@ class FeetechBackend:
   def home_qpos(self) -> np.ndarray:
     return self._home.copy()
 
-  def start(self) -> None:
+  def _make_follower(self) -> Any:
+    """Construct the (unconnected) lerobot follower this backend drives.
+
+    The one seam between this backend and the hardware: everything else talks
+    to whatever this returns through lerobot's follower/bus surface.
+    :class:`~chuck_dreamer.runtime.sim_so101.SimSO101Backend` overrides it to
+    hand back a simulated arm, so the scheduling, decoding and fault handling
+    below run unchanged against the simulation.
+    """
     # Lazy import: keeps module import hardware-free (no serial libs loaded
     # unless a real follower is actually constructed). Mirrors the leader reader.
     from lerobot.robots.so_follower import (  # type: ignore[import-untyped]
@@ -322,7 +330,10 @@ class FeetechBackend:
       disable_torque_on_disconnect=self._disable_torque_on_disconnect,
       **self._servo_gains,
     )
-    self._follower = SO101Follower(cfg)
+    return SO101Follower(cfg)
+
+  def start(self) -> None:
+    self._follower = self._make_follower()
     self._follower.connect(calibrate=self._calibrate)
     # Prime the cache with one bus read on the (single) starting thread:
     # last_positions() is then always answerable without touching the bus,

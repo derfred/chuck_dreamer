@@ -93,6 +93,11 @@ class RerunSink(ManagedThread):
     return self._path
 
   @property
+  def t0(self) -> float:
+    """Monotonic instant that is zero on the recording's ``time`` timeline."""
+    return self._t0
+
+  @property
   def dropped(self) -> int:
     with self._dropped_lock:
       return self._dropped

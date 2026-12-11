@@ -13,6 +13,24 @@ import importlib
 from typing import Any, Mapping
 
 
+# Short names for the bundled policies and backends: the CLI's --policy /
+# --backend accept them, and recordings use them for {policy} / {backend}.
+POLICY_SHORTHANDS = {
+  "go_to_pose":   "chuck_dreamer.runtime.sources:GoToPose",
+  "sine_sweep":   "chuck_dreamer.runtime.sources:SineSweep",
+  "manual":       "chuck_dreamer.runtime.sources:ManualPolicy",
+  "poses":        "chuck_dreamer.runtime.sources:PoseSequence",
+  "figure_eight": "chuck_dreamer.runtime.sources:FigureEight",
+}
+
+BACKEND_SHORTHANDS = {
+  "fake":    "chuck_dreamer.runtime.backend:FakeBackend",
+  "mujoco":  "chuck_dreamer.runtime.mujoco_backend:MujocoBackend",
+  "feetech": "chuck_dreamer.runtime.feetech_backend:FeetechBackend",
+  "sim":     "chuck_dreamer.runtime.sim_so101:SimSO101Backend",
+}
+
+
 def import_symbol(path: str) -> Any:
   """Resolve a dotted ``"pkg.mod:name"`` or ``"pkg.mod.name"`` to an object."""
   if ":" in path:

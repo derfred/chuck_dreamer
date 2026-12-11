@@ -10,15 +10,14 @@ from omegaconf import OmegaConf
 from chuck_dreamer.config import load_config
 
 from ..cli import override_option
+from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS
 
 logger = logging.getLogger(__name__)
 
-POLICY_SHORTHANDS = {
-  "go_to_pose": "chuck_dreamer.runtime.sources:GoToPose",
-  "sine_sweep": "chuck_dreamer.runtime.sources:SineSweep",
-  "manual":     "chuck_dreamer.runtime.sources:ManualPolicy",
-  "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
-}
+
+def _backend_target(backend: str | None) -> str | None:
+  """Resolve a --backend shorthand to an import path; pass anything else through."""
+  return None if backend is None else BACKEND_SHORTHANDS.get(backend, backend)
 
 
 def _policy_target(policy: str | None) -> str | None:
@@ -28,11 +27,12 @@ def _policy_target(policy: str | None) -> str | None:
 
 @click.command("run")
 @click.option("--backend", default=None, type=str,
-              help="Backend import path (alias for -o runtime.backend.target=...). "
-                   "e.g. chuck_dreamer.runtime.mujoco_backend:MujocoBackend")
+              help="Backend: the shorthands 'fake' | 'mujoco' | 'feetech' | 'sim' "
+                   "(ideal simulated SO-101 behind the real Feetech backend), or any "
+                   "import path (alias for -o runtime.backend.target=...).")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
-                   "'sine_sweep' | 'manual' | 'poses', or any import path (alias for "
+                   "'sine_sweep' | 'manual' | 'poses' | 'figure_eight', or any import path (alias for "
                    "-o runtime.policy.target=...). Params in config that the "
                    "chosen policy does not take are ignored with a warning; "
                    "tune it with -o runtime.policy.params.X=...")
@@ -41,13 +41,14 @@ def _policy_target(policy: str | None) -> str | None:
               help="Open the MuJoCo 3D viewer (MujocoBackend only). Off by default.")
 @click.option("--duration", "duration_s", default=None, type=float,
               help="Run for this many seconds, then stop. Omit to run until Ctrl-C.")
-@click.option("--rrd-dir", "rrd_dir", default=None, type=str,
-              help="Rerun .rrd output directory "
-                   "(alias for -o runtime.logging.rerun.rrd_dir=...).")
+@click.option("--log-dir", "--rrd-dir", "log_dir", default=None, type=str,
+              help="Recording output directory (alias for -o runtime.logging.dir=...).")
+@click.option("--log/--no-log", "log", default=None,
+              help="Record the run (default) or not (alias for -o runtime.logging.enabled=...).")
 @click.option("--seed", default=None, type=int, help="Random seed (random if omitted)")
 @override_option
 @click.pass_context
-def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, rrd_dir, seed, overrides):
+def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, log_dir, log, seed, overrides):
   """Run the runtime: spin the control + policy loops against a backend."""
   from chuck_dreamer.runtime.harness import Runtime
 
@@ -66,14 +67,15 @@ def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, rrd_dir, seed
     overrides=overrides,
     aliases={
       "seed":                       seed,
-      "runtime.backend.target":     backend,
+      "runtime.backend.target":     _backend_target(backend),
       "runtime.policy.target":      _policy_target(policy),
       "runtime.leader.enabled":     leader_enabled,
       "runtime.leader.target":      leader_target,
       "runtime.leader.params.port": leader_port,
       "runtime.viewer.enabled":     viewer,
       "runtime.duration_s":         duration_s,
-      "runtime.logging.rerun.rrd_dir": rrd_dir,
+      "runtime.logging.dir":        log_dir,
+      "runtime.logging.enabled":    log,
     },
   )
   click.echo("Runtime config:")
