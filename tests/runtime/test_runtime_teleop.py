@@ -566,7 +566,7 @@ def test_leader_health_reaches_the_policy_observation(tmp_path, fake_rerun):
   rt.policy_loop = PolicyLoop(
     rt.policy, rt.channel, rt.backend,
     rate_hz=float(rt.cfg.runtime.policy_rate_hz), leader=rt.leader,
-    sensors=rt.sensors, perception=rt.perception, rerun_sink=rt.sink)
+    sensors=rt.sensors, perception=rt.perception, sink=rt.sink)
   rt.run()
 
   assert seen, "policy never ran"

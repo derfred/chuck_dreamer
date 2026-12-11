@@ -30,12 +30,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+  from .modalities import RuntimeObservation
 
 __all__ = [
   "FORMATS",
   "EpisodeAware",
   "EpisodeOutput",
+  "RecordingSink",
   "component_name",
   "resolve_name",
 ]
@@ -190,3 +194,40 @@ class EpisodeAware(Protocol):
   def on_episode_start(self, output: EpisodeOutput) -> None: ...
 
   def on_episode_end(self, output: EpisodeOutput) -> None: ...
+
+
+class RecordingSink(Protocol):
+  """Where an episode's telemetry and observations are recorded.
+
+  The harness starts one per episode; the control loop feeds it through the
+  shared :class:`~chuck_dreamer.runtime.telemetry.TelemetryQueue`, the policy
+  loop through :meth:`log_observation`. Implementations:
+  :class:`~chuck_dreamer.runtime.rerun_sink.RerunSink` (``format: rerun``) and
+  :class:`~chuck_dreamer.runtime.telemetry.DiscardSink` (recording disabled).
+  """
+
+  @property
+  def path(self) -> Path | None:
+    """The recording file, once started (``None`` if nothing is written)."""
+    ...
+
+  @property
+  def t0(self) -> float:
+    """Monotonic instant at zero on the recording's ``time`` timeline."""
+    ...
+
+  @property
+  def dropped(self) -> int:
+    """Observations dropped because the sink fell behind."""
+    ...
+
+  def start(self, recording_id: str) -> None: ...
+
+  def stop(self) -> None: ...
+
+  def log_observation(self, obs: RuntimeObservation, *, step: int, t: float) -> None:
+    """Record one policy step; ``t`` is a raw ``time.monotonic()`` stamp.
+
+    Called on the policy thread, so it must not block.
+    """
+    ...

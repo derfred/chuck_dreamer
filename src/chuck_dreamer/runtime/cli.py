@@ -32,7 +32,7 @@ def _policy_target(policy: str | None) -> str | None:
                    "import path (alias for -o runtime.backend.target=...).")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
-                   "'sine_sweep' | 'manual' | 'poses', or any import path (alias for "
+                   "'sine_sweep' | 'manual' | 'poses' | 'figure_eight', or any import path (alias for "
                    "-o runtime.policy.target=...). Params in config that the "
                    "chosen policy does not take are ignored with a warning; "
                    "tune it with -o runtime.policy.params.X=...")

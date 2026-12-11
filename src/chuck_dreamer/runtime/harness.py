@@ -44,7 +44,7 @@ from .modalities import (
   required_modalities,
 )
 from .perception import PerceptionPipeline
-from .recording import EpisodeAware, EpisodeOutput, component_name
+from .recording import EpisodeAware, EpisodeOutput, RecordingSink, component_name
 from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS, construct, import_symbol
 from .rerun_sink import RerunSink
 from .telemetry import DiscardSink, TelemetryQueue, TelemetryRecord
@@ -71,7 +71,7 @@ class PolicyLoop(PacedLoop):
     leader: "LeaderReader | None" = None,
     sensors: "list[Sensor] | None" = None,
     perception: PerceptionPipeline | None = None,
-    rerun_sink: RerunSink | None = None,
+    sink: RecordingSink | None = None,
     telemetry: TelemetryQueue | None = None,
   ) -> None:
     super().__init__("runtime-policy", rate_hz)
@@ -81,7 +81,7 @@ class PolicyLoop(PacedLoop):
     self._leader     = leader
     self._sensors    = sensors or []
     self._perception = perception or PerceptionPipeline([])
-    self._rerun_sink = rerun_sink
+    self._sink       = sink
     self._telemetry  = telemetry
     # Only for the overrun event, which fires outside the loop body.
     self._step       = 0
@@ -129,8 +129,8 @@ class PolicyLoop(PacedLoop):
           action = self._policy.act(obs)
         self._channel.publish(action)
 
-      if self._rerun_sink is not None:
-        self._rerun_sink.log_observation(obs, step=step, t=t_mono)
+      if self._sink is not None:
+        self._sink.log_observation(obs, step=step, t=t_mono)
 
       if self._telemetry is not None:
         now = time.monotonic()
@@ -160,7 +160,7 @@ class Runtime:
     # 3. Channel, telemetry queue, recording sink, loops.
     self.channel   = ControlChannel()
     self.telemetry = TelemetryQueue(maxsize=int(rt_cfg.logging.queue_maxsize))
-    self.sink: RerunSink | DiscardSink
+    self.sink: RecordingSink
     if self.output.enabled:
       rerun_cfg = rt_cfg.logging.get("rerun") or {}
       self.sink = RerunSink(
@@ -185,8 +185,7 @@ class Runtime:
     self.policy_loop = PolicyLoop(
       self.policy, self.channel, self.backend,
       rate_hz=float(rt_cfg.policy_rate_hz), leader=self.leader,
-      sensors=self.sensors, perception=self.perception,
-      rerun_sink=self.sink if isinstance(self.sink, RerunSink) else None,
+      sensors=self.sensors, perception=self.perception, sink=self.sink,
       telemetry=self.telemetry,
     )
 

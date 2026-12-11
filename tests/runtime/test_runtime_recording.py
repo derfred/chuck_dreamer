@@ -139,3 +139,38 @@ def test_episode_aware_backends_are_told_about_the_episode(tmp_path, monkeypatch
   start, end = seen[0][1], seen[1][1]
   assert start.t0 is None and end.t0 == rt.sink.t0
   assert end.path == rt.sink.path
+
+
+def test_every_policy_shorthand_resolves():
+  from chuck_dreamer.runtime.registry import import_symbol
+
+  assert POLICY_SHORTHANDS["figure_eight"] == "chuck_dreamer.runtime.sources:FigureEight"
+  for short, target in {**POLICY_SHORTHANDS, **BACKEND_SHORTHANDS}.items():
+    if short != "mujoco":                       # needs the MuJoCo extras
+      assert callable(import_symbol(target)), short
+
+
+def test_the_policy_loop_records_to_any_sink(tmp_path):
+  from chuck_dreamer.runtime.harness import PolicyLoop
+  from chuck_dreamer.runtime.recording import RecordingSink
+  from chuck_dreamer.runtime.telemetry import DiscardSink
+
+  class _ListSink(DiscardSink):
+    """Not a RerunSink: records observations in a list."""
+
+    def __init__(self, queue_):
+      super().__init__(queue_)
+      self.steps: list[int] = []
+
+    def log_observation(self, obs, *, step, t):
+      self.steps.append(step)
+
+  rt   = _runtime(tmp_path, "runtime.logging.enabled=false")
+  sink = _ListSink(rt.telemetry)
+  _: RecordingSink = sink                       # satisfies the protocol (mypy)
+  rt.sink = sink
+  rt.policy_loop = PolicyLoop(
+    rt.policy, rt.channel, rt.backend, rate_hz=50.0, leader=rt.leader,
+    sensors=rt.sensors, perception=rt.perception, sink=sink)
+  rt.run()
+  assert sink.steps and sink.steps == list(range(len(sink.steps)))

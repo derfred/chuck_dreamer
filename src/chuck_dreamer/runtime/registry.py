@@ -16,10 +16,11 @@ from typing import Any, Mapping
 # Short names for the bundled policies and backends: the CLI's --policy /
 # --backend accept them, and recordings use them for {policy} / {backend}.
 POLICY_SHORTHANDS = {
-  "go_to_pose": "chuck_dreamer.runtime.sources:GoToPose",
-  "sine_sweep": "chuck_dreamer.runtime.sources:SineSweep",
-  "manual":     "chuck_dreamer.runtime.sources:ManualPolicy",
-  "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
+  "go_to_pose":   "chuck_dreamer.runtime.sources:GoToPose",
+  "sine_sweep":   "chuck_dreamer.runtime.sources:SineSweep",
+  "manual":       "chuck_dreamer.runtime.sources:ManualPolicy",
+  "poses":        "chuck_dreamer.runtime.sources:PoseSequence",
+  "figure_eight": "chuck_dreamer.runtime.sources:FigureEight",
 }
 
 BACKEND_SHORTHANDS = {
