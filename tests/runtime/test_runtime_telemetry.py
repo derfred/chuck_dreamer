@@ -178,3 +178,25 @@ def test_backend_s_includes_the_write_not_just_the_read():
 
   assert rec.read_state_s > 0 and rec.write_positions_s > 0
   assert rec.backend_s == pytest.approx(rec.read_state_s + rec.write_positions_s)
+
+
+def test_update_keeps_dt_when_a_later_call_omits_it():
+  # The control loop folds a tick in over several update() calls; only the
+  # first one carries dt, and the later ones must not reset it to zero.
+  rec = TelemetryRecord(t_wall=0.0, t_mono=0.0, tick=0)
+  rec.update(dt=0.02)
+  rec.update(q_cmd=np.zeros(2), limits={"clamped": True})
+  assert rec.dt == pytest.approx(0.02)
+  assert rec.clamped
+
+
+def test_policy_row_records_joint_space_goal_only():
+  from chuck_dreamer.policy import Action
+
+  rec = TelemetryRecord(t_wall=0.0, t_mono=0.0, tick=0)
+  rec.update_policy(action=Action(None, q=[0.1, 0.2]), dt=0.1)
+  np.testing.assert_allclose(rec.action_q, [0.1, 0.2])
+
+  cart = TelemetryRecord(t_wall=0.0, t_mono=0.0, tick=0)
+  cart.update_policy(action=Action(None, arm_pos=[0.2, 0.0, 0.1]), dt=0.1)
+  assert cart.action_q is None
