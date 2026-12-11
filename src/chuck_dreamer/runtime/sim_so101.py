@@ -40,6 +40,7 @@ chuck_dreamer.runtime.sim_so101:SimSO101Backend`` (or ``--backend sim``).
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -50,6 +51,8 @@ import numpy as np
 
 from .feetech_backend import FeetechBackend
 from .teleop import _LEADER_MOTORS, follower_qpos_to_action
+
+logger = logging.getLogger(__name__)
 
 # -- STS3215 constants (lerobot.motors.feetech.tables) ------------------------
 
@@ -313,6 +316,12 @@ class IdealArm:
     self._t      = float(t0)
     self._queue: list[tuple[float, np.ndarray]] = []
     self._lock   = threading.Lock()
+    # Everything the motion depends on: where it started and every goal that
+    # was latched, with the instant it landed. That is enough to recompute
+    # the exact state at any time afterwards (see replay()).
+    self.t0         = float(t0)
+    self.start      = start.copy()
+    self.goal_log: list[tuple[float, np.ndarray]] = []
 
   @property
   def t(self) -> float:
@@ -322,8 +331,10 @@ class IdealArm:
     """Latch ``goal_steps`` into the servos at ``t_arrive`` (clamped to limits)."""
     goal = np.clip(np.asarray(goal_steps, dtype=np.float64), self._lower, self._upper)
     with self._lock:
-      self._queue.append((max(float(t_arrive), self._t), goal))
+      event = (max(float(t_arrive), self._t), goal)
+      self._queue.append(event)
       self._queue.sort(key=lambda e: e[0])
+      self.goal_log.append(event)
 
   def advance(self, t: float) -> None:
     with self._lock:
@@ -344,6 +355,41 @@ class IdealArm:
     for servo in self.servos:
       servo.advance(dt)
     self._t = t
+
+  def replay(self, times: np.ndarray) -> dict[str, np.ndarray]:
+    """The exact servo state at each of ``times`` (ascending), from the goal log.
+
+    Re-runs the closed-form motion from :attr:`start` on a fresh set of
+    servos, so it does not disturb the live arm and can be called during or
+    after an episode. Returns ``(len(times), n)`` arrays of ``pos``/``vel``/
+    ``acc``/``goal`` in encoder steps (and steps/s, steps/s^2).
+    """
+    times = np.asarray(times, dtype=np.float64)
+    if np.any(np.diff(times) < 0):
+      raise ValueError("replay times must be ascending")
+    with self._lock:
+      events = sorted(self.goal_log, key=lambda e: e[0])
+    servos = [_Servo(p, V=self.dyn.max_speed, A=self.dyn.acceleration) for p in self.start]
+    out    = {k: np.empty((times.size, len(servos))) for k in ("pos", "vel", "acc", "goal")}
+    t_now, k = self.t0, 0
+
+    def step_to(t: float) -> None:
+      nonlocal t_now
+      if t > t_now:
+        for servo in servos:
+          servo.advance(t - t_now)
+        t_now = t
+
+    for i, t in enumerate(times):
+      while k < len(events) and events[k][0] <= t:
+        step_to(events[k][0])
+        for servo, g in zip(servos, events[k][1]):
+          servo.goal = float(g)
+        k += 1
+      step_to(float(t))
+      for key in out:
+        out[key][i] = [getattr(sv, key) for sv in servos]
+    return out
 
   def sample(self, t: float) -> dict[str, np.ndarray]:
     """Advance to ``t`` and return the servo state, still in physical units."""
@@ -458,6 +504,13 @@ class SimFeetechBus:
     # other servos' goals, which may still be in flight).
     self._goal_reg    = np.array([s.goal for s in arm.servos])
     self.stats        = {"reads": 0, "writes": 0, "errors": 0, "read_s": 0.0}
+    # Per-transaction trace, for after-the-fact analysis (see sim_trace.py):
+    #   reads:  (t_start, t_sample, t_end, addr, present position counts)
+    #   writes: (t_call, t_arrive, goal counts as written)
+    #   errors: (t_start, t_end, addr)
+    self.read_log: list[tuple[float, float, float, int, np.ndarray]] = []
+    self.write_log: list[tuple[float, float, np.ndarray]]            = []
+    self.error_log: list[tuple[float, float, int]]                   = []
 
   # -- id / name -------------------------------------------------------------
 
@@ -574,6 +627,7 @@ class SimFeetechBus:
         self._bus_free_at = t_end
         self.stats["errors"] += 1
         self.stats["read_s"] += t_end - t_start
+        self.error_log.append((t_start, t_end, addr))
         return _COMM_RX_CORRUPT
       # The servos latch their registers when the instruction reaches them.
       t_sample = t_start + t.usb_latency_s / 2 + t.wire_s(8 + n)
@@ -586,6 +640,8 @@ class SimFeetechBus:
       self._bus_free_at     = t_end
       self.stats["reads"]  += 1
       self.stats["read_s"] += t_end - t_start
+      present = np.array([regs[id_ - 1]["Present_Position"] for id_ in ids], dtype=np.float64)
+      self.read_log.append((t_start, t_sample, t_end, addr, present))
       return _COMM_SUCCESS
 
   def sync_read(self, data_name: str, motors=None, *, normalize: bool = True, num_retry: int = 0) -> dict[str, float]:
@@ -608,12 +664,14 @@ class SimFeetechBus:
     counts       = self._unnormalize(ids_values) if normalize and data_name in _NORMALIZED else {i: int(v) for i, v in ids_values.items()}
     t            = self.timing
     with self._lock:
-      t_start  = max(self._clock.now(), self._bus_free_at)
+      t_call   = self._clock.now()
+      t_start  = max(t_call, self._bus_free_at)
       t_arrive = t_start + t.usb_latency_s / 2 + t.wire_s(8 + len(counts) * (1 + length))
       if data_name == "Goal_Position" and self.torque:
         for id_, c in counts.items():
           self._goal_reg[id_ - 1] = c
         self.arm.set_goal(self._goal_reg.copy(), t_arrive)
+        self.write_log.append((t_call, t_arrive, self._goal_reg.copy()))
       self._bus_free_at     = t_arrive
       self.stats["writes"] += 1
       self._clock.sleep_until(self._clock.now() + t.write_call_s)
@@ -709,18 +767,31 @@ class SimSO101Follower:
     Ground truth for tests and analysis — not available on a real arm, and
     never used by the backend.
     """
-    s     = self.arm.sample(self.clock.now() if t is None else t)
-    ids   = range(1, len(_LEADER_MOTORS) + 1)
-    norm  = {i: self.bus._normalize_one(i, float(p)) for i, p in zip(ids, s["pos"])}
-    q     = np.empty(len(_LEADER_MOTORS))
-    for i, (m, id_) in enumerate(zip(_LEADER_MOTORS, ids)):
-      v = norm[id_]
+    s = self.arm.sample(self.clock.now() if t is None else t)
+    return self.steps_to_qpos(s["pos"])
+
+  def steps_to_qpos(self, steps: np.ndarray) -> np.ndarray:
+    """Encoder steps -> follower radians, through lerobot's normalisation.
+
+    Takes ``(n,)`` or ``(k, n)``; float steps are fine (the exact pose).
+    """
+    steps = np.asarray(steps, dtype=np.float64)
+    flat  = steps.reshape(-1, len(_LEADER_MOTORS))
+    q     = np.empty_like(flat)
+    for j, m in enumerate(_LEADER_MOTORS):
+      norm = np.array([self.bus._normalize_one(j + 1, float(v)) for v in flat[:, j]])
       if m == "gripper":
-        lo, hi = self._jaw
-        q[i]   = lo + (v / 100.0) * (hi - lo)
+        lo, hi  = self._jaw
+        q[:, j] = lo + (norm / 100.0) * (hi - lo)
       else:
-        q[i]   = math.radians(v)
-    return q
+        q[:, j] = np.radians(norm)
+    return q.reshape(steps.shape)
+
+  def rad_per_step(self) -> np.ndarray:
+    """Per-joint scale from encoder steps to radians (the mapping is linear)."""
+    lo = np.array([self.bus.calibration[m].range_min for m in _LEADER_MOTORS], dtype=np.float64)
+    hi = np.array([self.bus.calibration[m].range_max for m in _LEADER_MOTORS], dtype=np.float64)
+    return (self.steps_to_qpos(hi) - self.steps_to_qpos(lo)) / (hi - lo)
 
 
 def _ideal_calibration(jaw_lower: float, jaw_upper: float) -> dict[str, _Calibration]:
@@ -767,6 +838,12 @@ class SimSO101Backend(FeetechBackend):
   (that is how they arrive from config). ``seed`` fixes the bus's jitter,
   spike and error draws. ``q_init`` is where the arm sits at power-on; it
   defaults to ``home_qpos``.
+
+  ``trace`` (on by default) makes the harness write the episode's ground truth
+  -- exact joint states, every command and bus read, and their forward
+  kinematics -- to a separate ``<episode>-sim.rrd`` next to the runtime's
+  recording (see :mod:`~chuck_dreamer.runtime.sim_trace`). ``trace_rate_hz``
+  is the rate the closed-form motion is resampled at.
   """
 
   def __init__(
@@ -782,6 +859,9 @@ class SimSO101Backend(FeetechBackend):
     q_init: np.ndarray | None = None,
     num_read_retries: int = 2,
     clock: SimClock | None = None,
+    trace: bool = True,
+    trace_rate_hz: float = 1000.0,
+    fk_cfg: Any = None,
     **feetech_kwargs: Any,
   ) -> None:
     feetech_kwargs.pop("calibrate", None)       # the simulated arm ships calibrated
@@ -793,6 +873,9 @@ class SimSO101Backend(FeetechBackend):
     self._q_init           = self.home_qpos if q_init is None else np.asarray(q_init, dtype=np.float64)
     self._num_read_retries = int(num_read_retries)
     self._clock            = clock
+    self.trace             = bool(trace)
+    self._trace_rate_hz    = float(trace_rate_hz)
+    self._fk_cfg           = fk_cfg
     if self._q_init.shape != (self.n_joints,):
       raise ValueError(f"q_init must have shape ({self.n_joints},); got {self._q_init.shape}")
     self.sim: SimSO101Follower | None = None
@@ -825,6 +908,7 @@ class SimSO101Backend(FeetechBackend):
     params   = {k: _plain(v) for k, v in params.items()}
     if port is not None:
       params["port"] = port
+    params.setdefault("fk_cfg", cfg.runtime)
     return cls(lower=lower, upper=upper, home_qpos=home_arr, **params)
 
   def _make_follower(self) -> SimSO101Follower:
@@ -840,6 +924,35 @@ class SimSO101Backend(FeetechBackend):
     if self.sim is None:
       raise RuntimeError("SimSO101Backend.true_positions before start()")
     return self.sim.true_positions()
+
+  def collect_trace(self, *, rate_hz: float | None = None, with_fk: bool = True):
+    """The episode so far as a :class:`~chuck_dreamer.runtime.sim_trace.SimTrace`.
+
+    Forward kinematics comes from the runtime config's ``fk`` block (the same
+    tracker the control loop logs the tip from); without a usable model the
+    trace is joint-space only.
+    """
+    from .sim_trace import collect_trace
+
+    if self.sim is None:
+      raise RuntimeError("SimSO101Backend.collect_trace before start()")
+    tracker = None
+    if with_fk:
+      try:
+        from omegaconf import OmegaConf
+
+        from .workspace import build_ee_tracker
+        tracker = build_ee_tracker(self._fk_cfg if self._fk_cfg is not None else OmegaConf.create({}))
+      except Exception as exc:                              # noqa: BLE001
+        logger.warning("sim trace without Cartesian positions: %s", exc)
+    return collect_trace(self.sim, rate_hz=rate_hz or self._trace_rate_hz, tracker=tracker)
+
+  def write_trace(self, path, *, recording_id: str, t0: float, application_id: str = "chuck_dreamer"):
+    """Write the ground-truth trace to ``path`` (an ``.rrd``); returns the path."""
+    from .sim_trace import write_trace_rrd
+
+    return write_trace_rrd(self.collect_trace(), path, recording_id=recording_id, t0=t0,
+                           application_id=application_id)
 
 
 __all__ = [

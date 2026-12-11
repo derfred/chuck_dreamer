@@ -225,7 +225,10 @@ runtime:
   #             timing: { baudrate: 1000000, usb_latency_s: 0.0015, jitter_s: 0.0002,
   #                       spike_prob: 0.0, spike_s: 0.005, error_prob: 0.0, timeout_s: 0.010 },
   #             # Ideal STS3215 profile in encoder steps (see sim_so101.ServoDynamics).
-  #             dynamics: { max_speed: 3000, acceleration: 25400 } }
+  #             dynamics: { max_speed: 3000, acceleration: 25400 },
+  #             # Ground truth (exact joint states, commands, bus reads, FK) to
+  #             # <episode>-sim.rrd beside the episode; open both to overlay.
+  #             trace: true, trace_rate_hz: 1000 }
   backend:
     target: "chuck_dreamer.runtime.backend:FakeBackend"
     params: {}

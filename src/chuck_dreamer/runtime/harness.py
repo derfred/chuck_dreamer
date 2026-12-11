@@ -373,6 +373,17 @@ class Runtime:
           break
         self._shutdown.wait(1.0 / 60.0)
 
+  def _write_sim_trace(self) -> None:
+    """Simulated arms: the ground truth goes to ``<episode>-sim.rrd`` beside the recording."""
+    if not getattr(self.backend, "trace", False) or self.sink.path is None:
+      return
+    path = self.sink.path.with_name(f"{self._recording_id}-sim.rrd")
+    try:
+      self.backend.write_trace(path, recording_id=self._recording_id, t0=self.sink.t0)  # type: ignore[attr-defined]
+      logger.info("wrote simulated-arm ground truth to %s", path)
+    except Exception:                                       # noqa: BLE001
+      logger.exception("could not write the simulated-arm trace to %s", path)
+
   def shutdown(self) -> None:
     # stop new setpoints, brake, flush, tear down.
     self.policy_loop.stop()
@@ -385,6 +396,7 @@ class Runtime:
     self.control_loop.stop()
     self.backend.stop()
     self.sink.stop()  # drains both queues + flushes the .rrd (one per episode)
+    self._write_sim_trace()
     if self.telemetry.dropped:
       logger.warning("dropped %d telemetry records (queue full)", self.telemetry.dropped)
     if self.sink.dropped:

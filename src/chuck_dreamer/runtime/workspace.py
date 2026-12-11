@@ -113,6 +113,10 @@ class EeTracker:
     """Positional Jacobian at ``q``, for the five positioning joints."""
     return np.asarray(self._fk.jacobian(self.positioning(q), self._dq), dtype=np.float64)
 
+  def chain(self, q: np.ndarray) -> np.ndarray:
+    """``(6, 3)`` positions of the five joint frames and the tip, arm frame, metres."""
+    return np.asarray(self._fk.fk_chain(self.positioning(q), self._dq), dtype=np.float64)
+
   def positioning(self, q: np.ndarray) -> np.ndarray:
     """The five FK joints of ``q``, zero-padded if the arm reports fewer."""
     q = np.asarray(q, dtype=np.float64).reshape(-1)

@@ -302,7 +302,8 @@ def test_runtime_runs_against_the_simulated_arm(tmp_path, fake_rerun):
 
   cfg = load_config(overrides=[
     "runtime.backend.target=chuck_dreamer.runtime.sim_so101:SimSO101Backend",
-    "runtime.backend.params={seed: 0, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
+    # trace off: the fake rerun cannot write the ground-truth file (see test_runtime_sim_trace.py)
+    "runtime.backend.params={seed: 0, trace: false, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
     "runtime.duration_s=0.4",
     "runtime.sensors=[]",
     f"runtime.logging.rerun.rrd_dir={tmp_path}",
