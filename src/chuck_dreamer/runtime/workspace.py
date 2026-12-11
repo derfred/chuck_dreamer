@@ -19,7 +19,15 @@ the Cartesian half:
 * a **breach check**: if the *measured* tip is outside the box the envelope is
   already violated -- nothing the limiter does to the next command can undo
   that -- so it is reported as a breach and the loop latches an e-stop that
-  only an explicit ``release()`` clears.
+  only an explicit ``release()`` clears;
+* an optional **home funnel** (``workspace_funnel_m``): the box is widened to
+  the convex hull of itself and a small cube around the tip at the arm's home
+  (rest) pose. A box set *in front of* a folded rest pose does not contain it,
+  and with the box alone the arm could neither leave home (it would breach on
+  the first tick) nor return to it (the limiter stops it at the wall). The
+  funnel is the corridor between the two, tapering from the box down to the
+  rest pose, so a run can start and end at home while the rest of the motion
+  is still confined to the box.
 
 Only the outward component of a step is limited. A command that moves *away*
 from a near wall is never slowed, so the arm can always retreat from (and be
@@ -34,14 +42,14 @@ joints; the jaw does not move the tip and is passed through untouched.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 
 __all__ = [
-  "EeTracker", "WorkspaceBox", "WorkspaceLimiter", "WorkspaceLimit",
-  "build_ee_tracker", "build_workspace_limiter",
+  "EeTracker", "WorkspaceBox", "WorkspaceFunnel", "WorkspaceLimiter", "WorkspaceLimit",
+  "WorkspaceRegion", "build_ee_tracker", "build_workspace_limiter",
 ]
 
 # FK positions the tip from the first five joints; the jaw (joint 6) does not.
@@ -84,15 +92,91 @@ class WorkspaceBox:
     p = np.asarray(p, dtype=np.float64)
     return float(np.max(np.maximum(np.maximum(self.lower - p, p - self.upper), 0.0)))
 
-  def slack(self, p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Distance from ``p`` to the lower and upper wall on each axis.
+  @property
+  def halfspaces(self) -> tuple[np.ndarray, np.ndarray]:
+    """The box as ``A @ p <= b``: one unit outward normal per wall."""
+    eye = np.eye(3)
+    return np.vstack([-eye, eye]), np.concatenate([-self.lower, self.upper])
 
-    Both are clamped at zero: a point already outside has no remaining travel
-    in that direction, which is what the limiter needs (negative slack would
-    read as "may still move outward").
+
+class WorkspaceRegion(Protocol):
+  """What the limiter needs of an envelope: a convex region in the arm frame.
+
+  ``halfspaces`` is the region as ``A @ p <= b`` with *unit* outward normals,
+  so ``b - A @ p`` is the distance to each wall -- the quantity the slowdown
+  ramp is measured in.
+  """
+
+  @property
+  def halfspaces(self) -> tuple[np.ndarray, np.ndarray]: ...
+  def contains(self, p: np.ndarray, *, tol: float = 0.0) -> bool: ...
+  def outside_by(self, p: np.ndarray) -> float: ...
+
+
+@dataclass(frozen=True)
+class WorkspaceFunnel:
+  """The box widened by a funnel down to the tip's home (rest) position.
+
+  The region is the convex hull of the box's eight corners and of a cube of
+  half-width ``radius_m`` around ``home`` (the tip at the home pose). With home
+  outside the box that hull is the box plus a tapered corridor reaching back
+  to the rest pose; with home inside it is the box, grown by at most
+  ``radius_m`` around home.
+
+  The cube (rather than the bare point) is what lets the arm actually *sit*
+  at home: the measured rest pose never reproduces the configured one
+  exactly, and a region that ends in a point would put every real start a
+  hair outside it -- an immediate breach. It also gives the corridor some
+  width for the arc a joint-space move to or from home traces, which is not
+  the straight line between the two.
+
+  The hull is convex, so it carries the same guarantees as the box: the
+  limiter's straight-line taper keeps a step inside it, and a region that
+  contains both endpoints of a move contains the straight path between them.
+  """
+
+  box:      WorkspaceBox
+  home:     np.ndarray   # (3,) tip at the home pose, arm frame, metres
+  radius_m: float
+
+  def __post_init__(self) -> None:
+    from scipy.spatial import ConvexHull  # lazy: only funnel users pay for it
+
+    if not self.radius_m > 0.0:
+      raise ValueError(f"workspace funnel radius must be positive; got {self.radius_m}")
+    home = np.asarray(self.home, dtype=np.float64).reshape(3)
+    object.__setattr__(self, "home", home)
+
+    signs   = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=np.float64)
+    lo, hi  = self.box.lower, self.box.upper
+    corners = lo + (signs > 0) * (hi - lo)
+    points  = np.vstack([corners, home + self.radius_m * signs])
+
+    # Qhull triangulates each face, so a flat wall arrives as several facets
+    # with the same plane; collapse them so the per-tick check stays small.
+    eq     = ConvexHull(points).equations          # n . p + c <= 0, |n| = 1
+    eq     = np.unique(np.round(eq, 12), axis=0)
+    object.__setattr__(self, "_A", eq[:, :3].copy())
+    object.__setattr__(self, "_b", -eq[:, 3].copy())
+
+  @property
+  def halfspaces(self) -> tuple[np.ndarray, np.ndarray]:
+    return self._A, self._b  # type: ignore[attr-defined]
+
+  def contains(self, p: np.ndarray, *, tol: float = 0.0) -> bool:
+    """Whether ``p`` (arm frame, metres) is inside, allowing ``tol`` slop."""
+    A, b = self.halfspaces
+    return bool(np.all(A @ np.asarray(p, dtype=np.float64) <= b + tol))
+
+  def outside_by(self, p: np.ndarray) -> float:
+    """How far outside the region ``p`` is (metres); ``0.0`` when inside.
+
+    The largest wall violation: exact when one wall is crossed, a lower bound
+    on the true distance past an edge or corner -- the same convention as
+    :meth:`WorkspaceBox.outside_by`.
     """
-    p = np.asarray(p, dtype=np.float64)
-    return np.maximum(p - self.lower, 0.0), np.maximum(self.upper - p, 0.0)
+    A, b = self.halfspaces
+    return float(max(np.max(A @ np.asarray(p, dtype=np.float64) - b), 0.0))
 
 
 class EeTracker:
@@ -145,7 +229,10 @@ class WorkspaceLimit:
 
 
 class WorkspaceLimiter:
-  """Scales joint commands so the tip decelerates to a stop at the box wall.
+  """Scales joint commands so the tip decelerates to a stop at the envelope wall.
+
+  The envelope is a :class:`WorkspaceBox` or, with a home funnel, a
+  :class:`WorkspaceFunnel`; the limiter only sees its walls.
 
   One instance per control loop; ``limit`` is called on the control thread
   every tick and must stay cheap (it is two Pinocchio calls plus arithmetic).
@@ -156,7 +243,7 @@ class WorkspaceLimiter:
   def __init__(
     self,
     fk: Any,
-    box: WorkspaceBox,
+    region: WorkspaceRegion,
     *,
     margin_m: float = 0.05,
     dq: np.ndarray | None = None,
@@ -167,13 +254,20 @@ class WorkspaceLimiter:
     # Accept either a raw FK or an already-built tracker, so the control loop
     # can hand over the one it logs from and the tick's FK is shared.
     self._tracker  = fk if isinstance(fk, EeTracker) else EeTracker(fk, dq=dq)
-    self._box      = box
+    self._region   = region
     self._margin   = float(margin_m)
     self._verify_iters = int(verify_iters)
 
   @property
+  def region(self) -> WorkspaceRegion:
+    """The envelope actually enforced: the box, or the box plus its funnel."""
+    return self._region
+
+  @property
   def box(self) -> WorkspaceBox:
-    return self._box
+    """The configured box (without any funnel)."""
+    region = self._region
+    return region.box if isinstance(region, WorkspaceFunnel) else region  # type: ignore[return-value]
 
   @property
   def margin_m(self) -> float:
@@ -213,7 +307,7 @@ class WorkspaceLimiter:
     q_cmd  = np.asarray(q_cmd,  dtype=np.float64)
 
     p        = self.ee_pos(q_meas)
-    breach_m = self._box.outside_by(p)
+    breach_m = self._region.outside_by(p)
     if breach_m > 0.0:
       return q_meas.copy(), WorkspaceLimit(scale=0.0, breach_m=breach_m, ee_pos=p)
 
@@ -242,7 +336,7 @@ class WorkspaceLimiter:
     inside by the breach check above, so the worst case is a hold.
     """
     for _ in range(self._verify_iters):
-      if scale <= 0.0 or self._box.contains(self.ee_pos(q_meas + scale * step)):
+      if scale <= 0.0 or self._region.contains(self.ee_pos(q_meas + scale * step)):
         return scale
       scale *= 0.5
     return 0.0
@@ -250,26 +344,26 @@ class WorkspaceLimiter:
   def _scale_for(self, p: np.ndarray, dp: np.ndarray) -> float:
     """Largest ``s`` in [0, 1] with ``p + s*dp`` inside the ramped envelope.
 
-    Per axis and per wall: the outward part of the step may cover at most the
-    remaining distance to that wall, damped by ``d / margin`` once inside the
-    margin. The damping is what makes the limit a *velocity* constraint rather
-    than a position clip -- at ``d = margin`` the step passes untouched, and it
-    tapers linearly to zero as ``d -> 0``, so the tip converges on the wall
-    without ever crossing it. The binding axis wins, and the single scalar is
-    applied to every joint so the path keeps its direction.
+    Per wall: the outward part of the step may cover at most the remaining
+    distance to that wall, damped by ``d / margin`` once inside the margin.
+    The damping is what makes the limit a *velocity* constraint rather than a
+    position clip -- at ``d = margin`` the step passes untouched, and it tapers
+    linearly to zero as ``d -> 0``, so the tip converges on the wall without
+    ever crossing it. The binding wall wins, and the single scalar is applied
+    to every joint so the path keeps its direction. For the box the walls are
+    the six axis planes; a funnel adds its slanted ones.
     """
-    to_lower, to_upper = self._box.slack(p)
-    scale              = 1.0
-    for axis in range(3):
-      move = float(dp[axis])
-      if move == 0.0:
-        continue
-      # Distance to the wall this axis is moving toward.
-      d = float(to_upper[axis] if move > 0.0 else to_lower[axis])
-      # Allowed outward travel: the full step until the margin, then damped.
-      budget = d * min(d / self._margin, 1.0)
-      if abs(move) > budget:
-        scale = min(scale, budget / abs(move))
+    A, b = self._region.halfspaces
+    # Distance to each wall (clamped: a point already past a wall has no
+    # travel left toward it) and the step's outward component against it.
+    d     = np.maximum(b - A @ p, 0.0)
+    move  = A @ dp
+    out   = move > 0.0
+    if not np.any(out):
+      return 1.0
+    # Allowed outward travel: the full step until the margin, then damped.
+    budget = d[out] * np.minimum(d[out] / self._margin, 1.0)
+    scale  = float(np.min(np.minimum(budget / move[out], 1.0)))
     return max(0.0, min(1.0, scale))
 
 
@@ -306,7 +400,7 @@ def build_ee_tracker(cfg: DictConfig) -> EeTracker:
 
 
 def build_workspace_limiter(
-  cfg: DictConfig, *, tracker: EeTracker | None = None,
+  cfg: DictConfig, *, tracker: EeTracker | None = None, home_qpos: np.ndarray | None = None,
 ) -> WorkspaceLimiter | None:
   """Build the limiter from ``runtime.control_loop.safety.workspace``, or ``None``.
 
@@ -321,14 +415,29 @@ def build_workspace_limiter(
   The corners are arm-frame. A table-frame box would have to be rotated through
   ``table_to_arm`` first, and how that transform reaches the runtime is not
   settled; convert the bounds yourself for now.
+
+  ``control_loop.safety.workspace_funnel_m`` (metres, default off) widens the
+  box with a :class:`WorkspaceFunnel` down to the tip at ``home_qpos``, so an
+  arm that rests outside the box can still leave and return to its rest pose.
+  The value is the half-width of the cube kept around the home tip.
   """
   ws = OmegaConf.select(cfg, "control_loop.safety.workspace")
   if ws is None:
     return None
 
-  box = WorkspaceBox.from_corners(*_corners(ws))
+  box     = WorkspaceBox.from_corners(*_corners(ws))
+  tracker = tracker if tracker is not None else build_ee_tracker(cfg)
+
+  region: WorkspaceRegion = box
+  funnel = OmegaConf.select(cfg, "control_loop.safety.workspace_funnel_m")
+  if funnel is not None:
+    if home_qpos is None:
+      raise ValueError(
+        "runtime.control_loop.safety.workspace_funnel_m needs the arm's home pose "
+        "to anchor the funnel, and none was given")
+    region = WorkspaceFunnel(box, home=tracker(np.asarray(home_qpos)), radius_m=float(funnel))
 
   return WorkspaceLimiter(
-    tracker if tracker is not None else build_ee_tracker(cfg), box,
+    tracker, region,
     margin_m=float(OmegaConf.select(cfg, "control_loop.safety.workspace_margin_m") or 0.05),
   )
