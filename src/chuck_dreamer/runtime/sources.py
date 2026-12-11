@@ -143,3 +143,104 @@ class SineSweep:
 
   def act(self, obs: RuntimeObservation) -> Action:
     return Action(obs, q=self.target_at(obs.t))
+
+
+class PoseSequence:
+  """Visit a list of joint poses with holds, returning to the start in between.
+
+  The lab test pattern (docs/lab/hardware-playbook.md): every run starts and
+  ends at the reset (home) pose, so the arm never lunges at startup and is
+  back at rest when the runtime exits. The timeline built at :meth:`reset` is::
+
+      start -> pose_1 -> hold -> start -> hold -> pose_2 -> hold -> start -> ...
+
+  ``poses`` are per-joint vectors (radians, follower order). With
+  ``relative=True`` (the default) they are *offsets* from the reset pose, so a
+  single-joint step test reads ``[[0, 0.4, 0, 0, 0, 0]]`` whatever the arm's
+  home is; with ``relative=False`` they are absolute joint targets.
+
+  ``profile`` shapes each move: ``"minjerk"`` (smooth start and stop, zero
+  velocity and acceleration at both ends) or ``"linear"`` (constant velocity,
+  velocity steps at the ends -- what a naive scripted policy produces, useful
+  to see how the trajectory layer copes with it). ``return_home=False`` goes
+  pose to pose without visiting the start in between, still ending at the
+  start. ``repeats`` plays the whole sequence that many times.
+  """
+
+  def __init__(
+    self,
+    poses: Any,
+    move_s: float = 3.0,
+    hold_s: float = 3.0,
+    relative: bool = True,
+    return_home: bool = True,
+    profile: str = "minjerk",
+    repeats: int = 1,
+  ) -> None:
+    raw = np.asarray(_param(poses), dtype=np.float64)
+    if raw.ndim == 1:
+      raw = raw[None, :]
+    if raw.ndim != 2 or raw.shape[0] == 0:
+      raise ValueError(f"poses must be a non-empty list of joint vectors; got shape {raw.shape}")
+    if move_s <= 0 or hold_s < 0:
+      raise ValueError("move_s must be positive and hold_s non-negative")
+    if profile not in ("minjerk", "linear"):
+      raise ValueError(f"profile must be 'minjerk' or 'linear'; got {profile!r}")
+    if int(repeats) < 1:
+      raise ValueError("repeats must be >= 1")
+    self._poses       = raw
+    self._move        = float(move_s)
+    self._hold        = float(hold_s)
+    self._relative    = bool(relative)
+    self._return_home = bool(return_home)
+    self._profile     = profile
+    self._repeats     = int(repeats)
+    # (t_start, q_from, q_to) per move; holds are the gaps between moves.
+    self._moves: list[tuple[float, np.ndarray, np.ndarray]] = []
+    self._q_start: np.ndarray | None = None
+
+  def reset(self, scene_or_q0: Any) -> None:
+    q0 = _start_qpos(scene_or_q0)
+    if self._poses.shape[1] != q0.shape[0]:
+      raise ValueError(f"poses have {self._poses.shape[1]} joints; the arm has {q0.shape[0]}")
+    targets = [q0 + p if self._relative else p.copy() for p in self._poses]
+    waypoints: list[np.ndarray] = []
+    for _ in range(self._repeats):
+      for q in targets:
+        waypoints.append(q)
+        if self._return_home:
+          waypoints.append(q0.copy())
+    if not self._return_home:
+      waypoints.append(q0.copy())
+    self._q_start = q0.copy()
+    self._moves   = []
+    t, prev = 0.0, q0.copy()
+    for q in waypoints:
+      self._moves.append((t, prev, q))
+      t   += self._move + self._hold
+      prev = q
+
+  @property
+  def duration_s(self) -> float:
+    """Seconds until the sequence is back at the start and has held there."""
+    return len(self._moves) * (self._move + self._hold)
+
+  def _shape(self, s: float) -> float:
+    s = min(max(s, 0.0), 1.0)
+    if self._profile == "linear":
+      return s
+    return s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+
+  def target_at(self, t: float) -> np.ndarray:
+    """Joint target at ``t`` seconds since :meth:`reset` (pure)."""
+    if self._q_start is None:
+      raise RuntimeError("PoseSequence.target_at called before reset")
+    q = self._q_start
+    for t0, q_from, q_to in self._moves:
+      if t < t0:
+        break
+      q = q_from + self._shape((t - t0) / self._move) * (q_to - q_from)
+    return cast(np.ndarray, np.asarray(q, dtype=np.float64))
+
+  def act(self, obs: RuntimeObservation) -> Action:
+    return Action(obs, q=self.target_at(obs.t))

@@ -12,7 +12,7 @@ from .perception import EePoseModule, PerceptionModule, PerceptionPipeline
 from .rerun_sink import RerunSink
 from .sensors import Sensor, SimCameraSensor
 from .control_channel import ControlChannel
-from .sources import GoToPose, ManualPolicy, SineSweep
+from .sources import GoToPose, ManualPolicy, PoseSequence, SineSweep
 from .teleop import (
   FakeLeaderReader,
   LeaderReader,
@@ -38,6 +38,7 @@ __all__ = [
   "EePoseModule",
   "RerunSink",
   "GoToPose",
+  "PoseSequence",
   "SineSweep",
   "ManualPolicy",
   "LeaderReader",

@@ -16,7 +16,7 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.runtime.modalities import RuntimeObservation
 from chuck_dreamer.policy import Action
-from chuck_dreamer.runtime.sources import GoToPose, ManualPolicy, SineSweep
+from chuck_dreamer.runtime.sources import GoToPose, ManualPolicy, PoseSequence, SineSweep
 
 
 def _obs(t: float, n: int = 1) -> RuntimeObservation:
@@ -177,3 +177,46 @@ def test_scripted_policies_return_an_action(make):
   assert isinstance(action, Action)
   assert action.obs is obs          # tied to the observation it answers
   assert action.is_joint_space
+
+
+# -- PoseSequence ------------------------------------------------------------
+
+
+def test_pose_sequence_relative_out_hold_and_back():
+  p = PoseSequence(poses=[[0.0, 0.4]], move_s=2.0, hold_s=1.0)
+  p.reset(np.array([1.0, -1.0]))
+  np.testing.assert_allclose(p.target_at(0.0), [1.0, -1.0])
+  np.testing.assert_allclose(p.target_at(1.0), [1.0, -0.8])     # min-jerk midpoint
+  np.testing.assert_allclose(p.target_at(2.5), [1.0, -0.6])     # holding the pose
+  np.testing.assert_allclose(p.target_at(4.0), [1.0, -0.8])     # halfway home
+  np.testing.assert_allclose(p.target_at(5.5), [1.0, -1.0])     # back at start
+  np.testing.assert_allclose(p.target_at(99.0), [1.0, -1.0])
+  assert p.duration_s == pytest.approx(6.0)
+
+
+def test_pose_sequence_minjerk_starts_and_ends_at_rest():
+  p = PoseSequence(poses=[[1.0]], move_s=1.0, hold_s=0.0)
+  p.reset(np.zeros(1))
+  eps = 1e-3
+  assert p.target_at(eps)[0] < 1e-6                      # zero slope at start
+  assert 1.0 - p.target_at(1.0 - eps)[0] < 1e-6          # and at the end
+
+
+def test_pose_sequence_absolute_without_return_and_linear():
+  p = PoseSequence(poses=[[1.0], [2.0]], move_s=1.0, hold_s=0.0,
+                   relative=False, return_home=False, profile="linear")
+  p.reset(np.zeros(1))
+  np.testing.assert_allclose(p.target_at(0.5), [0.5])
+  np.testing.assert_allclose(p.target_at(1.5), [1.5])
+  np.testing.assert_allclose(p.target_at(2.5), [1.0])    # final leg back to start
+  np.testing.assert_allclose(p.target_at(3.5), [0.0])
+
+
+def test_pose_sequence_accepts_omegaconf_and_rejects_bad_input():
+  p = PoseSequence(poses=OmegaConf.create([[0.1, 0.2]]))
+  p.reset(np.zeros(2))
+  assert isinstance(p.act(_obs(0.0, n=2)), Action)
+  with pytest.raises(ValueError):
+    PoseSequence(poses=[[0.1]], profile="cubic")
+  with pytest.raises(ValueError):
+    PoseSequence(poses=[[0.1, 0.2]]).reset(np.zeros(3))
