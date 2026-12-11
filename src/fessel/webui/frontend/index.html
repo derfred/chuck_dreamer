@@ -2,7 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
     <title>Fessel</title>
     <style>
       @keyframes fessel-spin {
@@ -14,6 +15,129 @@
       @keyframes fessel-rec-pulse {
         50% {
           opacity: 0.25;
+        }
+      }
+
+      /* --- responsive layout ------------------------------------------------
+       * Components style themselves inline; inline styles can't carry media
+       * queries, so the few layout points that change with viewport width hook
+       * in here by class name (fx-*). Breakpoint: 760px (phones + small
+       * tablets in portrait). */
+      html {
+        -webkit-text-size-adjust: 100%;
+        text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+      }
+      .fx-header {
+        flex-wrap: wrap;
+      }
+      .fx-monitor-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 320px;
+        gap: 20px;
+        align-items: start;
+      }
+      .fx-video-bar {
+        flex-wrap: wrap;
+      }
+      .fx-anomaly-row {
+        flex-wrap: wrap;
+      }
+      /* Dialogs never wider than the screen; tall ones scroll. */
+      .fx-dialog-overlay {
+        padding: 16px;
+        box-sizing: border-box;
+        overflow-y: auto;
+      }
+      .fx-dialog {
+        max-width: 100%;
+        max-height: 100%;
+        overflow-y: auto;
+        box-sizing: border-box;
+      }
+      .fx-popover {
+        max-width: calc(100vw - 24px);
+        box-sizing: border-box;
+      }
+      /* Timeline drag must not scroll the page on touch. */
+      .fx-no-touch-scroll {
+        touch-action: none;
+      }
+
+      /* Touch screens: 44px minimum hit targets for the controls. */
+      @media (pointer: coarse) {
+        .fx-touch {
+          min-height: 44px;
+        }
+        .fx-touch-sm {
+          min-height: 36px;
+        }
+      }
+
+      @media (max-width: 760px) {
+        .fx-page {
+          padding: 12px !important;
+        }
+        .fx-page-title {
+          font-size: 20px !important;
+          margin: 4px 0 12px !important;
+        }
+        .fx-header {
+          gap: 10px !important;
+          padding: 8px 12px !important;
+          padding-left: max(12px, env(safe-area-inset-left)) !important;
+          padding-right: max(12px, env(safe-area-inset-right)) !important;
+        }
+        .fx-hide-narrow {
+          display: none !important;
+        }
+        .fx-monitor-grid {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 16px;
+        }
+        /* Recordings table -> stacked cards. Each cell carries its column
+         * name in data-label so it reads as "Started  10.12.2026 14:02:11". */
+        .fx-rec-table,
+        .fx-rec-table tbody,
+        .fx-rec-table tr,
+        .fx-rec-table td {
+          display: block;
+          width: 100%;
+          box-sizing: border-box;
+        }
+        .fx-rec-table thead {
+          display: none;
+        }
+        .fx-rec-table tr {
+          border: 1px solid #dde3e6 !important;
+          border-radius: 12px;
+          padding: 8px 12px;
+          margin-bottom: 10px;
+        }
+        .fx-rec-table td {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+          padding: 4px 0 !important;
+          font-size: 13px;
+        }
+        .fx-rec-table td[data-label]::before {
+          content: attr(data-label);
+          color: #666;
+          font-family: sans-serif;
+          font-weight: 600;
+        }
+        .fx-rec-table td.fx-rec-actions {
+          flex-wrap: wrap;
+          justify-content: flex-start;
+          gap: 8px;
+          padding-top: 8px !important;
+        }
+        .fx-rec-table td.fx-rec-actions button {
+          margin: 0 !important;
         }
       }
     </style>

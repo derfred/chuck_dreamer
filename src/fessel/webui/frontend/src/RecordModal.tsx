@@ -66,16 +66,21 @@ export function RecordModal({
     [clamp, maxLookbackSeconds],
   );
 
+  // Pointer (not mouse) events, so the drag works with a finger as well as a
+  // mouse; the track and handle set touch-action: none so the browser doesn't
+  // claim the gesture as a page scroll.
   useEffect(() => {
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
       if (dragging.current) seekFromClientX(e.clientX);
     };
     const onUp = () => (dragging.current = false);
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, [seekFromClientX]);
 
@@ -103,13 +108,14 @@ export function RecordModal({
       role="dialog"
       aria-modal="true"
       aria-label="Start recording"
+      className="fx-dialog-overlay"
       style={overlay}
       onClick={onCancel}
     >
-      <div style={modal} onClick={(e) => e.stopPropagation()}>
+      <div className="fx-dialog" style={modal} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", padding: "18px 20px 0" }}>
           <h2 style={{ fontSize: 18, margin: 0 }}>Start recording</h2>
-          <button aria-label="Close" onClick={onCancel} style={closeBtn}>
+          <button aria-label="Close" onClick={onCancel} className="fx-touch" style={{ ...closeBtn, minWidth: 44 }}>
             ✕
           </button>
         </div>
@@ -120,7 +126,15 @@ export function RecordModal({
             the start to a moment or an anomaly.
           </p>
 
-          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              gap: 4,
+              marginBottom: 8,
+            }}
+          >
             <span style={eyebrow}>Look-back start</span>
             <span style={{ fontFamily: "monospace", fontSize: 13, color: "#c2410c", fontWeight: 650 }}>
               {lookback < 1 ? "from now (no look-back)" : `−${fmt(lookback)} before now`}
@@ -128,10 +142,13 @@ export function RecordModal({
           </div>
 
           {/* timeline */}
-          <div style={{ position: "relative", height: 56, userSelect: "none" }}>
+          <div
+            className="fx-no-touch-scroll"
+            style={{ position: "relative", height: 56, userSelect: "none" }}
+          >
             <div
               ref={trackRef}
-              onMouseDown={(e) => {
+              onPointerDown={(e) => {
                 dragging.current = true;
                 seekFromClientX(e.clientX);
               }}
@@ -181,7 +198,7 @@ export function RecordModal({
               aria-valuemin={0}
               aria-valuemax={Math.round(maxLookbackSeconds)}
               aria-valuenow={Math.round(lookback)}
-              onMouseDown={(e) => {
+              onPointerDown={(e) => {
                 e.stopPropagation();
                 dragging.current = true;
               }}
@@ -205,6 +222,7 @@ export function RecordModal({
                 type="button"
                 aria-pressed={Math.abs(s - lookback) < 0.5}
                 onClick={() => setLookback(s)}
+                className="fx-touch-sm"
                 style={preset(Math.abs(s - lookback) < 0.5)}
               >
                 {s === 0 ? "Now" : `−${fmt(s)}`}
@@ -237,12 +255,13 @@ export function RecordModal({
             </span>
           )}
           <span style={{ flex: 1 }} />
-          <button onClick={onCancel} style={cancelBtn}>
+          <button onClick={onCancel} className="fx-touch" style={cancelBtn}>
             Cancel
           </button>
           <button
             onClick={() => onConfirm({ lookbackSeconds: lookback, uploadWhenDone: upload })}
             disabled={busy}
+            className="fx-touch"
             style={confirmBtn}
           >
             {busy ? "…" : "Start recording"}
@@ -349,6 +368,7 @@ const foot: React.CSSProperties = {
   padding: "16px 20px 20px",
   borderTop: "1px solid #eaeef0",
   marginTop: 14,
+  flexWrap: "wrap",
 };
 const cancelBtn: React.CSSProperties = {
   font: "inherit",

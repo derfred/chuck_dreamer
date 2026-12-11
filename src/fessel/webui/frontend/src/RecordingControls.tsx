@@ -88,7 +88,16 @@ export function RecordingControls({
   const transitioning = state === "starting" || state === "stopping" || busy;
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 10, marginLeft: "auto" }}>
+    <div
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        justifyContent: "flex-end",
+        alignItems: "center",
+        gap: 10,
+        marginLeft: "auto",
+      }}
+    >
       {error && (
         <span style={{ color: "#c0392b", fontSize: 12, maxWidth: 220 }} role="alert">
           {error}
@@ -101,6 +110,7 @@ export function RecordingControls({
           type="button"
           onClick={() => setModalOpen(true)}
           disabled={maxLookback <= 0}
+          className="fx-touch-sm"
           style={{
             ...chipButton,
             border: "1px solid #dde3e6",
@@ -117,12 +127,13 @@ export function RecordingControls({
           type="button"
           onClick={onStop}
           disabled={transitioning}
+          className="fx-touch-sm"
           style={{ ...chipButton, border: "none", background: "#c0392b", color: "#fff" }}
         >
           {busy ? "…" : "Stop recording"}
         </button>
       ) : (
-        <button type="button" disabled style={{ ...chipButton, ...pendingChip }}>
+        <button type="button" disabled className="fx-touch-sm" style={{ ...chipButton, ...pendingChip }}>
           {state === "starting" ? "Starting…" : "Stopping…"}
         </button>
       )}
