@@ -220,3 +220,43 @@ def test_pose_sequence_accepts_omegaconf_and_rejects_bad_input():
     PoseSequence(poses=[[0.1]], profile="cubic")
   with pytest.raises(ValueError):
     PoseSequence(poses=[[0.1, 0.2]]).reset(np.zeros(3))
+
+
+# -- FigureEight ---------------------------------------------------------------
+
+
+def test_figure_eight_starts_at_the_tip_and_traces_two_lobes():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  q0 = np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.3])
+  f  = FigureEight(width_m=0.12, height_m=0.06, period_s=4.0, plane="yz", ramp_s=0.0)
+  f.reset(q0)
+  start = f.tip_at(0.0)
+  np.testing.assert_allclose(f.target_at(0.0), q0, atol=1e-6)
+
+  ts   = np.arange(0.0, 4.0, 0.05)
+  tips = np.array([f.tip_at(t) for t in ts])
+  assert np.ptp(tips[:, 0]) == pytest.approx(0.0)          # stays in the y-z plane
+  assert np.ptp(tips[:, 1]) == pytest.approx(0.12, abs=1e-3)
+  assert np.ptp(tips[:, 2]) == pytest.approx(0.06, abs=1e-3)
+  for t, p in zip(ts, tips):                                # IK hits every point
+    q = f.target_at(t)
+    np.testing.assert_allclose(f._tracker(q), p, atol=1e-5)
+    assert q[5] == q0[5]                                    # the jaw holds
+  np.testing.assert_allclose(f.tip_at(4.0), start, atol=1e-12)
+
+
+def test_figure_eight_ramps_in_from_rest():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  f = FigureEight(ramp_s=1.0)
+  f.reset(np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.0]))
+  step = np.linalg.norm(f.tip_at(0.02) - f.tip_at(0.0))
+  assert step < 1e-4                                        # no velocity step at t = 0
+
+
+def test_figure_eight_rejects_an_unknown_plane():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  with pytest.raises(ValueError, match="plane"):
+    FigureEight(plane="zz")

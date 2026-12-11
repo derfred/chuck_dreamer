@@ -244,3 +244,100 @@ class PoseSequence:
 
   def act(self, obs: RuntimeObservation) -> Action:
     return Action(obs, q=self.target_at(obs.t))
+
+
+class FigureEight:
+  """Trace a figure-eight with the tip, solved to joints by position-only IK.
+
+  The curve is a lemniscate of Gerono in a plane through ``center`` (arm
+  frame, metres; default: wherever the tip is at :meth:`reset`), so the loop
+  starts where the arm already is::
+
+      a(t) = 2*pi*t/period_s
+      u    = width_m/2  * sin(a)               # across the plane
+      v    = height_m/2 * sin(2a)              # up the plane (two lobes)
+
+  ``plane`` picks the axes ``(u, v)``: ``"yz"`` (default) is the vertical
+  plane facing the arm, ``"xy"`` the horizontal one, ``"xz"`` the vertical
+  plane through the base. The amplitude ramps in smoothly over ``ramp_s`` so
+  the first setpoint does not demand a step in tip velocity.
+
+  The tip has three positional degrees of freedom and the positioning chain
+  five, so the IK is damped least squares with a null-space pull back toward
+  the start pose -- it keeps the wrist where it began instead of wandering
+  along the redundancy. The jaw holds its start value. Each solve is
+  warm-started from the previous one.
+  """
+
+  _AXES = {"yz": (1, 2), "xy": (0, 1), "xz": (0, 2)}
+
+  def __init__(
+    self,
+    width_m: float = 0.12,
+    height_m: float = 0.06,
+    period_s: float = 4.0,
+    plane: str = "yz",
+    center: Any = None,
+    ramp_s: float = 1.0,
+    fk_model: str | None = None,
+    dq_dir: str | None = None,
+  ) -> None:
+    if plane not in self._AXES:
+      raise ValueError(f"plane must be one of {sorted(self._AXES)}; got {plane!r}")
+    if period_s <= 0 or width_m < 0 or height_m < 0 or ramp_s < 0:
+      raise ValueError("period_s must be positive; width_m, height_m, ramp_s non-negative")
+    self._w, self._h, self._period, self._ramp = float(width_m), float(height_m), float(period_s), float(ramp_s)
+    self._axes                                 = self._AXES[plane]
+    center                                     = _param(center)
+    self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64).reshape(3)
+    self._center: np.ndarray | None = None
+    self._fk_cfg = {"model": fk_model, "dq_dir": dq_dir}
+    self._tracker: Any = None
+    self._q0 = np.zeros(0)
+    self._q  = np.zeros(0)
+
+  def reset(self, scene_or_q0: Any) -> None:
+    from .workspace import build_ee_tracker
+
+    if self._tracker is None:
+      self._tracker = build_ee_tracker(OmegaConf.create({"fk": self._fk_cfg}))
+    self._q0     = _start_qpos(scene_or_q0).copy()
+    self._q      = self._q0.copy()
+    self._center = self._tracker(self._q0) if self._center_cfg is None else self._center_cfg
+
+  def tip_at(self, t: float) -> np.ndarray:
+    """Cartesian tip target (arm frame, m) at ``t`` seconds since :meth:`reset`."""
+    if self._center is None:
+      raise RuntimeError("FigureEight.tip_at called before reset")
+    t    = max(0.0, float(t))
+    s    = 1.0 if self._ramp == 0 or t >= self._ramp else (t / self._ramp) ** 2 * (3 - 2 * t / self._ramp)
+    a    = 2.0 * np.pi * t / self._period
+    p    = self._center.copy()
+    u, v = self._axes
+    p[u] += s * 0.5 * self._w * np.sin(a)
+    p[v] += s * 0.5 * self._h * np.sin(2.0 * a)
+    return p
+
+  def solve(self, p: np.ndarray, *, iters: int = 30, tol_m: float = 1e-6, damping: float = 1e-3) -> np.ndarray:
+    """Joint vector putting the tip at ``p``, warm-started from the last solve."""
+    q    = self._q.copy()
+    n    = 5
+    pull = 0.1
+    for _ in range(iters):
+      err = p - self._tracker(q)
+      if np.linalg.norm(err) < tol_m:
+        break
+      J    = self._tracker.jacobian(q)                                   # (3, 5)
+      JJt  = J @ J.T + damping ** 2 * np.eye(3)
+      Jpin = J.T @ np.linalg.solve(JJt, np.eye(3))                       # (5, 3)
+      null = (np.eye(n) - Jpin @ J) @ (pull * (self._q0[:n] - q[:n]))
+      q[:n] += Jpin @ err + null
+    self._q = q
+    return q
+
+  def target_at(self, t: float) -> np.ndarray:
+    """Joint target at ``t`` seconds since :meth:`reset`."""
+    return self.solve(self.tip_at(t)).copy()
+
+  def act(self, obs: RuntimeObservation) -> Action:
+    return Action(obs, q=self.target_at(obs.t))
