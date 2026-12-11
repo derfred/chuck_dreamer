@@ -244,3 +244,78 @@ class PoseSequence:
 
   def act(self, obs: RuntimeObservation) -> Action:
     return Action(obs, q=self.target_at(obs.t))
+
+
+class FigureEight:
+  """Trace a figure-eight with the tip, as Cartesian (arm-frame) actions.
+
+  The curve is a lemniscate of Gerono in a plane through ``center`` (arm
+  frame, metres; default: wherever the tip is at :meth:`reset`), so the loop
+  starts where the arm already is::
+
+      a(t) = 2*pi*t/period_s
+      u    = width_m/2  * sin(a)               # across the plane
+      v    = height_m/2 * sin(2a)              # up the plane (two lobes)
+
+  ``plane`` picks the axes ``(u, v)``: ``"yz"`` (default) is the vertical
+  plane facing the arm, ``"xy"`` the horizontal one, ``"xz"`` the vertical
+  plane through the base. The amplitude ramps in smoothly over ``ramp_s`` so
+  the first setpoint does not demand a step in tip velocity.
+
+  The policy only says where the tip should be: each :meth:`act` returns
+  ``Action(obs, arm_pos=...)`` and the control loop resolves it to joints
+  with its position IK (:mod:`chuck_dreamer.runtime.ik`), which also holds the
+  wrist's posture and the jaw. FK is used once, at :meth:`reset`, to find the
+  starting tip when ``center`` is not given -- ``fk_model`` / ``dq_dir``
+  should match ``runtime.fk`` so that point is the one the loop's FK sees.
+  """
+
+  _AXES = {"yz": (1, 2), "xy": (0, 1), "xz": (0, 2)}
+
+  def __init__(
+    self,
+    width_m: float = 0.12,
+    height_m: float = 0.06,
+    period_s: float = 4.0,
+    plane: str = "yz",
+    center: Any = None,
+    ramp_s: float = 1.0,
+    fk_model: str | None = None,
+    dq_dir: str | None = None,
+  ) -> None:
+    if plane not in self._AXES:
+      raise ValueError(f"plane must be one of {sorted(self._AXES)}; got {plane!r}")
+    if period_s <= 0 or width_m < 0 or height_m < 0 or ramp_s < 0:
+      raise ValueError("period_s must be positive; width_m, height_m, ramp_s non-negative")
+    self._w, self._h, self._period, self._ramp = float(width_m), float(height_m), float(period_s), float(ramp_s)
+    self._axes                                 = self._AXES[plane]
+    center                                     = _param(center)
+    self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64).reshape(3)
+    self._center: np.ndarray | None = None
+    self._fk_cfg = {"model": fk_model, "dq_dir": dq_dir}
+
+  def reset(self, scene_or_q0: Any) -> None:
+    if self._center_cfg is not None:
+      self._center = self._center_cfg.copy()
+      return
+    from .workspace import build_ee_tracker
+
+    tracker      = build_ee_tracker(OmegaConf.create({"fk": self._fk_cfg}))
+    self._center = tracker(_start_qpos(scene_or_q0))
+
+  def tip_at(self, t: float) -> np.ndarray:
+    """Cartesian tip target (arm frame, m) at ``t`` seconds since :meth:`reset`."""
+    if self._center is None:
+      raise RuntimeError("FigureEight.tip_at called before reset")
+    t    = max(0.0, float(t))
+    r    = 1.0 if self._ramp == 0 or t >= self._ramp else t / self._ramp
+    s    = r * r * (3.0 - 2.0 * r)                                # smoothstep 0 -> 1
+    a    = 2.0 * np.pi * t / self._period
+    p    = self._center.copy()
+    u, v = self._axes
+    p[u] += s * 0.5 * self._w * np.sin(a)
+    p[v] += s * 0.5 * self._h * np.sin(2.0 * a)
+    return p
+
+  def act(self, obs: RuntimeObservation) -> Action:
+    return Action(obs, arm_pos=self.tip_at(obs.t))

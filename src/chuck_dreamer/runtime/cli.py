@@ -14,10 +14,11 @@ from ..cli import override_option
 logger = logging.getLogger(__name__)
 
 POLICY_SHORTHANDS = {
-  "go_to_pose": "chuck_dreamer.runtime.sources:GoToPose",
-  "sine_sweep": "chuck_dreamer.runtime.sources:SineSweep",
-  "manual":     "chuck_dreamer.runtime.sources:ManualPolicy",
-  "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
+  "go_to_pose":   "chuck_dreamer.runtime.sources:GoToPose",
+  "sine_sweep":   "chuck_dreamer.runtime.sources:SineSweep",
+  "manual":       "chuck_dreamer.runtime.sources:ManualPolicy",
+  "poses":        "chuck_dreamer.runtime.sources:PoseSequence",
+  "figure_eight": "chuck_dreamer.runtime.sources:FigureEight",
 }
 
 
@@ -32,8 +33,8 @@ def _policy_target(policy: str | None) -> str | None:
                    "e.g. chuck_dreamer.runtime.mujoco_backend:MujocoBackend")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
-                   "'sine_sweep' | 'manual' | 'poses', or any import path (alias for "
-                   "-o runtime.policy.target=...). Params in config that the "
+                   "'sine_sweep' | 'manual' | 'poses' | 'figure_eight', or any "
+                   "import path (alias for -o runtime.policy.target=...). Params in config that the "
                    "chosen policy does not take are ignored with a warning; "
                    "tune it with -o runtime.policy.params.X=...")
 @click.option("--leader-port", "leader_port", default=None, type=str, help="Serial port for the SO-101 leader arm")

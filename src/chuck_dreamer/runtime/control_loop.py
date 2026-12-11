@@ -6,13 +6,16 @@ import time
 from typing import Any
 
 import numpy as np
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
+from ..common.tracks import Frame
+from ..policy import Action
 from .backend import RobotBackend
 from .control_channel import ControlChannel
 from .control_mode import ControlMode, ControlModeMachine
 from .control_state import ControlState, FaultFlags, parse_read_budget
 from .control_trajectory import ControlTrajectory, ControlTrajectoryConfig
+from .ik import PositionIK, build_position_ik
 from .telemetry import TelemetryQueue, TelemetryRecord
 from .threads import PacedLoop
 from .workspace import (
@@ -72,6 +75,14 @@ class ControlLoop(PacedLoop):
     if self._workspace is not None:
       self._check_home_inside_workspace(backend)
 
+    # Cartesian actions (``Action(obs, arm_pos=...)``) are resolved to joints
+    # here, on the loop's own thread, with the same FK the envelope uses.
+    self._ik: PositionIK | None = self._build_ik(cfg, backend)
+    self._ik_budget_s = float(OmegaConf.select(cfg, "control_loop.ik.budget_s", default=None) or 0.004)
+    self._ik_q: np.ndarray | None      = None   # last solution: the next solve's seed
+    self._ik_anchor: np.ndarray | None = None   # pose the redundancy is pulled toward
+    self._ik_ok                        = True   # last solve converged (events fire on the edge)
+
   @staticmethod
   def _build_ee_tracker(cfg: DictConfig) -> EeTracker | None:
     """The FK tip evaluator, or ``None`` if the rig cannot supply one."""
@@ -80,6 +91,61 @@ class ControlLoop(PacedLoop):
     except Exception as exc:                              # noqa: BLE001
       logger.warning("no FK tip telemetry: %s", exc)
       return None
+
+  def _build_ik(self, cfg: DictConfig, backend: RobotBackend) -> PositionIK | None:
+    """The Cartesian-action resolver, or ``None`` if there is no FK to solve with."""
+    if self._ee is None:
+      return None
+    lower, upper = backend.joint_limits()
+    try:
+      return build_position_ik(cfg, self._ee, lower, upper)
+    except ValueError as exc:
+      if OmegaConf.select(cfg, "control_loop.ik") is not None:
+        raise                                             # a stated config that is wrong
+      logger.warning("no IK for Cartesian actions: %s", exc)
+      return None
+
+  def _resolve(self, action: Action, state: ControlState, metrics: TelemetryRecord) -> Action | None:
+    """``action`` as a joint-space command, or ``None`` if it cannot be followed.
+
+    Joint actions pass through. A Cartesian one in the arm frame is solved by
+    position IK, warm-started from the previous solution (successive targets
+    are close, so this is usually a single iteration) and with the redundant
+    joints pulled toward the pose the arm was in when the Cartesian stream
+    began -- so the wrist holds its posture instead of drifting along the
+    redundancy over a long run. The jaw keeps that starting value too.
+
+    An unreachable target is not rejected: the arm is sent to the closest pose
+    the solver found and an ``ik_unconverged`` event says by how much it falls
+    short. A target the loop cannot interpret at all -- world frame (needs the
+    table calibration), an orientation, or no FK model -- is dropped with an
+    ``action_rejected`` event and the current motion carries on.
+    """
+    if action.is_joint_space:
+      self._ik_q = self._ik_anchor = None
+      return action
+    reason = (
+      "no FK model to solve IK with" if self._ik is None else
+      f"{action.frame.value}-frame targets are not supported, only arm-frame" if action.frame is not Frame.ARM else
+      "orientation targets are not supported, only position" if action.quat is not None else
+      None)
+    if reason is not None:
+      self._telemetry.emit_event("action_rejected", tick=self._ticks, detail=f"seq={action.seq}: {reason}")
+      return None
+    assert self._ik is not None and action.pos is not None
+    if self._ik_anchor is None:
+      self._ik_anchor = np.asarray(state.q, dtype=np.float64).copy()
+    seed = self._ik_q if self._ik_q is not None else self._ik_anchor
+    with metrics.timed("ik_s"):
+      res = self._ik.solve(action.pos, seed, q_rest=self._ik_anchor, budget_s=self._ik_budget_s)
+    metrics.ik_err_m = res.err_m
+    if not res.converged and self._ik_ok:
+      self._telemetry.emit_event(
+        "ik_unconverged", tick=self._ticks,
+        detail=f"seq={action.seq} err={res.err_m:.4f}m target={np.round(action.pos, 4).tolist()}")
+    self._ik_ok = res.converged
+    self._ik_q  = res.q
+    return action.resolve(res.q)
 
   def _check_home_inside_workspace(self, backend: RobotBackend) -> None:
     """Refuse a box that does not contain the arm's rest pose."""
@@ -265,7 +331,9 @@ class ControlLoop(PacedLoop):
         action = self._channel.get()
         if action is not None and action != current_action:
           metrics.update(action_age_s=action.age_at(state.now))
-          trajectory     = trajectory.update(action, state, q_ref_actual=q_cmd_last)
+          resolved = self._resolve(action, state, metrics)
+          if resolved is not None:
+            trajectory = trajectory.update(resolved, state, q_ref_actual=q_cmd_last)
           current_action = action
 
       metrics.update(state=state, dt=dt, mode=mode, ee_pos=self._tip(state.q))

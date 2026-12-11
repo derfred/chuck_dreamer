@@ -63,6 +63,11 @@ class TelemetryRecord:
   # The policy's joint-space goal (policy rows; None for Cartesian actions).
   action_q: np.ndarray | None = None
 
+  # Cartesian actions: time spent resolving one through IK, and how far the
+  # solution's tip is from the target (-1: no Cartesian action this tick).
+  ik_s: float = 0.0
+  ik_err_m: float = -1.0
+
   # -- policy rows (kind="policy") --------------------------------------------
   # The policy loop's analogue of ``backend_s``: where its step time went.
   # ``policy_s`` is the whole step, and the three below are its stages, so

@@ -220,3 +220,119 @@ def test_pose_sequence_accepts_omegaconf_and_rejects_bad_input():
     PoseSequence(poses=[[0.1]], profile="cubic")
   with pytest.raises(ValueError):
     PoseSequence(poses=[[0.1, 0.2]]).reset(np.zeros(3))
+
+
+# -- FigureEight ---------------------------------------------------------------
+
+
+def test_figure_eight_starts_at_the_tip_and_traces_two_lobes_in_its_plane():
+  from chuck_dreamer.runtime.sources import FigureEight
+  from chuck_dreamer.runtime.workspace import build_ee_tracker
+
+  q0 = np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.3])
+  f  = FigureEight(width_m=0.12, height_m=0.06, period_s=4.0, plane="yz", ramp_s=0.0)
+  f.reset(q0)
+  start = f.tip_at(0.0)
+  np.testing.assert_allclose(start, build_ee_tracker(OmegaConf.create({}))(q0), atol=1e-12)
+
+  ts   = np.arange(0.0, 4.0, 0.01)
+  tips = np.array([f.tip_at(t) for t in ts])
+  assert np.ptp(tips[:, 0]) == pytest.approx(0.0)          # stays in the y-z plane
+  assert np.ptp(tips[:, 1]) == pytest.approx(0.12, abs=1e-4)
+  assert np.ptp(tips[:, 2]) == pytest.approx(0.06, abs=1e-4)
+  np.testing.assert_allclose(f.tip_at(4.0), start, atol=1e-12)   # closes on itself
+
+
+def test_figure_eight_emits_arm_frame_tip_targets():
+  from chuck_dreamer.common.tracks import Frame
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  f = FigureEight(center=[0.25, 0.0, 0.14], plane="xy")
+  f.reset(np.zeros(6))
+  action = f.act(_obs(1.3, n=6))
+
+  assert not action.is_joint_space and action.frame is Frame.ARM
+  assert action.quat is None                                 # position only
+  np.testing.assert_allclose(action.pos, f.tip_at(1.3))
+  assert action.pos[2] == 0.14                               # the xy plane keeps z
+
+
+def test_figure_eight_ramps_in_from_rest():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  f = FigureEight(center=[0.25, 0.0, 0.14], ramp_s=1.0)
+  f.reset(np.zeros(6))
+  assert np.linalg.norm(f.tip_at(0.02) - f.tip_at(0.0)) < 1e-4   # no velocity step at t = 0
+
+
+def test_figure_eight_rejects_an_unknown_plane():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  with pytest.raises(ValueError, match="plane"):
+    FigureEight(plane="zz")
+
+
+def test_figure_eight_through_the_control_loop_traces_the_curve():
+  # End to end: the policy says where the tip goes, the loop's IK finds the
+  # joints, and the (echo) arm's tip follows the curve with the wrist held.
+  # At the default 4 s period the joint acceleration limit does not bind; a
+  # 2 s figure-eight would, and the planner would round its corners by ~1 cm.
+  import threading
+  import time
+
+  from chuck_dreamer.runtime.backend import FakeBackend
+  from chuck_dreamer.runtime.control_channel import ControlChannel
+  from chuck_dreamer.runtime.control_loop import ControlLoop
+  from chuck_dreamer.runtime.control_mode import ControlMode
+  from chuck_dreamer.runtime.sources import FigureEight
+  from chuck_dreamer.runtime.telemetry import TelemetryQueue
+  from chuck_dreamer.runtime.workspace import build_ee_tracker
+
+  lower = np.array([-1.92, -3.32, -0.174, -1.66, -2.79, -0.174])
+  upper = np.array([1.92, 0.174, 3.14, 1.66, 2.79, 1.75])
+  q0    = np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.3])
+  cfg   = OmegaConf.create({
+    "policy_rate_hz": 50,
+    "control_loop": {
+      "rate_hz": 200.0,
+      "safety": {"max_velocity": 1.5, "max_acceleration": 3.0, "coast_to_stop_time": 0.1},
+      "read": {"budget_s": "max", "stale_hold_s": 0.1},
+    },
+  })
+  backend = FakeBackend(6, lower=lower, upper=upper, q_init=q0)
+  backend.start()
+  loop    = ControlLoop(cfg, backend, ControlChannel(), TelemetryQueue())
+  policy  = FigureEight(period_s=4.0, ramp_s=0.5)
+  policy.reset(q0)
+  tracker = build_ee_tracker(OmegaConf.create({}))
+  curve   = np.array([policy.tip_at(t) for t in np.arange(0.5, 4.5, 0.002)])   # full amplitude
+  tips: list[np.ndarray] = []
+  wrist: list[np.ndarray] = []
+  done = threading.Event()
+
+  def drive():
+    t0 = time.monotonic()
+    while (t := time.monotonic() - t0) < 4.0:
+      loop._channel.publish(policy.act(_obs(t, n=6)))
+      q = backend.last_positions()
+      if t > 1.0:                                           # past the ramp and the lag
+        tips.append(tracker(q))
+        wrist.append(q[3:].copy())
+      time.sleep(0.02)
+    done.set()
+
+  loop.start()
+  try:
+    threading.Thread(target=drive, daemon=True).start()
+    assert done.wait(10.0)
+    assert loop.mode is ControlMode.NORMAL
+  finally:
+    loop.stop()
+    backend.stop()
+
+  off_curve = [np.min(np.linalg.norm(curve - p, axis=1)) for p in tips]
+  assert max(off_curve) < 0.003                               # on the curve, to 3 mm
+  assert np.ptp([p[1] for p in tips]) > 0.1                   # and actually across it
+  wrist_arr = np.array(wrist)
+  assert np.max(np.abs(wrist_arr[:, :2] - q0[3:5])) < 0.15    # wrist posture held
+  assert np.all(wrist_arr[:, 2] == q0[5])                     # jaw untouched

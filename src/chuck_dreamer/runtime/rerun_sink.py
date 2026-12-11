@@ -203,6 +203,8 @@ class RerunSink(ManagedThread):
       self._rec.log("control/ws_breach_m", rr.Scalars(float(rec.ws_breach_m)))
       if np.isfinite(rec.volt_min):
         self._rec.log("control/volt_min", rr.Scalars(float(rec.volt_min)))
+      if rec.ik_err_m >= 0.0:
+        self._rec.log("control/ik_err_m", rr.Scalars(float(rec.ik_err_m)))
       for name, arr in (("q_meas", rec.q_meas), ("q_cmd", rec.q_cmd), ("target", rec.target), ("load", rec.load)):
         if arr is not None:
           self._rec.log(f"control/{name}", rr.Scalars(np.asarray(arr, dtype=float).tolist()))

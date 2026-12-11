@@ -244,6 +244,16 @@ runtime:
       # wall. Wider = gentler approach; must be positive.
       workspace_margin_m: 0.05
 
+    # Position IK for Cartesian actions (Action(obs, arm_pos=...)), solved on
+    # the control thread against the same FK as the envelope. Every key is
+    # optional; these are the defaults.
+    #   ik: { damping: 0.01,       # DLS damping (m); larger = calmer near singularities
+    #         max_step_rad: 0.2,   # cap on one iteration's joint step
+    #         iters: 50,           # iteration cap per solve
+    #         tol_m: 0.0001,       # converged when the tip is this close
+    #         null_gain: 0.1,      # pull toward the pose the Cartesian stream began in; 0 = off
+    #         budget_s: 0.004 }    # wall-time cap per solve, so a far target cannot cost a tick
+
     # Measurement budget: seconds per tick the backend may spend reading, or
     # "max" for unlimited. The backend spends it in priority order -- joint
     # positions first, then whatever diagnostics still fit -- and reports what
@@ -296,6 +306,12 @@ runtime:
     # Ramp to a pose and hold:
     #   target: "chuck_dreamer.runtime.sources:GoToPose"
     #   params: { q_goal: null, duration_s: 3.0 }   # null -> the reset (home) pose
+    # Trace a figure-eight with the tip (Cartesian actions; the control loop
+    # solves the joints with its position IK, see control_loop.ik):
+    #   target: "chuck_dreamer.runtime.sources:FigureEight"
+    #   params: { width_m: 0.12, height_m: 0.06, period_s: 4.0, plane: "yz",
+    #             center: null,     # arm-frame [x, y, z] m; null -> tip at reset
+    #             ramp_s: 1.0 }     # fk_model / dq_dir: as runtime.fk
     # Pass-through teleop (reads the leader_qpos modality; holds without one):
     #   target: "chuck_dreamer.runtime.sources:ManualPolicy"
 
