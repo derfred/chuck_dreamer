@@ -186,6 +186,8 @@ class RerunSink(ManagedThread):
       self._rec.log("policy/policy_s", rr.Scalars(float(rec.policy_s)))
       self._rec.log("policy/dt", rr.Scalars(float(rec.dt)))
       self._rec.log("policy/seq", rr.Scalars(int(rec.seq)))
+      if rec.action_q is not None:
+        self._rec.log("policy/action_q", rr.Scalars(np.asarray(rec.action_q, dtype=float).tolist()))
     else:
       self._rec.log("control/mode", rr.TextLog(rec.mode))
       self._rec.log("control/clamped", rr.Scalars(int(rec.clamped)))
@@ -199,7 +201,9 @@ class RerunSink(ManagedThread):
         self._rec.log("control/action_age_s", rr.Scalars(float(rec.action_age_s)))
       self._rec.log("control/ws_scale", rr.Scalars(float(rec.ws_scale)))
       self._rec.log("control/ws_breach_m", rr.Scalars(float(rec.ws_breach_m)))
-      for name, arr in (("q_meas", rec.q_meas), ("q_cmd", rec.q_cmd), ("target", rec.target)):
+      if np.isfinite(rec.volt_min):
+        self._rec.log("control/volt_min", rr.Scalars(float(rec.volt_min)))
+      for name, arr in (("q_meas", rec.q_meas), ("q_cmd", rec.q_cmd), ("target", rec.target), ("load", rec.load)):
         if arr is not None:
           self._rec.log(f"control/{name}", rr.Scalars(np.asarray(arr, dtype=float).tolist()))
       if rec.ee_pos is not None:

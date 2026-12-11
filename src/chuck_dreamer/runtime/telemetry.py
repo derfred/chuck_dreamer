@@ -56,6 +56,13 @@ class TelemetryRecord:
 
   ee_pos: np.ndarray | None = None
 
+  # Servo diagnostics from the tick's ControlState (None when not measured).
+  load: np.ndarray | None = None       # (n,) normalised torque, [-1, 1]
+  volt_min: float = float("nan")       # lowest servo supply voltage, V
+
+  # The policy's joint-space goal (policy rows; None for Cartesian actions).
+  action_q: np.ndarray | None = None
+
   # -- policy rows (kind="policy") --------------------------------------------
   # The policy loop's analogue of ``backend_s``: where its step time went.
   # ``policy_s`` is the whole step, and the three below are its stages, so
@@ -88,14 +95,20 @@ class TelemetryRecord:
     action=None,
     q_cmd=None,
     ref=None,
-    dt: float = 0.0,
+    dt: float | None = None,
     limits=None,
     mode=None,
     action_age_s: float | None = None,
     ee_pos=None,
   ) -> None:
-    """Fold one tick's outcome into the record."""
-    self.dt = float(dt)
+    """Fold one tick's outcome into the record.
+
+    Called more than once per tick (state first, command later), so a field
+    is only written when it is passed -- an omitted ``dt`` must not reset the
+    one an earlier call recorded.
+    """
+    if dt is not None:
+      self.dt = float(dt)
     if ee_pos is not None:
       self.ee_pos = np.asarray(ee_pos, dtype=np.float64)
     if state is not None:
@@ -103,6 +116,10 @@ class TelemetryRecord:
       self.q_age     = float(state.q_age)
       self.read_s    = float(state.read_s)
       self.faults    = int(state.faults)
+      if getattr(state, "load", None) is not None:
+        self.load = np.asarray(state.load, dtype=np.float64)
+      if getattr(state, "volt", None) is not None:
+        self.volt_min = float(np.min(state.volt))
     if q_cmd is not None:
       self.q_cmd = np.asarray(q_cmd, dtype=np.float64)
     if ref is not None:
@@ -131,10 +148,12 @@ class TelemetryRecord:
     self.dt           = float(dt)
     if action is not None:
       self.seq = int(getattr(action, "seq", -1))
+      if getattr(action, "is_joint_space", False):
+        self.action_q = np.asarray(action.q, dtype=np.float64)
 
 
 # Per-joint quantities: stored as arrays, expanded to `<name>_<i>` columns.
-_ARRAY_FIELDS = ("q_meas", "q_cmd", "target")
+_ARRAY_FIELDS = ("q_meas", "q_cmd", "target", "load", "action_q")
 
 # Fixed-width array fields, as ``(name, suffixes)``. Unlike _ARRAY_FIELDS these
 # are not joint-width: the tip is three Cartesian components whatever the arm.
