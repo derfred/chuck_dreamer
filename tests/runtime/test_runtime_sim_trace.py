@@ -83,7 +83,7 @@ def test_forward_kinematics_of_the_trace(episode):
 
 
 def test_the_trace_is_written_as_its_own_rrd(episode, tmp_path):
-  from rerun.chunk import RrdReader
+  from rerun.experimental import RrdReader  # the locked rerun (0.36); later releases move it to rerun.chunk
 
   t0   = episode.sim.arm.t0
   path = episode.write_trace(tmp_path / "ep-sim.rrd", recording_id="ep", t0=t0)
@@ -109,7 +109,7 @@ def test_the_trace_is_written_as_its_own_rrd(episode, tmp_path):
 
 
 def test_the_harness_writes_the_trace_next_to_the_episode(tmp_path):
-  from rerun.chunk import RrdReader
+  from rerun.experimental import RrdReader  # the locked rerun (0.36); later releases move it to rerun.chunk
 
   from chuck_dreamer.config import load_config
   from chuck_dreamer.runtime.harness import Runtime
