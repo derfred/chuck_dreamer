@@ -30,7 +30,9 @@ from chuck_dreamer.runtime.control_state import ControlState, FaultFlags
 from chuck_dreamer.runtime.control_channel import ControlChannel
 from chuck_dreamer.runtime.telemetry import TelemetryQueue
 from chuck_dreamer.runtime.workspace import (
+  EeTracker,
   WorkspaceBox,
+  WorkspaceFunnel,
   WorkspaceLimiter,
   build_workspace_limiter,
 )
@@ -410,3 +412,151 @@ def test_the_loop_runs_unconstrained_when_no_envelope_is_configured():
   finally:
     loop.stop()
     backend.stop()
+
+
+# -- the home funnel ---------------------------------------------------------
+#
+# A box set in front of a folded rest pose does not contain it: the arm would
+# breach on its first tick, and a reset would stop at the box wall short of
+# home. The funnel widens the envelope to the convex hull of the box and a
+# small cube around the home tip, a corridor the arm can leave and re-enter by.
+
+_UNIT = WorkspaceBox(lower=np.zeros(3), upper=np.ones(3))
+_HOME = np.array([0.5, 0.5, -1.0])   # one box-height below the box
+
+
+def _funnel(radius_m=0.05, home=_HOME):
+  return WorkspaceFunnel(_UNIT, home=home, radius_m=radius_m)
+
+
+def _drive(lim, q, goal, *, step=0.02, ticks=400):
+  """Step ``q`` toward ``goal`` through the limiter, like a slew-limited source.
+
+  Returns the final pose, failing if any tick breached the envelope.
+  """
+  for _ in range(ticks):
+    delta = goal - q
+    n     = np.linalg.norm(delta)
+    cmd   = goal if n <= step else q + delta * (step / n)
+    q, info = lim.limit(q, cmd)
+    assert not info.breached
+  return q
+
+
+def test_the_funnel_contains_the_box_home_and_the_corridor_between():
+  f = _funnel()
+  assert f.contains(_HOME)
+  assert f.contains(_HOME + 0.04)                     # the cube's slop around home
+  assert f.contains(np.array([0.5, 0.5, -0.5]))       # halfway down the corridor
+  for corner in ([0, 0, 0], [1, 1, 1], [1, 0, 1], [0, 1, 0]):
+    assert f.contains(np.array(corner, dtype=float))
+
+
+def test_the_funnel_tapers_and_does_not_open_the_rest_of_the_space():
+  f = _funnel()
+  assert not f.contains(np.array([0.5, 0.5, -1.2]))   # past home
+  assert not f.contains(np.array([1.5, 0.5, 0.5]))    # beside the box
+  assert not f.contains(np.array([0.5, 0.5, 1.2]))    # above the box
+  # Near home the corridor is barely wider than the cube; it is not the
+  # box's footprint extruded down to home.
+  assert not f.contains(np.array([0.9, 0.5, -0.8]))
+  assert f.outside_by(np.array([0.5, 0.5, -1.2])) == pytest.approx(0.15)
+  assert f.outside_by(np.array([0.5, 0.5, 0.5])) == 0.0
+
+
+def test_the_funnel_radius_must_be_positive():
+  with pytest.raises(ValueError, match="radius must be positive"):
+    _funnel(radius_m=0.0)
+
+
+def test_the_arm_can_leave_home_for_the_box_and_come_back():
+  box_only = _limiter()
+  home     = _q(*_HOME)
+  # Without the funnel the rest pose is already a breach: the arm cannot move.
+  out, info = box_only.limit(home, _q(0.5, 0.5, 0.5))
+  assert info.breached
+  np.testing.assert_allclose(out, home)
+
+  lim = _limiter(box=_funnel())
+  q   = _drive(lim, home, _q(0.5, 0.5, 0.5))
+  np.testing.assert_allclose(q, _q(0.5, 0.5, 0.5), atol=1e-9)
+  q   = _drive(lim, q, home)
+  np.testing.assert_allclose(q, home, atol=1e-9)
+
+
+def test_the_funnel_walls_hold_a_command_that_leaves_the_corridor():
+  lim = _limiter(box=_funnel())
+  # From halfway down the corridor, a command sideways out of it.
+  q = _drive(lim, _q(0.5, 0.5, -0.5), _q(1.5, 0.5, -0.5))
+  assert lim.region.contains(lim.ee_pos(q))
+  assert lim.ee_pos(q)[0] < 0.8                       # stopped at the slanted wall
+
+
+def test_the_box_is_still_the_configured_box_under_a_funnel():
+  lim = _limiter(box=_funnel())
+  np.testing.assert_allclose(lim.box.lower, _UNIT.lower)
+  np.testing.assert_allclose(lim.box.upper, _UNIT.upper)
+
+
+def test_a_funnel_needs_the_home_pose():
+  cfg = _ws_cfg([[0.1, -0.2, 0.0], [0.4, 0.2, 0.3]], workspace_funnel_m=0.03)
+  with pytest.raises(ValueError, match="needs the arm's home pose"):
+    build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()))
+
+
+def test_the_funnel_is_built_from_config_around_the_home_tip():
+  cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_funnel_m=0.05)
+  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()), home_qpos=_q(*_HOME))
+
+  assert lim is not None
+  assert isinstance(lim.region, WorkspaceFunnel)
+  assert lim.region.contains(_HOME)
+  np.testing.assert_allclose(lim.box.upper, [1.0, 1.0, 1.0])
+
+
+def test_the_loop_starts_at_a_home_outside_the_box_when_a_funnel_is_set():
+  home = _q(*_HOME)
+  # The box alone is refused at construction, as before ...
+  backend = FakeBackend(_N, lower=np.full(_N, -2.0), upper=np.full(_N, 2.0), q_init=home)
+  backend.start()
+  try:
+    with pytest.raises(ValueError, match="workspace_funnel_m"):
+      ControlLoop(_loop_cfg(), backend, ControlChannel(), TelemetryQueue(), workspace=_limiter())
+  finally:
+    backend.stop()
+
+  # ... the funnel lets it boot, run into the box, and return home.
+  backend, loop = _running_loop(home, _limiter(box=_funnel()))
+  try:
+    loop._channel.publish(Action(_Obs(0.0), q=_q(0.5, 0.5, 0.5)))
+    assert _wait_for(lambda: backend.last_positions()[2] > 0.49, timeout=5.0)
+    loop._channel.publish(Action(_Obs(1.0), q=home))
+    assert _wait_for(lambda: backend.last_positions()[2] < -0.99, timeout=5.0)
+    assert loop.mode is ControlMode.NORMAL
+  finally:
+    loop.stop()
+    backend.stop()
+
+
+@pytest.mark.skipif(not FK_MODEL_PATH.exists(), reason="SO-101 URDF not present")
+def test_real_fk_folded_rest_pose_reaches_a_box_in_front_through_the_funnel():
+  # A folded rest pose, its tip ~6 cm short of a box set in front of the arm,
+  # and joint-space moves out to poses inside the box and back again.
+  from chuck_dreamer.common.fk import FK
+
+  fk     = FK(FK_MODEL_PATH)
+  ee     = EeTracker(fk)
+  rest   = np.array([0.0, -1.75, 1.6, 1.2, 0.0, 0.0])
+  box    = WorkspaceBox.from_corners([0.22, -0.15, 0.0], [0.40, 0.15, 0.20])
+  assert not box.contains(ee(rest))
+
+  lim    = WorkspaceLimiter(ee, WorkspaceFunnel(box, home=ee(rest), radius_m=0.03), margin_m=0.02)
+  goals  = [np.array([0.0, -0.6, 0.9, 0.6, 0.0, 0.0]),
+            np.array([0.4, -0.4, 0.7, 0.6, 0.0, 0.0]),
+            np.array([-0.4, -0.2, 0.4, 0.8, 0.0, 0.0])]
+  for goal in goals:
+    assert box.contains(ee(goal))
+    q = _drive(lim, rest, goal, step=0.01, ticks=600)
+    np.testing.assert_allclose(q, goal, atol=1e-6)
+    q = _drive(lim, q, rest, step=0.01, ticks=600)
+    np.testing.assert_allclose(q, rest, atol=1e-6)

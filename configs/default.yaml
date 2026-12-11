@@ -243,6 +243,16 @@ runtime:
       # part of the commanded step is damped linearly, hitting zero at the
       # wall. Wider = gentler approach; must be positive.
       workspace_margin_m: 0.05
+      #
+      # Home funnel (m, null = off). The box must contain the tip at the
+      # backend's home_qpos, or the runtime refuses to start. When the rest
+      # pose sits outside the box (e.g. folded "rabbit" pose behind a box set
+      # in front of the arm), this widens the envelope to the convex hull of
+      # the box and a cube of this half-width around the home tip: a funnel
+      # the arm can leave home and come back through. The half-width absorbs
+      # the gap between the measured and the configured rest pose and the arc
+      # a joint-space move traces; 0.02-0.05 is a reasonable range.
+      workspace_funnel_m: null
 
     # Measurement budget: seconds per tick the backend may spend reading, or
     # "max" for unlimited. The backend spends it in priority order -- joint
