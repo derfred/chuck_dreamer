@@ -42,6 +42,7 @@ export function MonitorVideo({
   return (
     <div style={{ border: "1px solid #dde3e6", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
       <div
+        className="fx-video-bar"
         style={{
           display: "flex",
           alignItems: "center",
@@ -99,6 +100,7 @@ function SegButton({
       type="button"
       aria-pressed={active}
       onClick={onClick}
+      className="fx-touch-sm"
       style={{
         font: "inherit",
         fontSize: 13,
@@ -260,6 +262,7 @@ function StreamOffStage({ onTurnOn }: { onTurnOn: () => void }) {
         <button
           type="button"
           onClick={onTurnOn}
+          className="fx-touch"
           style={{
             font: "inherit",
             fontSize: 13,
@@ -308,6 +311,7 @@ function SnapshotLightbox({
       aria-modal="true"
       aria-label="Full-size snapshot"
       onClick={onClose}
+      className="fx-dialog-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -327,7 +331,9 @@ function SnapshotLightbox({
           type="button"
           onClick={onClose}
           aria-label="Close"
+          className="fx-touch"
           style={{
+            minWidth: 44,
             font: "inherit",
             fontSize: 18,
             lineHeight: 1,
@@ -424,7 +430,7 @@ function LiveStage() {
           <p style={{ color: "#ffb4a4", margin: 0, textAlign: "center", padding: "0 16px" }}>
             {detail || "Something went wrong."}
           </p>
-          <button type="button" onClick={session.retry} style={liveBtn}>
+          <button type="button" onClick={session.retry} className="fx-touch" style={liveBtn}>
             Retry
           </button>
         </Overlay>

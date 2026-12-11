@@ -217,7 +217,16 @@ export function Dashboard({
       <RecentAnomaliesPanel />
 
       <h2 style={{ fontSize: 16, marginTop: 24 }}>Controls</h2>
-      <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 320 }}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+          // Standalone keeps the narrow column; embedded fills the rail (which is
+          // 320px on desktop and full width on phones).
+          maxWidth: embedded ? undefined : 320,
+        }}
+      >
         {[...ACTION_GROUPS, ...plugGroups(state?.plugs)].map((group) => (
           <div key={group.actions[0].action}>
             {group.label && (
@@ -331,7 +340,14 @@ function AudioMeter({ levelDb }: { levelDb: number | null }) {
       aria-valuenow={Math.round(levelDb)}
       aria-valuemin={-60}
       aria-valuemax={0}
-      style={{ width: 160, height: 14, background: "#eee", borderRadius: 3, overflow: "hidden" }}
+      style={{
+        width: 160,
+        maxWidth: "100%",
+        height: 14,
+        background: "#eee",
+        borderRadius: 3,
+        overflow: "hidden",
+      }}
     >
       <div
         style={{
@@ -421,6 +437,7 @@ function AnomalyRow({ entry }: { entry: AnomalyLogEntry }) {
   const rid = entry.anomaly_recording_id ?? null;
   return (
     <li
+      className="fx-anomaly-row"
       style={{
         display: "flex",
         alignItems: "center",
@@ -479,6 +496,7 @@ function ControlButton({
         disabled={inflight}
         aria-label={def.ariaLabel}
         aria-pressed={def.active === undefined ? undefined : def.active}
+        className="fx-touch"
         style={{
           font: "inherit",
           fontSize: 13,
@@ -529,6 +547,7 @@ function ConfirmModal({
     <div
       role="dialog"
       aria-modal="true"
+      className="fx-dialog-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -540,15 +559,20 @@ function ConfirmModal({
       onClick={onCancel}
     >
       <div
+        className="fx-dialog"
         style={{ background: "#fff", padding: 20, maxWidth: 420, borderRadius: 4 }}
         onClick={(e) => e.stopPropagation()}
       >
         <p style={{ marginTop: 0 }}>{def.confirm}</p>
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-          <button ref={cancelRef} onClick={onCancel}>
+          <button ref={cancelRef} onClick={onCancel} className="fx-touch" style={{ padding: "6px 14px" }}>
             Cancel
           </button>
-          <button onClick={onConfirm} style={{ background: "#b22222", color: "#fff" }}>
+          <button
+            onClick={onConfirm}
+            className="fx-touch"
+            style={{ background: "#b22222", color: "#fff", padding: "6px 14px" }}
+          >
             Confirm
           </button>
         </div>

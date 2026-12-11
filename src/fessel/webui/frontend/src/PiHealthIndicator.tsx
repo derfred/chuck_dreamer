@@ -141,6 +141,7 @@ export function PiHealthIndicator() {
           font: "inherit",
           color: "#444",
           fontSize: 13,
+          minHeight: 32,
         }}
       >
         <span
@@ -153,7 +154,7 @@ export function PiHealthIndicator() {
             display: "inline-block",
           }}
         />
-        {label}
+        <span className="fx-hide-narrow">{label}</span>
       </button>
       {open && <DrillDown health={health} stale={stale} staleAge={staleAge} />}
     </div>
@@ -173,6 +174,7 @@ function DrillDown({
     <div
       role="dialog"
       aria-label="Pi connection health"
+      className="fx-popover"
       style={{
         position: "absolute",
         top: "calc(100% + 6px)",
@@ -238,6 +240,7 @@ function ConnectionCheckPanel() {
         disabled={state.status === "running"}
         style={{
           width: "100%",
+          minHeight: 36,
           padding: "6px 10px",
           fontSize: 12,
           fontWeight: 600,
@@ -271,6 +274,7 @@ function FactRow({ fact }: { fact: HealthFact }) {
       style={{
         display: "flex",
         alignItems: "baseline",
+        flexWrap: "wrap",
         gap: 8,
         padding: "5px 0",
         borderBottom: "1px solid #f2f2f2",

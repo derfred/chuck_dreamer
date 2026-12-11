@@ -324,6 +324,24 @@ class Relay:
     )
 
 
+# Config sections the supervisor reads only at startup: the MQTT connection,
+# the HTTP listener (uvicorn cannot rebind) and the SSD mount shared with video
+# and uploader. A reload never applies them.
+RESTART_ONLY_SECTIONS = ("mqtt", "http", "storage")
+
+
+def _log_restart_only_changes(running: dict, new: dict) -> None:
+  """Warn when a reloaded config changes a restart-only section, compared with
+  the config the process started with (so the warning repeats on every reload
+  until a restart picks it up)."""
+  changed = [k for k in RESTART_ONLY_SECTIONS if running.get(k) != new.get(k)]
+  if changed:
+    log.warning(
+      '{"event":"config_reload","outcome":"restart_required","sections":"%s"}',
+      ",".join(changed),
+    )
+
+
 def create_app(
   config: dict | None = None,
   control: ControlPlane | None = None,
@@ -359,15 +377,21 @@ def create_app(
     anomaly_dir=storage.anomaly_dir,
   )
 
-  # SIGHUP reload (§2.13): re-read the supervisor config and apply the
-  # hot-reloadable control tunables (refresh intervals, WiZ retry policy).
-  # uvicorn handles only SIGINT/SIGTERM, so SIGHUP is ours to claim. Installed
-  # in the lifespan startup (main thread); the worker thread does the reload.
+  # SIGHUP reload (§2.13): re-read the supervisor config and apply everything
+  # under `control` and `anomalies` (see ControlPlane.apply_config). The MQTT,
+  # HTTP and storage settings stay restart-only; a reload that changes them
+  # says so in the log. uvicorn handles only SIGINT/SIGTERM, so SIGHUP is ours
+  # to claim. Installed in the lifespan startup (main thread); the worker
+  # thread does the reload.
+  def apply_reload(new_cfg: dict) -> None:
+    ctl.apply_config(new_cfg)
+    _log_restart_only_changes(cfg, new_cfg)
+
   reloader = ConfigReloader(
     path=CONFIG_PATH,
     component="supervisor",
     validate=ControlPlane.validate_config,
-    apply=ctl.apply_config,
+    apply=apply_reload,
   )
 
   @asynccontextmanager

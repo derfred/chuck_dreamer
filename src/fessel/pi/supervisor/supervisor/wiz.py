@@ -73,6 +73,15 @@ class PlugConfig:
   label: str = ""
   # Switch the plug off this long after it is turned on (None = never).
   auto_off_after_s: float | None = None
+  # Which bulb backs the plug (see build_controller). With `address` this is
+  # the plug's binding to a physical device: a reload that changes it gets a
+  # new controller, anything else is applied to the running one.
+  driver: str = "wiz"
+  mode: str = "ok"
+
+  @property
+  def binding(self) -> tuple[str, str, str]:
+    return (self.address, self.driver, self.mode)
 
 
 class PlugController:
@@ -99,12 +108,18 @@ class PlugController:
   def auto_off_after_s(self) -> float | None:
     return self._cfg.auto_off_after_s
 
-  def set_retry_policy(self, retries: int, retry_delay_s: float) -> None:
-    """Update the send-and-verify retry counts (SIGHUP reload, §2.13). Only the
-    retry policy is mutable — the plug's name and address (which physical device
-    it actuates) are NOT reloadable; re-binding a safety actuator at runtime is
-    restart-only."""
-    self._cfg = replace(self._cfg, retries=int(retries), retry_delay_s=float(retry_delay_s))
+  @property
+  def binding(self) -> tuple[str, str, str]:
+    return self._cfg.binding
+
+  def reconfigure(self, cfg: PlugConfig) -> None:
+    """Apply a reloaded config (SIGHUP, §2.13): label, auto-off and retry
+    policy. The binding (address, driver, mode) must be unchanged: the bulb
+    keeps talking to the same device, so a new binding needs a new controller
+    (ControlPlane.apply_config builds one)."""
+    if cfg.binding != self._cfg.binding:
+      raise ValueError(f"plug {cfg.name!r}: binding changed, build a new controller")
+    self._cfg = cfg
 
   async def _apply(self, on: bool) -> None:
     if on:
@@ -332,6 +347,7 @@ def build_controller(
   reached unless a plug's `driver` (its `supervisor.control.plugs` entry)
   explicitly asks for it.
   """
+  cfg = replace(cfg, driver=driver, mode=mode)
   if driver == "fake":
     return PlugController(cfg, FakeBulb(mode=mode))
   return PlugController(cfg, WizBulb(cfg.address))

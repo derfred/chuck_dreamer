@@ -19,9 +19,15 @@ import { useMonitorState } from "./useMonitorState";
 export function Monitor() {
   const monitorState = useMonitorState();
   return (
-    <div style={{ padding: 16, maxWidth: 1080, margin: "0 auto" }}>
-      <h1 style={{ fontSize: 22, letterSpacing: "-0.02em", margin: "10px 0 18px" }}>Monitor</h1>
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 320px", gap: 20, alignItems: "start" }}>
+    <div className="fx-page" style={{ padding: 16, maxWidth: 1080, margin: "0 auto" }}>
+      <h1
+        className="fx-page-title"
+        style={{ fontSize: 22, letterSpacing: "-0.02em", margin: "10px 0 18px" }}
+      >
+        Monitor
+      </h1>
+      {/* Two columns on desktop; stacks (video first) on phones — see index.html. */}
+      <div className="fx-monitor-grid">
         <MonitorVideo
           recording={monitorState.state?.recording}
           backlog={monitorState.state?.upload_backlog}

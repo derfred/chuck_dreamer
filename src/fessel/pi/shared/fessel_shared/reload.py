@@ -16,12 +16,12 @@ Design:
     `validate` (raises on a bad config), and only then call `apply`. If read or
     validate raises, the old running config is kept and the error is logged.
 
-Scope is deliberately conservative (the operator chose "tunables only"): each
-process's `apply` updates only hot-reloadable tunables (timers, retry counts,
-backoff, encoder *values* applied on next spawn). Re-binding open sockets
-(MQTT/HTTP), plug→device mappings, or a running encoder is NOT done here —
-those are restart-only, and `apply` should log any changed restart-only key so
-the operator knows a restart is needed.
+Scope is per process: each process's `apply` updates what it can change
+without disturbing running work (timers, retry counts, backoff, encoder
+*values* applied on next spawn; supervisor also rebuilds plug controllers and
+its Jetson client). Re-binding open sockets (MQTT/HTTP) or a running encoder
+is NOT done here — those are restart-only, and `apply` should log any changed
+restart-only key so the operator knows a restart is needed.
 """
 
 from __future__ import annotations

@@ -296,6 +296,9 @@ runtime:
     # Ramp to a pose and hold:
     #   target: "chuck_dreamer.runtime.sources:GoToPose"
     #   params: { q_goal: null, duration_s: 3.0 }   # null -> the reset (home) pose
+    # Tip figure-eight (lemniscate) through the start tip, solved by IK:
+    #   target: "chuck_dreamer.runtime.sources:FigureEight"
+    #   params: { width_m: 0.12, height_m: 0.06, period_s: 4.0, plane: "yz" }
     # Pass-through teleop (reads the leader_qpos modality; holds without one):
     #   target: "chuck_dreamer.runtime.sources:ManualPolicy"
 
