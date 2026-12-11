@@ -165,21 +165,27 @@ supervisor:
 
   # Slice 3 control plane: the actuators supervisor drives directly.
   # Omit the jetson block to disable the matching endpoints rather than have
-  # them pretend an actuator exists.
+  # them pretend an actuator exists. Everything under `control` and
+  # `anomalies` is applied on SIGHUP (`systemctl reload fessel-supervisor`);
+  # `http` above and the shared `mqtt`/`storage` sections need a restart, and
+  # a reload that changes them logs `restart_required`.
   control:
     # WiZ smart plugs on the local LAN (JSON over UDP, port 38899),
     # switched on/off from the dashboard (e.g. the room lighting). The
-    # dashboard shows one row per entry, in this order. Restart-only: changes
-    # to this list take effect when supervisor restarts, not on SIGHUP.
+    # dashboard shows one row per entry, in this order. On SIGHUP, plugs are
+    # matched by name: a new or re-addressed plug is read straight away, a
+    # removed one disappears, and the other settings apply to the running plug.
     plugs:
       # name: stable id (lowercase slug) used in URLs, the MQTT topic and /state.
       # label: what the dashboard shows (defaults to name).
       # auto_off_after_s: optional — switch the plug off this long after it
       #   was turned on, in case it is forgotten after a session. Omit to
-      #   leave the plug on until switched off.
+      #   leave the plug on until switched off. A changed value counts from
+      #   when the plug was turned on, so a plug already on longer than the
+      #   new value goes off within seconds of the reload.
       # retries / retry_delay_s: optional send-and-verify policy (defaults 3 /
       #   0.2). A lost UDP power-off is a missed intervention, so each attempt
-      #   re-issues the command and reads it back. Hot-reloadable on SIGHUP.
+      #   re-issues the command and reads it back.
       # driver: optional — 'wiz' (the default, a real device over UDP) or
       #   'fake' (in-memory bulb, integration tests only).
       - name: room-light

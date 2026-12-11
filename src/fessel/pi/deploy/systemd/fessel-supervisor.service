@@ -8,6 +8,9 @@ Environment=FESSEL_CONFIG=/etc/fessel/fessel.yaml
 # Launcher wrapper (ships in /usr/bin from the dpkg); it prepends
 # /opt/fessel/lib to sys.path and runs supervisor.main:main on system python3.
 ExecStart=/usr/bin/fessel-supervisor
+# `systemctl reload` re-reads fessel.yaml (validated first; see
+# ControlPlane.apply_config for what applies without a restart).
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 
