@@ -68,7 +68,7 @@ class ControlLoop(PacedLoop):
       self._ee        = workspace.tracker
     else:
       self._ee        = self._build_ee_tracker(cfg)
-      self._workspace = build_workspace_limiter(cfg, tracker=self._ee)
+      self._workspace = build_workspace_limiter(cfg, tracker=self._ee, home_qpos=backend.home_qpos)
     if self._workspace is not None:
       self._check_home_inside_workspace(backend)
 
@@ -82,17 +82,18 @@ class ControlLoop(PacedLoop):
       return None
 
   def _check_home_inside_workspace(self, backend: RobotBackend) -> None:
-    """Refuse a box that does not contain the arm's rest pose."""
+    """Refuse an envelope that does not contain the arm's rest pose."""
     assert self._workspace is not None
     ee  = self._workspace.ee_pos(backend.home_qpos)
     box = self._workspace.box
-    if not box.contains(ee):
+    if not self._workspace.region.contains(ee):
       raise ValueError(
         f"the workspace box does not contain the arm's home pose: home tip is at "
         f"{np.round(ee, 4).tolist()} m (arm frame), box is "
         f"{np.round(box.lower, 4).tolist()} .. {np.round(box.upper, 4).tolist()}. "
         f"The runtime would e-stop on its first tick with no way to release; widen "
-        f"the box or move the arm's home pose inside it.")
+        f"the box, move the arm's home pose inside it, or set "
+        f"control_loop.safety.workspace_funnel_m to open a funnel from the box to home.")
 
   @property
   def ticks(self) -> int:
