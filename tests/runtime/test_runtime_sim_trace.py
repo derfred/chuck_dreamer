@@ -47,7 +47,7 @@ def test_replay_rejects_unordered_times(episode):
 
 
 def test_the_trace_holds_state_commands_and_reads(episode):
-  tr  = episode.collect_trace(rate_hz=500.0, with_fk=False)
+  tr  = episode.collect_trace(rate_hz=500.0, fk_rate_hz=0)
   bus = episode.sim.bus
 
   assert np.all(np.diff(tr.t) == pytest.approx(1 / 500.0))
@@ -70,12 +70,16 @@ def test_the_trace_holds_state_commands_and_reads(episode):
 
 def test_forward_kinematics_of_the_trace(episode):
   tracker = build_ee_tracker(OmegaConf.create({}))
-  tr      = episode.collect_trace(rate_hz=200.0)
+  tr      = episode.collect_trace(rate_hz=1000.0, fk_rate_hz=100.0)
 
-  assert tr.ee is not None and tr.chain is not None and tr.cmd_ee is not None
-  assert tr.chain.shape == (len(tr.t), 6, 3)
-  for i in (0, len(tr.t) // 2, -1):
-    np.testing.assert_allclose(tr.ee[i], tracker(tr.q[i]), atol=1e-12)
+  assert tr.fk_t is not None and tr.ee is not None and tr.chain is not None and tr.cmd_ee is not None
+  # FK runs at its own, lower rate, on a subset of the joint samples.
+  np.testing.assert_allclose(np.diff(tr.fk_t), 0.01, atol=1e-9)
+  np.testing.assert_array_equal(tr.fk_t, tr.t[::10])
+  assert tr.chain.shape == (len(tr.fk_t), 6, 3)
+  q_fk = tr.q[::10]
+  for i in (0, len(tr.fk_t) // 2, -1):
+    np.testing.assert_allclose(tr.ee[i], tracker(q_fk[i]), atol=1e-12)
   np.testing.assert_allclose(tr.ee[0], tracker(_HOME), atol=1e-3)
   np.testing.assert_allclose(tr.cmd_ee[-1], tracker(tr.cmd_q[-1]), atol=1e-12)
   # The chain starts at the base and ends at the tip.
@@ -119,7 +123,7 @@ def test_the_harness_writes_the_trace_next_to_the_episode(tmp_path):
     "runtime.backend.params={seed: 0, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
     "runtime.duration_s=0.3",
     "runtime.sensors=[]",
-    f"runtime.logging.rerun.rrd_dir={tmp_path}",
+    f"runtime.logging.dir={tmp_path}",
     "runtime.viewer.enabled=false",
   ])
   rt = Runtime(cfg)
@@ -127,7 +131,9 @@ def test_the_harness_writes_the_trace_next_to_the_episode(tmp_path):
 
   episode = rt.sink.path
   assert episode is not None and episode.exists()
-  sim = episode.with_name(f"{episode.stem}-sim.rrd")
+  # Default names pair up: episode-<time> and episode-sim-<time>, one timestamp.
+  stamp = episode.stem.removeprefix("episode-")
+  sim   = episode.with_name(f"episode-sim-{stamp}.rrd")
   assert sim.exists()
   (store,) = RrdReader(sim).recordings()
   assert store.recording_id == episode.stem
@@ -142,9 +148,72 @@ def test_the_trace_can_be_turned_off(tmp_path):
     "runtime.backend.params={seed: 0, trace: false, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
     "runtime.duration_s=0.2",
     "runtime.sensors=[]",
-    f"runtime.logging.rerun.rrd_dir={tmp_path}",
+    f"runtime.logging.dir={tmp_path}",
     "runtime.viewer.enabled=false",
   ])
   Runtime(cfg).run()
-  assert not list(tmp_path.glob("*-sim.rrd"))
+  assert [p.name for p in tmp_path.glob("*.rrd") if "sim" in p.name] == []
   assert list(tmp_path.glob("*.rrd"))
+
+
+def _sim_runtime(tmp_path, *overrides):
+  from chuck_dreamer.config import load_config
+  from chuck_dreamer.runtime.harness import Runtime
+
+  return Runtime(load_config(overrides=[
+    "runtime.backend.target=chuck_dreamer.runtime.sim_so101:SimSO101Backend",
+    "runtime.backend.params={seed: 0, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
+    "runtime.duration_s=0.2",
+    "runtime.sensors=[]",
+    f"runtime.logging.dir={tmp_path}",
+    "runtime.viewer.enabled=false",
+    *overrides,
+  ]))
+
+
+def test_the_trace_follows_the_episode_prefix(tmp_path):
+  rt = _sim_runtime(tmp_path, "runtime.logging.prefix=lift")
+  rt.run()
+  stamp = rt.output.name.removeprefix("lift-episode-")
+  assert rt.output.name.startswith("lift-episode-")
+  assert (tmp_path / f"lift-episode-sim-{stamp}.rrd").exists()
+
+
+def test_the_trace_name_is_its_own_template(tmp_path):
+  rt = _sim_runtime(tmp_path, "runtime.backend.params.trace_name=truth-{episode}")
+  rt.run()
+  assert (tmp_path / f"truth-{rt.output.name}.rrd").exists()
+
+
+def test_trace_name_and_prefix_are_exclusive():
+  with pytest.raises(ValueError, match="trace_name"):
+    SimSO101Backend(lower=_LOWER, upper=_UPPER, home_qpos=_HOME, trace_name="x", trace_suffix="y")
+
+
+def test_no_trace_without_a_recording(tmp_path):
+  rt = _sim_runtime(tmp_path, "runtime.logging.enabled=false")
+  rt.run()
+  assert not list(tmp_path.iterdir())
+  # Nothing was kept in memory either.
+  assert rt.backend.sim is not None
+  assert not rt.backend.sim.bus.read_log and not rt.backend.sim.arm.goal_log
+
+
+def test_a_zero_window_keeps_no_history_and_writes_no_trace(tmp_path):
+  rt = _sim_runtime(tmp_path, "runtime.backend.params.trace_window_s=0")
+  rt.run()
+  assert [p.name for p in tmp_path.glob("*.rrd")] == [f"{rt.output.name}.rrd"]
+  assert not rt.backend.sim.bus.read_log and not rt.backend.sim.bus.write_log
+  with pytest.raises(RuntimeError, match="trace_window_s=0"):
+    rt.backend.sim.arm.replay(np.array([rt.backend.sim.clock.now()]))
+
+
+def test_fk_rate_zero_writes_joint_space_only(tmp_path):
+  from rerun.experimental import RrdReader  # the locked rerun (0.36); later releases move it to rerun.chunk
+
+  rt = _sim_runtime(tmp_path, "runtime.backend.params.trace_fk_rate_hz=0")
+  rt.run()
+  (sim,) = [p for p in tmp_path.glob("*.rrd") if p != rt.sink.path]
+  entities = {str(c.entity_path) for c in RrdReader(sim).stream()}
+  assert "/sim/state/q" in entities
+  assert not any(e.startswith("/world/sim") or e.endswith("ee_pos") for e in entities)

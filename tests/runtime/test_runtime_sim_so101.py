@@ -306,7 +306,7 @@ def test_runtime_runs_against_the_simulated_arm(tmp_path, fake_rerun):
     "runtime.backend.params={seed: 0, trace: false, home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]}",
     "runtime.duration_s=0.4",
     "runtime.sensors=[]",
-    f"runtime.logging.rerun.rrd_dir={tmp_path}",
+    f"runtime.logging.dir={tmp_path}",
     "runtime.viewer.enabled=false",
   ])
   rt = Runtime(cfg)
@@ -314,3 +314,55 @@ def test_runtime_runs_against_the_simulated_arm(tmp_path, fake_rerun):
   rt.run()
   assert rt.control_loop.ticks > 5
   assert control_tick_rows(fake_rerun.rec)
+
+
+# -- the bounded trace window -------------------------------------------------
+
+
+def _drive(f: SimSO101Follower, seconds: float, *, hz: float = 50.0) -> None:
+  """Read and command a slow sweep at ``hz`` for ``seconds`` of virtual time."""
+  t_end = f.clock.now() + seconds
+  while f.clock.now() < t_end:
+    t = f.clock.now()
+    f.get_observation()
+    q = _HOME + 0.4 * math.sin(2 * math.pi * 0.3 * t) * np.array([1, 0.5, -0.5, 1, 1, 0.3])
+    f.send_action({f"{m}.pos": math.degrees(v) for m, v in zip(("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"), q)})
+    f.clock.sleep_until(t + 1.0 / hz)
+
+
+def test_the_window_drops_old_history_but_replays_exactly():
+  f = _follower(trace_window_s=2.0)
+  _drive(f, 6.0)
+  now = f.clock.now()
+
+  # Only the last two seconds are kept, in the arm and on the bus.
+  assert f.arm.replay_t0 == pytest.approx(now - 2.0, abs=0.05)
+  assert all(e[0] >= now - 2.0 - 0.05 for e in f.arm.goal_log)
+  assert f.bus.read_log[0][0] >= now - 2.0 - 0.05
+  assert f.bus.write_log[0][0] >= now - 2.0 - 0.05
+  assert len(f.bus.write_log) <= 2.0 * 50 + 2
+
+  # The folded-in base state is exact: replaying the window matches the live arm.
+  times = np.linspace(f.arm.replay_t0, now, 7)
+  live  = np.array([f.arm.sample(t)["pos"] for t in times[-1:]])
+  again = f.arm.replay(times)["pos"]
+  np.testing.assert_allclose(again[-1:], live, atol=1e-9)
+  with pytest.raises(ValueError, match="before the kept window"):
+    f.arm.replay(np.array([now - 3.0, now]))
+
+
+def test_a_zero_window_keeps_nothing():
+  f = _follower(trace_window_s=0.0)
+  _drive(f, 1.0)
+  assert not f.arm.goal_log and not f.bus.read_log and not f.bus.write_log
+  with pytest.raises(RuntimeError, match="trace_window_s=0"):
+    f.arm.replay(np.array([f.clock.now()]))
+
+
+def test_trace_options_are_validated():
+  with pytest.raises(ValueError, match="trace_window_s"):
+    _backend(trace_window_s=-1)
+  with pytest.raises(ValueError, match="trace_fk_rate_hz"):
+    _backend(trace_fk_rate_hz=-1)
+  with pytest.raises(ValueError, match="trace_rate_hz"):
+    _backend(trace_rate_hz=0)

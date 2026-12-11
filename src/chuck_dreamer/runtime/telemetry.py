@@ -283,3 +283,40 @@ class CsvSink(ManagedThread):
       for rec in self._queue.drain():
         write(rec)
       f.flush()
+
+
+class DiscardSink(ManagedThread):
+  """Drains a :class:`TelemetryQueue` and keeps nothing (recording disabled).
+
+  The control loop always emits telemetry; this keeps the queue from filling
+  up and reporting drops when ``runtime.logging.enabled`` is false. It mirrors
+  the slice of :class:`~chuck_dreamer.runtime.rerun_sink.RerunSink` the
+  harness uses.
+  """
+
+  def __init__(self, queue_: TelemetryQueue) -> None:
+    super().__init__("runtime-discard")
+    self._queue = queue_
+    self._t0    = 0.0
+
+  @property
+  def path(self) -> Path | None:
+    return None
+
+  @property
+  def t0(self) -> float:
+    return self._t0
+
+  @property
+  def dropped(self) -> int:
+    return 0
+
+  def start(self, recording_id: str | None = None) -> None:   # type: ignore[override]
+    del recording_id
+    self._t0 = time.monotonic()
+    super().start()
+
+  def _run(self) -> None:
+    while not self._stop.is_set():
+      self._queue.get(timeout=0.1)
+    self._queue.drain()

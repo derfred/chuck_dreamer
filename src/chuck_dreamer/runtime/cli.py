@@ -10,22 +10,9 @@ from omegaconf import OmegaConf
 from chuck_dreamer.config import load_config
 
 from ..cli import override_option
+from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS
 
 logger = logging.getLogger(__name__)
-
-POLICY_SHORTHANDS = {
-  "go_to_pose": "chuck_dreamer.runtime.sources:GoToPose",
-  "sine_sweep": "chuck_dreamer.runtime.sources:SineSweep",
-  "manual":     "chuck_dreamer.runtime.sources:ManualPolicy",
-  "poses":      "chuck_dreamer.runtime.sources:PoseSequence",
-}
-
-BACKEND_SHORTHANDS = {
-  "fake":    "chuck_dreamer.runtime.backend:FakeBackend",
-  "mujoco":  "chuck_dreamer.runtime.mujoco_backend:MujocoBackend",
-  "feetech": "chuck_dreamer.runtime.feetech_backend:FeetechBackend",
-  "sim":     "chuck_dreamer.runtime.sim_so101:SimSO101Backend",
-}
 
 
 def _backend_target(backend: str | None) -> str | None:
@@ -54,13 +41,14 @@ def _policy_target(policy: str | None) -> str | None:
               help="Open the MuJoCo 3D viewer (MujocoBackend only). Off by default.")
 @click.option("--duration", "duration_s", default=None, type=float,
               help="Run for this many seconds, then stop. Omit to run until Ctrl-C.")
-@click.option("--rrd-dir", "rrd_dir", default=None, type=str,
-              help="Rerun .rrd output directory "
-                   "(alias for -o runtime.logging.rerun.rrd_dir=...).")
+@click.option("--log-dir", "--rrd-dir", "log_dir", default=None, type=str,
+              help="Recording output directory (alias for -o runtime.logging.dir=...).")
+@click.option("--log/--no-log", "log", default=None,
+              help="Record the run (default) or not (alias for -o runtime.logging.enabled=...).")
 @click.option("--seed", default=None, type=int, help="Random seed (random if omitted)")
 @override_option
 @click.pass_context
-def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, rrd_dir, seed, overrides):
+def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, log_dir, log, seed, overrides):
   """Run the runtime: spin the control + policy loops against a backend."""
   from chuck_dreamer.runtime.harness import Runtime
 
@@ -86,7 +74,8 @@ def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, rrd_dir, seed
       "runtime.leader.params.port": leader_port,
       "runtime.viewer.enabled":     viewer,
       "runtime.duration_s":         duration_s,
-      "runtime.logging.rerun.rrd_dir": rrd_dir,
+      "runtime.logging.dir":        log_dir,
+      "runtime.logging.enabled":    log,
     },
   )
   click.echo("Runtime config:")

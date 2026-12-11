@@ -11,7 +11,7 @@ The file shares the episode's ``application_id``, ``recording_id`` and
 ``time`` timeline (zero at the sink's epoch), so opening both together in the
 viewer merges them into one recording::
 
-    rerun runtime_logs/rrd/episode-...rrd runtime_logs/rrd/episode-...-sim.rrd
+    rerun runtime_logs/rrd/episode-<time>.rrd runtime_logs/rrd/episode-sim-<time>.rrd
 
 Entities (joint vectors are follower-ordered radians; Cartesian is arm frame,
 metres):
@@ -26,8 +26,9 @@ metres):
     What every position read returned (12-bit counts, stamped at the instant
     the servos latched them), each transaction's duration, and failed reads.
 ``sim/state/ee_pos``, ``sim/command/ee_pos``, ``world/sim/...``
-    Forward kinematics of the above: the tip as a time series, the arm's
-    joint chain and tip in 3D, the whole tip path, and the commanded tip.
+    Forward kinematics of the above, at ``trace_fk_rate_hz``: the tip as a
+    time series, the arm's joint chain and tip in 3D, the whole tip path, and
+    the commanded tip.
 """
 
 from __future__ import annotations
@@ -68,8 +69,9 @@ class SimTrace:
   read_t_end: np.ndarray        # (K,)
   read_q: np.ndarray            # (K, 6) rad, quantised as returned
   error_t: np.ndarray           # (E,) failed read transactions, start time
-  ee: np.ndarray | None = None          # (N, 3) tip
-  chain: np.ndarray | None = None       # (N, 6, 3) joint frames + tip
+  fk_t: np.ndarray | None = None        # (F,) instants FK was evaluated at (a subset of t)
+  ee: np.ndarray | None = None          # (F, 3) tip
+  chain: np.ndarray | None = None       # (F, 6, 3) joint frames + tip
   cmd_ee: np.ndarray | None = None      # (M, 3) commanded tip
 
 
@@ -79,16 +81,20 @@ def collect_trace(
   rate_hz: float = 1000.0,
   t_end: float | None = None,
   tracker: "EeTracker | None" = None,
+  fk_rate_hz: float = 100.0,
 ) -> SimTrace:
-  """Replay ``sim``'s goal log into a :class:`SimTrace`.
+  """Replay ``sim``'s kept history into a :class:`SimTrace`.
 
-  ``t_end`` defaults to the sim clock's now. With a ``tracker`` the joint
-  states are also run through forward kinematics.
+  The trace spans the arm's kept window (from ``arm.replay_t0``) to ``t_end``,
+  which defaults to the sim clock's now. With a ``tracker`` and a positive
+  ``fk_rate_hz`` the joint states are also run through forward kinematics, at
+  that (lower) rate: FK is the expensive part of a long trace.
   """
   arm, bus = sim.arm, sim.bus
   t_end    = sim.clock.now() if t_end is None else float(t_end)
-  n        = max(2, int(np.floor((t_end - arm.t0) * rate_hz)) + 1)
-  t        = np.linspace(arm.t0, arm.t0 + (n - 1) / rate_hz, n)
+  t_first  = arm.replay_t0
+  n        = max(2, int(np.floor((t_end - t_first) * rate_hz)) + 1)
+  t        = np.linspace(t_first, t_first + (n - 1) / rate_hz, n)
   state    = arm.replay(t)
   scale    = sim.rad_per_step()
 
@@ -115,8 +121,10 @@ def collect_trace(
     read_q=sim.steps_to_qpos(col(reads, 4, n_j)),
     error_t=np.array([e[0] for e in bus.error_log], dtype=np.float64),
   )
-  if tracker is not None:
-    trace.chain  = np.stack([tracker.chain(q) for q in trace.q]) if n else np.empty((0, 6, 3))
+  if tracker is not None and fk_rate_hz > 0:
+    stride       = max(1, int(round(rate_hz / fk_rate_hz)))
+    trace.fk_t   = t[::stride]
+    trace.chain  = np.stack([tracker.chain(q) for q in trace.q[::stride]])
     trace.ee     = trace.chain[:, -1, :]
     trace.cmd_ee = np.array([tracker(q) for q in trace.cmd_q]).reshape(-1, 3)
   return trace
@@ -169,16 +177,17 @@ def write_trace_rrd(
     rec.set_time("time", duration=float(t_err - t0))
     rec.log("sim/bus/errors", rr.TextLog("read failed (no status packet)", level=rr.TextLogLevel.WARN))
 
-  if trace.ee is not None and trace.chain is not None and trace.cmd_ee is not None:
-    series("sim/state/ee_pos",   trace.t, trace.ee, xyz)
+  if trace.fk_t is not None and trace.ee is not None and trace.chain is not None and trace.cmd_ee is not None:
+    fk_t = trace.fk_t
+    series("sim/state/ee_pos",   fk_t, trace.ee, xyz)
     series("sim/command/ee_pos", trace.cmd_t_arrive, trace.cmd_ee, xyz, points=True)
-    if len(trace.t):
+    if len(fk_t):
       rec.log("world/sim/ee_path", rr.LineStrips3D([trace.ee], radii=0.001, colors=[[90, 160, 255]]), static=True)
-    # The skeleton is decimated: at 1 kHz it would dominate the file for no
-    # visual gain. The time series above keep the full rate.
-    stride = max(1, int(round(1.0 / (skeleton_hz * np.median(np.diff(trace.t)))))) if len(trace.t) > 1 else 1
-    for i in range(0, len(trace.t), stride):
-      rec.set_time("time", duration=float(trace.t[i] - t0))
+    # The skeleton is decimated further: a 3D frame per FK sample would
+    # dominate the file for no visual gain.
+    stride = max(1, int(round(1.0 / (skeleton_hz * np.median(np.diff(fk_t)))))) if len(fk_t) > 1 else 1
+    for i in range(0, len(fk_t), stride):
+      rec.set_time("time", duration=float(fk_t[i] - t0))
       rec.log("world/sim/arm", rr.LineStrips3D([trace.chain[i]], radii=0.004, colors=[[200, 200, 200]]))
       rec.log("world/sim/ee_tip", rr.Points3D(trace.ee[i].reshape(1, 3), radii=0.006, colors=[[90, 160, 255]]))
     for t_cmd, p in zip(trace.cmd_t_arrive, trace.cmd_ee):

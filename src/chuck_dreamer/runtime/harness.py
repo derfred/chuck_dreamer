@@ -44,9 +44,10 @@ from .modalities import (
   required_modalities,
 )
 from .perception import PerceptionPipeline
-from .registry import construct, import_symbol
+from .recording import EpisodeAware, EpisodeOutput, component_name
+from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS, construct, import_symbol
 from .rerun_sink import RerunSink
-from .telemetry import TelemetryQueue, TelemetryRecord
+from .telemetry import DiscardSink, TelemetryQueue, TelemetryRecord
 from .threads import PacedLoop
 
 if TYPE_CHECKING:
@@ -149,16 +150,25 @@ class Runtime:
     self.cfg = cfg
     rt_cfg   = cfg.runtime
 
+    # One recording per episode (spec §3.11). Episode lifecycle is M7; until
+    # then a single episode spans the run. Resolved before anything is built so
+    # a bad name or format fails fast.
+    self.output  = self._build_output(cfg)
     self.backend = self._build_backend(rt_cfg)
     n_joints     = self.backend.n_joints
 
-    # 3. Channel, telemetry queue, Rerun sink, loops.
+    # 3. Channel, telemetry queue, recording sink, loops.
     self.channel   = ControlChannel()
     self.telemetry = TelemetryQueue(maxsize=int(rt_cfg.logging.queue_maxsize))
-    self.sink      = RerunSink(
-      rt_cfg.logging.rerun.rrd_dir, self.telemetry, n_joints=n_joints,
-      obs_queue_maxsize=int(rt_cfg.logging.rerun.get("obs_queue_maxsize", 256)),
-    )
+    self.sink: RerunSink | DiscardSink
+    if self.output.enabled:
+      rerun_cfg = rt_cfg.logging.get("rerun") or {}
+      self.sink = RerunSink(
+        self.output.dir, self.telemetry, n_joints=n_joints,
+        obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
+      )
+    else:
+      self.sink = DiscardSink(self.telemetry)
 
     self.control_loop = ControlLoop(build_control_config(rt_cfg, n_joints=n_joints), self.backend, self.channel, self.telemetry)
     self.policy       = self._build_policy(rt_cfg)
@@ -175,19 +185,36 @@ class Runtime:
     self.policy_loop = PolicyLoop(
       self.policy, self.channel, self.backend,
       rate_hz=float(rt_cfg.policy_rate_hz), leader=self.leader,
-      sensors=self.sensors, perception=self.perception, rerun_sink=self.sink,
+      sensors=self.sensors, perception=self.perception,
+      rerun_sink=self.sink if isinstance(self.sink, RerunSink) else None,
       telemetry=self.telemetry,
     )
 
     self._duration_s     = None if rt_cfg.duration_s is None else float(rt_cfg.duration_s)
     self._viewer_enabled = bool(rt_cfg.viewer.enabled)
     self._shutdown       = threading.Event()
-    # One .rrd per episode (spec §3.11). Episode lifecycle is M7; until then a
-    # single recording spans the run, named by start time so successive runs
-    # don't clobber each other.
-    self._recording_id = f"episode-{time.strftime('%Y%m%d-%H%M%S')}"
 
   # -- construction helpers -------------------------------------------------
+
+  @staticmethod
+  def _build_output(cfg: DictConfig) -> EpisodeOutput:
+    """Resolve ``runtime.logging`` into this episode's recording destination."""
+    rt     = cfg.runtime
+    policy = _registry_spec(rt.get("policy"))["target"] if rt.get("policy") is not None else "none"
+    fields = {
+      "policy":  component_name(str(policy), POLICY_SHORTHANDS),
+      "backend": component_name(str(rt.backend.target), BACKEND_SHORTHANDS),
+      "seed":    cfg.get("seed"),
+    }
+    output = EpisodeOutput.from_config(rt.logging, fields=fields)
+    if output.enabled and output.format != "rerun":
+      raise NotImplementedError(
+        f"runtime.logging.format={output.format!r} is reserved but has no writer yet; use 'rerun'")
+    return output
+
+  def _episode_aware(self) -> list[EpisodeAware]:
+    """Components that write files of their own alongside the recording."""
+    return [c for c in (self.backend,) if isinstance(c, EpisodeAware)]
 
   def _build_backend(self, rt: DictConfig) -> RobotBackend:
     """Construct the configured backend; it is the source of truth for the
@@ -326,10 +353,12 @@ class Runtime:
   # -- lifecycle ------------------------------------------------------------
 
   def start(self) -> None:
+    for c in self._episode_aware():
+      c.on_episode_start(self.output)
     self.backend.start()
     for s in self.sensors:   # after backend: SimCameraSensor renders its model/data
       s.start()
-    self.sink.start(self._recording_id)
+    self.sink.start(self.output.recording_id)
     self.control_loop.start()
     if self.leader is not None:
       self.leader.start()
@@ -373,16 +402,14 @@ class Runtime:
           break
         self._shutdown.wait(1.0 / 60.0)
 
-  def _write_sim_trace(self) -> None:
-    """Simulated arms: the ground truth goes to ``<episode>-sim.rrd`` beside the recording."""
-    if not getattr(self.backend, "trace", False) or self.sink.path is None:
-      return
-    path = self.sink.path.with_name(f"{self._recording_id}-sim.rrd")
-    try:
-      self.backend.write_trace(path, recording_id=self._recording_id, t0=self.sink.t0)  # type: ignore[attr-defined]
-      logger.info("wrote simulated-arm ground truth to %s", path)
-    except Exception:                                       # noqa: BLE001
-      logger.exception("could not write the simulated-arm trace to %s", path)
+  def _end_episode(self) -> None:
+    """Let components finish their own files, once the recording is closed."""
+    output = self.output.with_t0(self.sink.t0)
+    for c in self._episode_aware():
+      try:
+        c.on_episode_end(output)
+      except Exception:                                     # noqa: BLE001
+        logger.exception("%s failed to finish its episode output", type(c).__name__)
 
   def shutdown(self) -> None:
     # stop new setpoints, brake, flush, tear down.
@@ -396,7 +423,7 @@ class Runtime:
     self.control_loop.stop()
     self.backend.stop()
     self.sink.stop()  # drains both queues + flushes the .rrd (one per episode)
-    self._write_sim_trace()
+    self._end_episode()
     if self.telemetry.dropped:
       logger.warning("dropped %d telemetry records (queue full)", self.telemetry.dropped)
     if self.sink.dropped:
