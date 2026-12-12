@@ -210,7 +210,10 @@ def _collect_rerun_chunks(path: str | Path) -> tuple[dict[str, list[Any]], dict[
   pixels via Arrow's ``ListArray.values.values`` instead of materializing
   every row through ``to_pydict()``.
   """
-  from rerun.experimental import RrdReader
+  try:
+    from rerun.chunk import RrdReader  # newer rerun
+  except ImportError:
+    from rerun.experimental import RrdReader  # type: ignore[no-redef]  # rerun 0.32 - 0.3x
 
   reader = RrdReader(str(path))
   # ``reader.stream()`` (not ``reader.store()``) so footerless recordings
