@@ -102,10 +102,13 @@ exclude = '^src/fessel/'
 # Only resolve for the platforms that exist in this project: dev machines
 # (macOS arm64), the Jetson (linux aarch64) and CI runners (linux x86_64).
 # Drops the win32 fork entirely - no pywin32, pywinpty, colorama.
+# Python is capped below 3.15: tensorflow/torch/torchcodec ship no cp315
+# wheels for these platforms, so the >=3.15 forks are uninstallable and
+# make any lock re-resolution fail.
 environments = [
-  "sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "sys_platform == 'linux' and platform_machine == 'aarch64'",
-  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "sys_platform == 'darwin' and platform_machine == 'arm64' and python_full_version < '3.15'",
+  "sys_platform == 'linux' and platform_machine == 'aarch64' and python_full_version < '3.15'",
+  "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version < '3.15'",
 ]
 
 [tool.uv.sources]
