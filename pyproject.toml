@@ -24,6 +24,10 @@ dependencies = [
     # ML frameworks (alternatives to MLX)
     "torch>=2.0.0",
     "torchvision>=0.15.0",
+    # Listed directly (lerobot[dataset] already needs it) so the [tool.uv.sources]
+    # mapping applies: the PyPI linux wheels link CUDA 13 and fail to load next
+    # to the CPU-only torch, which silently drops lerobot to the pyav decoder.
+    "torchcodec>=0.11.0",
     "scikit-learn>=1.3.0",
     # Robotics and RL
     "gymnasium>=0.29.0",
