@@ -255,6 +255,58 @@ def test_figure_eight_ramps_in_from_rest():
   assert step < 1e-4                                        # no velocity step at t = 0
 
 
+RABBIT = np.array([0.0, -1.75, 1.6, 1.2, 0.0, 0.25])
+
+
+def _trace(f, q_start, period_s=4.0):
+  f.reset(q_start)
+  qs = np.array([f.target_at(t) for t in np.arange(0.0, 2 * period_s, 0.02)])
+  return qs, np.array([f._tracker(q) for q in qs])
+
+
+def test_figure_eight_from_rabbit_without_a_seed_takes_the_elbow_down_branch():
+  # Documents why ik_seed_qpos exists: seeded from the folded pose, the IK
+  # swings shoulder_lift past -pi -- beyond the joint limit, so a real arm (or
+  # the clipping control loop) cuts the upper lobe off.
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  f = FigureEight(center=[0.30, 0.0, 0.10], ramp_s=1.0)
+  qs, _ = _trace(f, RABBIT)
+  assert qs[:, 1].min() < -np.pi
+
+
+def test_figure_eight_ik_seed_keeps_the_arm_elbow_up_from_rabbit():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  center = np.array([0.30, 0.0, 0.10])
+  f      = FigureEight(center=center, ramp_s=1.0, ik_seed_qpos=[0.0, -0.6, 0.9, 0.6, 0.0])
+  qs, tips = _trace(f, RABBIT)
+  assert -1.5 < qs[:, 1].min() and qs[:, 1].max() < 0.0      # shoulder_lift stays elbow-up
+  np.testing.assert_allclose(qs[:, 5], RABBIT[5])            # the jaw holds its start value
+  for t, tip in zip(np.arange(0.0, 8.0, 0.02), tips):
+    np.testing.assert_allclose(tip, f.tip_at(t), atol=1e-4)  # IK hits every point
+  assert tips[:, 2].max() == pytest.approx(0.13, abs=1e-3)   # full upper lobe
+  assert tips[:, 2].min() == pytest.approx(0.07, abs=1e-3)
+
+
+def test_figure_eight_seed_does_not_move_the_default_center():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  plain  = FigureEight(ramp_s=0.0)
+  seeded = FigureEight(ramp_s=0.0, ik_seed_qpos=[0.0, -0.6, 0.9, 0.6, 0.0, 9.9])
+  plain.reset(RABBIT)
+  seeded.reset(RABBIT)
+  np.testing.assert_allclose(seeded.tip_at(0.0), plain.tip_at(0.0))
+  assert seeded.target_at(0.0)[5] == RABBIT[5]               # a 6th seed value is ignored
+
+
+def test_figure_eight_rejects_a_bad_seed_length():
+  from chuck_dreamer.runtime.sources import FigureEight
+
+  with pytest.raises(ValueError, match="ik_seed_qpos"):
+    FigureEight(ik_seed_qpos=[0.0, 0.1, 0.2])
+
+
 def test_figure_eight_rejects_an_unknown_plane():
   from chuck_dreamer.runtime.sources import FigureEight
 
