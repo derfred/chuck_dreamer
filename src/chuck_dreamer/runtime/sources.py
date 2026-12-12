@@ -267,6 +267,14 @@ class FigureEight:
   the start pose -- it keeps the wrist where it began instead of wandering
   along the redundancy. The jaw holds its start value. Each solve is
   warm-started from the previous one.
+
+  ``ik_seed_qpos`` (5 positioning joints, or 6 with the jaw ignored) replaces
+  the start pose as the IK's first guess and its null-space rest pose. Set it
+  when the arm starts folded (e.g. the rabbit pose) with ``center`` out in
+  front: seeded from a folded pose the solver settles on an elbow-down branch
+  that runs into the shoulder_lift limit and clips the upper lobe. A seed near
+  the working pose (e.g. ``[0, -0.6, 0.9, 0.6, 0]``) keeps it elbow-up. The
+  centre still defaults to the tip at the start pose, not at the seed.
   """
 
   _AXES = {"yz": (1, 2), "xy": (0, 1), "xz": (0, 2)}
@@ -281,6 +289,7 @@ class FigureEight:
     ramp_s: float = 1.0,
     fk_model: str | None = None,
     dq_dir: str | None = None,
+    ik_seed_qpos: Any = None,
   ) -> None:
     if plane not in self._AXES:
       raise ValueError(f"plane must be one of {sorted(self._AXES)}; got {plane!r}")
@@ -291,6 +300,10 @@ class FigureEight:
     center                                     = _param(center)
     self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64).reshape(3)
     self._center: np.ndarray | None = None
+    seed = _param(ik_seed_qpos)
+    self._seed_cfg = None if seed is None else np.asarray(seed, dtype=np.float64).reshape(-1)
+    if self._seed_cfg is not None and self._seed_cfg.size not in (5, 6):
+      raise ValueError(f"ik_seed_qpos needs 5 (or 6) joint values; got {self._seed_cfg.size}")
     self._fk_cfg = {"model": fk_model, "dq_dir": dq_dir}
     self._tracker: Any = None
     self._q0 = np.zeros(0)
@@ -301,9 +314,12 @@ class FigureEight:
 
     if self._tracker is None:
       self._tracker = build_ee_tracker(OmegaConf.create({"fk": self._fk_cfg}))
-    self._q0     = _start_qpos(scene_or_q0).copy()
+    start        = _start_qpos(scene_or_q0).copy()
+    self._center = self._tracker(start) if self._center_cfg is None else self._center_cfg
+    self._q0     = start.copy()
+    if self._seed_cfg is not None:
+      self._q0[:5] = self._seed_cfg[:5]                                 # jaw keeps its start value
     self._q      = self._q0.copy()
-    self._center = self._tracker(self._q0) if self._center_cfg is None else self._center_cfg
 
   def tip_at(self, t: float) -> np.ndarray:
     """Cartesian tip target (arm frame, m) at ``t`` seconds since :meth:`reset`."""

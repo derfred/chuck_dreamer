@@ -333,6 +333,9 @@ runtime:
     # Tip figure-eight (lemniscate) through the start tip, solved by IK:
     #   target: "chuck_dreamer.runtime.sources:FigureEight"
     #   params: { width_m: 0.12, height_m: 0.06, period_s: 4.0, plane: "yz" }
+    #   Starting folded (rabbit) with `center` out in front? Add an elbow-up
+    #   IK seed, or the solver clips the upper lobe at the shoulder_lift limit:
+    #     ik_seed_qpos: [0.0, -0.6, 0.9, 0.6, 0.0]
     # Pass-through teleop (reads the leader_qpos modality; holds without one):
     #   target: "chuck_dreamer.runtime.sources:ManualPolicy"
 
