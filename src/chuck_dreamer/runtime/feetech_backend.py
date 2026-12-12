@@ -38,7 +38,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -59,9 +59,9 @@ class _Block:
   """One contiguous span of the control table, fetched in a single sync-read.
 
   ``fields`` maps each register name carried by the block to its offset and
-  width *within* the span, which is what lets one ``_sync_read`` decode into
-  several registers: the SDK's ``getData(id, addr, length)`` accepts any
-  sub-range of the block it just fetched.
+  width *within* the span, which is what lets one raw sync-read decode into
+  several registers: rustypot's ``sync_read_raw_with_error`` returns the span's
+  bytes per motor, and each register is a slice of them.
 
   The layout is a shared, immutable description of the span. Its measured
   *cost* is deliberately not stored here: two backends on different serial
@@ -78,6 +78,62 @@ class _Block:
     self.fields    = fields                   # {register: (offset, width)}
     self.length    = max(off + width for off, width in fields.values())
     self.seed_cost = seed_cost
+
+
+class _BlockUnsupported(Exception):
+  """The bus cannot serve a block read: a permanent property, not a glitch."""
+
+
+class _RegDecoder:
+  """How to turn one register's slice of a block's raw bytes into a value."""
+
+  __slots__ = ("byteorder", "encoding", "name", "offset", "sign_bit", "width")
+
+  def __init__(
+    self, name: str, offset: int, width: int, *,
+    encoding: str, sign_bit: int | None, byteorder: Literal["little", "big"],
+  ) -> None:
+    self.name      = name
+    self.offset    = offset
+    self.width     = width
+    self.encoding  = encoding
+    self.sign_bit  = sign_bit
+    self.byteorder = byteorder
+
+  def decode(self, data: list[int]) -> int:
+    raw = int.from_bytes(bytes(data[self.offset:self.offset + self.width]), self.byteorder)
+    if self.encoding == "sign_magnitude" and self.sign_bit is not None:
+      magnitude = raw & ((1 << self.sign_bit) - 1)
+      return -magnitude if (raw >> self.sign_bit) & 1 else magnitude
+    if self.encoding == "twos_complement":
+      bits = 8 * self.width
+      return raw - (1 << bits) if raw & (1 << (bits - 1)) else raw
+    return raw
+
+
+def _block_decoders(definitions, block: _Block) -> list[_RegDecoder]:
+  """Resolve ``block``'s layout against every motor's servo definition.
+
+  The block layout is hardcoded for the STS3215; the definition is rustypot's
+  register table for the servo actually on the bus. A register that is
+  missing, moved, or resized there means the span would decode into garbage,
+  so it is refused outright (:class:`_BlockUnsupported`) rather than decoded.
+  The sign encoding comes from the definition too, so it is not duplicated
+  here: ``Present_Load`` is sign-magnitude on bit 10, ``Present_Velocity`` on
+  bit 15.
+  """
+  out: list[_RegDecoder] = []
+  for reg, (offset, width) in block.fields.items():
+    found = [(d.register(reg.lower()), d.word_order) for d in definitions]
+    infos = {(i.addr, i.size, i.encoding, i.sign_bit, order) for i, order in found if i is not None}
+    if len(infos) != 1 or len(found) != sum(i is not None for i, _ in found):
+      raise _BlockUnsupported(f"register {reg} is not served alike by every motor: {infos}")
+    ((addr, size, encoding, sign_bit, byteorder),) = infos
+    if (addr, size) != (block.addr + offset, width):
+      raise _BlockUnsupported(
+        f"register {reg} is at {addr}+{size} on this servo, not {block.addr + offset}+{width}")
+    out.append(_RegDecoder(reg, offset, width, encoding=encoding, sign_bit=sign_bit, byteorder=byteorder))
+  return out
 
 
 class _BlockCost:
@@ -109,7 +165,7 @@ def _block(name, addr, regs, *, seed_cost):
 
 
 # Position + everything that shares its span (addresses from the STS3215
-# control table; see lerobot.motors.feetech.tables.STS_SMS_SERIES_CONTROL_TABLE).
+# control table; checked against rustypot's servo definition on first use).
 _BLOCK_FAST = _block("fast", 56, (
   ("Present_Position",    56, 2),
   ("Present_Velocity",    58, 2),
@@ -123,7 +179,7 @@ _BLOCK_SLOW = _block("slow", 69, (
   ("Present_Current", 69, 2),
 ), seed_cost=0.003)
 
-# Raw-unit conversions (lerobot.motors.feetech.tables documents the encodings).
+# Raw-unit conversions (the STS3215 register units).
 _STEPS_PER_REV   = 4096.0                     # sts3215 resolution
 _VEL_RAD_PER_CNT = 2.0 * math.pi / _STEPS_PER_REV   # counts/s -> rad/s
 _LOAD_FULL_SCALE = 1000.0                     # sign-magnitude counts -> [-1, 1]
@@ -236,6 +292,8 @@ class FeetechBackend:
     self._slow_count                      = 0
     self._slow_skips                      = 0
     self._blocks_ok                       = True   # cleared if block reads are unsupported
+    self._slow_ok                         = True   # cleared if only the current block is unsupported
+    self._decoders: dict[str, list[_RegDecoder]] = {}   # per block, resolved on first read
     # Transaction costs are per-instance: two backends on different adapters
     # measure genuinely different timings, and a shared estimate would let one
     # bus mis-size the other's budget.
@@ -350,8 +408,11 @@ class FeetechBackend:
       # and the freshness stamps are all populated before the control thread
       # starts: read_state must never see a half-initialised backend. Falls
       # back to the plain position read if the block path is unavailable (an
-      # SDK without the private sync-reader surface, or a stubbed bus).
+      # bus without rustypot's raw sync-read, or a servo whose control table
+      # does not match the block layout).
       self._blocks_ok = True
+      self._slow_ok   = True
+      self._decoders  = {}
       self._fast_read_locked(time.monotonic())
       if self._cached is None:
         self._bus_read_locked()
@@ -381,29 +442,44 @@ class FeetechBackend:
   def _block_read_locked(self, block: _Block) -> dict[str, np.ndarray]:
     """Fetch one contiguous span and decode every register it carries.
 
-    A single ``_sync_read(addr, length, ids)`` puts the whole span in the SDK's
-    receive buffer; ``getData`` then decodes any sub-range of it, so N registers
-    cost one transaction. Sign decoding is delegated to lerobot's
-    ``_decode_sign`` (keyed by register name) rather than reimplemented here —
-    ``Present_Load`` is sign-magnitude on bit 10 and ``Present_Velocity`` on
-    bit 15, which is exactly the kind of detail worth not duplicating.
+    One ``sync_read_raw_with_error(ids, addr, length)`` on lerobot's rustypot
+    bus returns the whole span's bytes per motor, so N registers cost one
+    transaction; each register is then decoded from its slice, with the sign
+    encoding taken from rustypot's servo definition (see
+    :func:`_block_decoders`).
+
+    Raises :class:`_BlockUnsupported` if the bus or servo cannot serve the
+    block (permanent), rustypot's ``RuntimeError`` / ``OSError`` if the bus
+    does not answer, and ``RuntimeError`` if a motor refuses the read. An alarm
+    bit in a status (overload, overheat) is not a refusal: the data is valid,
+    and the health flags judge the values themselves.
 
     Caller must hold ``self._lock``. Timing is measured around the transaction
     only, so the cost estimate tracks the bus and not the decode.
     """
     bus = self._follower.bus
     ids = [bus.motors[m].id for m in _LEADER_MOTORS]
+    try:
+      raw_bus     = bus._connected_bus
+      definitions = [bus._definitions[i] for i in ids]
+      read_raw    = raw_bus.sync_read_raw_with_error
+    except (AttributeError, KeyError) as e:
+      raise _BlockUnsupported(f"bus has no rustypot raw sync-read: {e!r}") from e
+    decoders = self._decoders.get(block.name)
+    if decoders is None:
+      decoders = self._decoders[block.name] = _block_decoders(definitions, block)
 
-    t0 = time.perf_counter()
-    bus._sync_read(block.addr, block.length, ids, raise_on_error=True)
+    t0      = time.perf_counter()
+    answers = read_raw(ids, block.addr, block.length)
     self._cost[block.name].observe(time.perf_counter() - t0)
 
-    out: dict[str, np.ndarray] = {}
-    for reg, (offset, width) in block.fields.items():
-      raw = {i: bus.sync_reader.getData(i, block.addr + offset, width) for i in ids}
-      decoded = bus._decode_sign(reg, raw)
-      out[reg] = np.asarray([float(decoded[i]) for i in ids], dtype=np.float64)
-    return out
+    refused = [f"ID {i} (status 0x{status:02x})"
+               for i, d, (_, status) in zip(ids, definitions, answers, strict=True) if d.refuses(status)]
+    if refused:
+      raise RuntimeError(f"block read @{block.addr}+{block.length} refused by motor {', '.join(refused)}")
+
+    return {dec.name: np.asarray([float(dec.decode(data)) for data, _ in answers], dtype=np.float64)
+            for dec in decoders}
 
   def _positions_from_block(self, counts: np.ndarray) -> np.ndarray:
     """Raw ``Present_Position`` counts -> follower-ordered radians.
@@ -468,10 +544,10 @@ class FeetechBackend:
 
     try:
       raw = self._block_read_locked(_BLOCK_FAST)
-    except (AttributeError, TypeError):
-      # The private sync-reader surface this path relies on is missing. That is
-      # a permanent property of the bus, not a transient failure, so latch it
-      # off and retry as a position read rather than failing every tick.
+    except _BlockUnsupported:
+      # The bus cannot serve block reads at all. That is a permanent property
+      # of the bus, not a transient failure, so latch it off and retry as a
+      # position read rather than failing every tick.
       logger.warning(
         "block read unsupported; read_state degrades to position-only",
         exc_info=True)
@@ -499,10 +575,16 @@ class FeetechBackend:
 
   def _slow_read_locked(self, now: float) -> FaultFlags:
     """Read the tier-2 (current) block."""
-    if not self._blocks_ok:
+    if not (self._blocks_ok and self._slow_ok):
       return FaultFlags.NONE
     try:
       raw = self._block_read_locked(_BLOCK_SLOW)
+    except _BlockUnsupported:
+      # Permanent, as for the fast block: stop asking rather than flag a bus
+      # error on every decimated tick. Current is simply absent from then on.
+      logger.warning("current block unsupported; reading without current", exc_info=True)
+      self._slow_ok = False
+      return FaultFlags.NONE
     except Exception:
       logger.warning("slow block read failed; reusing cache", exc_info=True)
       return FaultFlags.BUS_ERROR

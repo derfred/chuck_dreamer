@@ -95,23 +95,34 @@ class _StubMotor:
     self.id = id_
 
 
-class _StubSyncReader:
-  """Holds the last block fetched, answering getData at any sub-offset.
+def _sts3215():
+  import rustypot
 
-  Mirrors the scservo SDK's GroupSyncRead: ``_sync_read`` fills the buffer for
-  one (addr, length) span and ``getData`` decodes any sub-range of it, which is
-  what lets the backend pull five registers out of one transaction.
+  return rustypot.find_model("sts3215")[1]
+
+
+class _StubRawBus:
+  """Stand-in for rustypot's ``Bus`` (lerobot's ``bus._connected_bus``).
+
+  ``sync_read_raw_with_error`` serves one (addr, length) span per motor as raw
+  bytes, encoded from ``register_value`` with the STS3215's real register
+  table (address, width, sign-magnitude bit), and a clear status byte -- which
+  is what lets the backend pull five registers out of one transaction.
   """
 
   def __init__(self, bus):
     self._bus = bus
 
-  def getData(self, id_, addr, length):
-    return self._bus.register_value(id_, addr, length)
+  def sync_read_raw_with_error(self, ids, addr, length, retries=0):
+    del retries
+    if addr in self._bus.fail_addrs:
+      raise RuntimeError(f"stub bus failure @{addr}")   # rustypot: no answer
+    self._bus.block_reads.append((addr, length))
+    return [(self._bus.span_bytes(id_, addr, length), self._bus.status.get(id_, 0)) for id_ in ids]
 
 
 class _StubBus:
-  """Stand-in for FeetechMotorsBus: per-register values plus block reads.
+  """Stand-in for lerobot's rustypot-backed bus: per-register values plus block reads.
 
   ``register_value`` is the single source of truth: both the register-at-a-time
   ``sync_read`` path and the block path read from it, so a test can assert the
@@ -133,9 +144,11 @@ class _StubBus:
     self.sync_reads: list[str] = []
     self.block_reads: list[tuple[int, int]] = []
     self.motors = {m: _StubMotor(i + 1) for i, m in enumerate(_MOTORS)}
-    self.sync_reader = _StubSyncReader(self)
+    self._definitions = {m.id: _sts3215() for m in self.motors.values()}
+    self._connected_bus = _StubRawBus(self)
     self.overrides: dict[int, dict[int, int]] = {}   # {addr: {motor_id: value}}
     self.fail_addrs: set[int] = set()                # addrs whose read raises
+    self.status: dict[int, int] = {}                 # {motor_id: status error byte}
 
   # -- values ---------------------------------------------------------------
 
@@ -147,23 +160,23 @@ class _StubBus:
     """Override one register's raw counts, as ``{motor_name: value}``."""
     self.overrides[addr] = {self.motors[m].id: v for m, v in values.items()}
 
+  def span_bytes(self, id_, addr, length):
+    """The span's bytes on the wire: little-endian, STS sign encodings."""
+    buf = bytearray(length)
+    for info in self._definitions[id_].registers():
+      if not (addr <= info.addr and info.addr + info.size <= addr + length):
+        continue
+      value = int(self.register_value(id_, info.addr, info.size))
+      if info.encoding == "sign_magnitude":
+        value = ((1 << info.sign_bit) if value < 0 else 0) | abs(value)
+      buf[info.addr - addr:info.addr - addr + info.size] = value.to_bytes(info.size, "little")
+    return list(buf)
+
   # -- lerobot bus surface the backend uses ---------------------------------
 
   def sync_read(self, data_name):
     self.sync_reads.append(data_name)
     return {m: float(i) for i, m in enumerate(_MOTORS)}
-
-  def _sync_read(self, addr, length, ids, *, raise_on_error=True, **kw):
-    del ids, raise_on_error, kw
-    if addr in self.fail_addrs:
-      raise ConnectionError(f"stub bus failure @{addr}")
-    self.block_reads.append((addr, length))
-
-  def _decode_sign(self, data_name, ids_values):
-    # The stub serves small positive counts, so sign-magnitude decoding is the
-    # identity here; the real bus's implementation is exercised on hardware.
-    del data_name
-    return ids_values
 
   def _normalize(self, ids_values):
     # Position counts -> the units lerobot's sync_read would return: degrees for
@@ -698,6 +711,113 @@ def test_read_state_survives_a_bus_error_without_raising(stub_follower):
   b.stop()
 
 
+class _Definition:
+  """The STS3215 definition, optionally refusing reads or moving a register."""
+
+  def __init__(self, *, refuse=False, moved=None):
+    self._d      = _sts3215()
+    self._refuse = refuse
+    self._moved  = moved or {}           # {register: addr}
+
+  @property
+  def word_order(self):
+    return self._d.word_order
+
+  def refuses(self, status):
+    return self._refuse and status != 0
+
+  def registers(self):
+    return self._d.registers()
+
+  def register(self, name):
+    info = self._d.register(name)
+    if name in self._moved:
+      return types.SimpleNamespace(addr=self._moved[name], size=info.size,
+                                   encoding=info.encoding, sign_bit=info.sign_bit)
+    return info
+
+
+def test_read_state_decodes_sign_magnitude_diagnostics(stub_follower):
+  # Velocity is sign-magnitude on bit 15 and load on bit 10: a negative value
+  # read as plain unsigned would come out huge and positive.
+  b = _backend()
+  b.start()
+  bus = stub_follower[0].bus
+  bus.set_register(58, {m: -100 for m in _MOTORS})
+  bus.set_register(60, {m: -500 for m in _MOTORS})
+
+  st = b.read_state(math.inf)
+
+  np.testing.assert_allclose(st.qd, -100 * 2 * math.pi / 4096)
+  np.testing.assert_allclose(st.load, -0.5)
+  b.stop()
+
+
+def test_read_state_keeps_data_from_a_status_with_only_alarm_bits(stub_follower):
+  # An STS3215 reports an overload in the status byte but still answers: the
+  # values are valid, and the health flags judge them on their own.
+  b = _backend()
+  b.start()
+  bus = stub_follower[0].bus
+  bus.status = {1: 0x20}
+
+  st = b.read_state(math.inf)
+
+  assert not st.faults & FaultFlags.BUS_ERROR
+  assert st.qd is not None
+  b.stop()
+
+
+def test_read_state_flags_a_refused_block_read(stub_follower):
+  b = _backend()
+  b.start()
+  bus = stub_follower[0].bus
+  good = b.read_state(math.inf).q
+  bus._definitions = {i: _Definition(refuse=True) for i in bus._definitions}
+  bus.status = {2: 0x08}
+
+  st = b.read_state(math.inf)
+
+  np.testing.assert_array_equal(st.q, good)     # cache reused
+  assert st.faults & FaultFlags.BUS_ERROR
+  assert b._blocks_ok                           # a refusal is not permanent
+  b.stop()
+
+
+def test_read_state_refuses_a_block_layout_the_servo_does_not_have(stub_follower):
+  # A servo whose control table puts a register elsewhere would decode the
+  # span into garbage: the block path is latched off and positions come from
+  # get_observation instead.
+  b = _backend()
+  b.start()
+  f = stub_follower[0]
+  f.bus._definitions = {i: _Definition(moved={"present_load": 61}) for i in f.bus._definitions}
+  b._decoders.clear()                  # as on a fresh start against this bus
+  before = f.reads
+
+  st = b.read_state(math.inf)
+
+  assert b._blocks_ok is False
+  assert st.qd is None and st.load is None
+  assert f.reads == before + 1
+  b.stop()
+
+
+def test_read_state_drops_only_current_when_its_block_is_unsupported(stub_follower):
+  b = _backend(slow_decimation=1)
+  b.start()
+  bus = stub_follower[0].bus
+  bus._definitions = {i: _Definition(moved={"present_current": 70}) for i in bus._definitions}
+  b._decoders.clear()
+
+  states = [b.read_state(math.inf) for _ in range(3)]
+
+  assert all(not st.faults & FaultFlags.BUS_ERROR for st in states)
+  assert b._blocks_ok and not b._slow_ok
+  assert states[-1].qd is not None and states[-1].curr is None
+  b.stop()
+
+
 def test_read_state_raises_health_flags_from_diagnostics(stub_follower):
   b = _backend(temp_limit_c=30.0, load_limit=0.1, volt_min=13.0)
   b.start()
@@ -711,15 +831,13 @@ def test_read_state_raises_health_flags_from_diagnostics(stub_follower):
 
 
 def test_read_state_degrades_to_position_only_without_block_support(stub_follower):
-  # An SDK lacking the private sync-reader surface must not fail every tick:
+  # A bus lacking rustypot's raw sync-read must not fail every tick:
   # positions keep flowing, tier-1 diagnostics are simply absent.
   b = _backend()
   b.start()
   f = stub_follower[0]
 
-  def _missing(*a, **kw):              # the surface the block path relies on
-    raise AttributeError("no _sync_read on this bus")
-  f.bus._sync_read = _missing
+  del f.bus._connected_bus             # a bus without rustypot's raw sync-read
   before = f.reads
 
   st = b.read_state(math.inf)

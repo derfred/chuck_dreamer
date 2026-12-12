@@ -85,7 +85,7 @@ export function RecordModal({
   }, [seekFromClientX]);
 
   // Anomaly markers within the look-back window, positioned by age.
-  const now = useMemo(() => Date.now(), []);
+  const [now] = useState(() => Date.now());
   const marks = useMemo(() => {
     const windowStart = now - maxLookbackSeconds * 1000;
     return anomalies

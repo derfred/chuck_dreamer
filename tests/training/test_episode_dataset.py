@@ -355,7 +355,7 @@ def test_rerun_writes_mesh_overlay_as_transparent_png(tmp_path):
   # object_mesh_overlay; the writer tints it into a transparent RGBA PNG on
   # camera/mesh_overlay so the viewer composites it over camera/video.
   from PIL import Image
-  from rerun.experimental import RrdReader
+  from rerun.chunk import RrdReader
 
   T, H, W = 4, 16, 16
   raw = _make_raw_episode(T, img_hw=(H, W))
