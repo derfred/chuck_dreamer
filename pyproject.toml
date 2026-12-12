@@ -3,7 +3,7 @@ name = "chuck-dreamer"
 version = "0.1.0"
 description = "Robot Learning Group Project: Chuck Dreamer"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.15"
 dependencies = [
     # MLX - Apple's ML framework (Apple Silicon only)
     "mlx>=0.17.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -59,7 +59,7 @@ dependencies = [
     "trackio[mcp]>=0.25.1",
     "datasets>=4.8.5",
     "trimesh>=4.12.2",
-    "rerun-sdk[all]>=0.30.0",
+    "rerun-sdk[all]>=0.46.0",
     "lerobot[dataset,feetech,placo-dep]>=0.6.1",
     "pynput>=1.8.2",
     "sam-2",
