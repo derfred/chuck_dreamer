@@ -127,6 +127,13 @@ torchcodec = [
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 
+# sam-2 builds from git and needs torch at build time. Build it against the
+# locked runtime torch (CPU wheel on CI, Jetson wheel on the Jetson) instead of
+# whatever PyPI serves: that pulls the CUDA torch and its nvidia-* wheels into
+# the build env, whose x86_64 hashes are not in the lock.
+[tool.uv.extra-build-dependencies]
+sam-2 = [{ requirement = "torch", match-runtime = true }]
+
 [[tool.uv.index]]
 name = "jetson"
 url = "https://pypi.jetson-ai-lab.io/sbsa/cu132"
