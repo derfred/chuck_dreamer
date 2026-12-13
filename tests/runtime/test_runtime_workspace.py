@@ -15,6 +15,7 @@ the real Pinocchio model are marked, and skip when the URDF is absent.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import numpy as np
@@ -560,3 +561,41 @@ def test_real_fk_folded_rest_pose_reaches_a_box_in_front_through_the_funnel():
     np.testing.assert_allclose(q, goal, atol=1e-6)
     q = _drive(lim, q, rest, step=0.01, ticks=600)
     np.testing.assert_allclose(q, rest, atol=1e-6)
+
+
+# -- step limit meets the envelope ---------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _NotchedBox(WorkspaceBox):
+  """The unit box minus one point: lets a test put the step-clipped command
+  outside the region while both its ends stay inside, which a convex region
+  under the identity stub FK cannot do on its own."""
+
+  notch_x: float = 0.0
+
+  def contains(self, p, *, tol=0.0):
+    if np.isclose(p[0], self.notch_x):
+      return False
+    return super().contains(p, tol=tol)
+
+
+def test_a_step_limited_command_whose_tip_leaves_the_region_holds_the_previous_one():
+  # The per-joint step clip can bend the tip's path on the real FK; if the bent
+  # command is outside the envelope, the tick holds the previous command, which
+  # the envelope accepted a tick earlier.
+  reach   = 1.25 * 1.5 * 0.005                      # factor * v_max * period
+  box     = _NotchedBox(lower=np.zeros(3), upper=np.ones(3), notch_x=0.5 + reach)
+  cfg     = _loop_cfg()
+  cfg.control_loop.safety.step_limit_factor = 1.25
+  q_prev  = _q(0.5, 0.5, 0.5)
+  backend = FakeBackend(_N, lower=np.full(_N, -2.0), upper=np.full(_N, 2.0), q_init=q_prev)
+  loop    = ControlLoop(cfg, backend, ControlChannel(), TelemetryQueue(),
+                        workspace=WorkspaceLimiter(_PlanarFK(), box, margin_m=0.1))
+  st      = ControlState(now=time.monotonic(), q=q_prev, q_age=0.0, faults=FaultFlags.NONE)
+
+  q_cmd, limits = loop._safety_limit(st, _q(0.55, 0.5, 0.5), np.zeros(_N), np.zeros(_N),
+                                     q_prev=q_prev, dt=0.005)
+
+  assert limits["step_limited"] is True
+  np.testing.assert_array_equal(q_cmd, q_prev)

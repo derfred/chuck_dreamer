@@ -171,6 +171,123 @@ def test_safety_limit_ignores_health_faults_that_are_not_about_staleness():
   assert limits["faults"] == int(FaultFlags.OVER_TEMP)
 
 
+# -- per-tick step limit ------------------------------------------------------
+
+
+def _step_cfg(factor=1.25, rate_hz=200.0, **safety):
+  cfg = _cfg(rate_hz=rate_hz)
+  cfg.control_loop.safety.step_limit_factor = factor
+  for k, v in safety.items():
+    cfg.control_loop.safety[k] = v
+  return cfg
+
+
+def _step_loop(factor=1.25, **kw):
+  return _loop(FakeBackend(_N, lower=_LOWER, upper=_UPPER), _step_cfg(factor, **kw))
+
+
+def test_step_limit_bounds_each_joint_to_factor_times_v_max_per_tick():
+  loop  = _step_loop()
+  reach = 1.25 * 1.5 * 0.005                         # factor * v_max * period
+  q_cmd, limits = loop._safety_limit(
+    _state(np.zeros(_N)), np.array([0.5, -0.5, 0.001, 0.5, 0.0, 0.0]),
+    np.zeros(_N), np.zeros(_N), q_prev=np.zeros(_N), dt=0.005)
+
+  np.testing.assert_allclose(q_cmd, [reach, -reach, 0.001, reach, 0.0, 0.0])
+  assert limits["step_limited"] is True
+  assert limits["clamped"] is True
+  assert limits["step_ratio"] == pytest.approx(0.5 / reach)
+
+
+def test_step_limit_passes_steps_within_the_bound_untouched():
+  loop = _step_loop()
+  ref  = np.full(_N, 0.009)                          # under 0.009375
+  q_cmd, limits = loop._safety_limit(
+    _state(np.zeros(_N)), ref, np.zeros(_N), np.zeros(_N), q_prev=np.zeros(_N), dt=0.005)
+
+  np.testing.assert_array_equal(q_cmd, ref)
+  assert limits["step_limited"] is False
+  assert limits["clamped"] is False
+
+
+def test_step_limit_scales_with_the_tick_but_not_past_dt_max_nor_below_the_period():
+  loop = _step_loop()
+  far  = np.full(_N, 1.0)
+
+  def step(dt):
+    q_cmd, _ = loop._safety_limit(
+      _state(np.zeros(_N)), far, np.zeros(_N), np.zeros(_N), q_prev=np.zeros(_N), dt=dt)
+    return q_cmd[0]
+
+  assert step(0.010) == pytest.approx(1.25 * 1.5 * 0.010)   # a late tick may go further
+  assert step(1.000) == pytest.approx(1.25 * 1.5 * 0.050)   # ... up to dt_max (GC pause)
+  assert step(0.001) == pytest.approx(1.25 * 1.5 * 0.005)   # an early tick gets the period
+
+
+def test_step_limit_is_off_when_null_or_without_a_previous_command():
+  far = np.full(_N, 1.0)
+  q_cmd, limits = _step_loop(factor=None)._safety_limit(
+    _state(np.zeros(_N)), far, np.zeros(_N), np.zeros(_N), q_prev=np.zeros(_N), dt=0.005)
+  np.testing.assert_array_equal(q_cmd, far)
+  assert "step_limited" not in limits
+
+  q_cmd, _ = _step_loop()._safety_limit(_state(np.zeros(_N)), far, np.zeros(_N), np.zeros(_N))
+  np.testing.assert_array_equal(q_cmd, far)
+
+
+def test_step_limit_factor_below_one_is_rejected():
+  with pytest.raises(ValueError, match="step_limit_factor"):
+    _step_loop(factor=0.9)
+
+
+def test_step_limit_announces_a_limited_stretch_once():
+  telemetry = TelemetryQueue()
+  loop = ControlLoop(_step_cfg(), FakeBackend(_N, lower=_LOWER, upper=_UPPER), ControlChannel(), telemetry)
+  z = np.zeros(_N)
+  q = z
+  for _ in range(5):                                  # one stretch of limited ticks
+    q, _ = loop._safety_limit(_state(z), np.full(_N, 1.0), z, z, q_prev=q, dt=0.005)
+  loop._safety_limit(_state(z), q, z, z, q_prev=q, dt=0.005)          # a free tick
+  loop._safety_limit(_state(z), q + 1.0, z, z, q_prev=q, dt=0.005)    # a new stretch
+
+  events = [r for r in telemetry.drain() if r.event == "step_limited"]
+  assert len(events) == 2
+  assert "joint=0" in events[0].detail
+
+
+def _max_written_step(records):
+  q_cmd = np.array([r.q_cmd for r in records if not r.event and r.q_cmd is not None])
+  return float(np.max(np.abs(np.diff(q_cmd, axis=0)))) if len(q_cmd) > 1 else 0.0
+
+
+@pytest.mark.parametrize("factor", [None, 1.25])
+def test_a_long_move_cannot_outrun_the_velocity_limit(factor):
+  """The planner stretches a segment to at most 16x its nominal horizon (3.2 s
+  at 10 Hz); a move that needs longer runs over max_velocity. Seen on the real
+  arm: a 1.64 rad Pitch move at v_max 0.3 rad/s peaked at 0.71 rad/s. The step
+  limit keeps the *written* command within bounds regardless.
+  """
+  telemetry = TelemetryQueue()
+  backend   = FakeBackend(_N, lower=_LOWER, upper=_UPPER)
+  channel   = ControlChannel()
+  cfg       = _step_cfg(factor, rate_hz=50.0, max_velocity=0.3, max_acceleration=3.0)
+  loop      = ControlLoop(cfg, backend, channel, telemetry)
+  loop.start()
+  try:
+    assert _wait_for(lambda: loop.ticks > 0)
+    channel.publish(Action(_Obs(t=0.0), q=np.full(_N, 1.9)))
+    time.sleep(1.5)
+  finally:
+    loop.stop()
+
+  bound = 1.25 * 0.3 * 0.05                     # factor * v_max * dt_max: generous for CI jitter
+  step  = _max_written_step(telemetry.drain())
+  if factor is None:
+    assert step > bound                         # the hole the limit closes
+  else:
+    assert step <= bound + 1e-9
+
+
 def test_loop_rejects_a_nonpositive_rate():
   b = FakeBackend(_N)
   with pytest.raises(ValueError, match="rate_hz"):

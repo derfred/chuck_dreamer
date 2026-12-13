@@ -61,6 +61,8 @@ class ControlLoop(PacedLoop):
     # limiter refuses to extend motion past this bound (see _safety_limit).
     self._stale_hold_s                    = float(read_cfg.get("stale_hold_s", 0.100))
     self._traj_cfg                        = ControlTrajectoryConfig.build(cfg, n_joints=backend.n_joints)
+    self._step_factor                     = self._build_step_factor(cfg)
+    self._step_limiting                   = False
     self._ee: EeTracker | None
     self._workspace: WorkspaceLimiter | None
     if workspace is not None:
@@ -80,6 +82,19 @@ class ControlLoop(PacedLoop):
     except Exception as exc:                              # noqa: BLE001
       logger.warning("no FK tip telemetry: %s", exc)
       return None
+
+  @staticmethod
+  def _build_step_factor(cfg: DictConfig) -> float | None:
+    """``safety.step_limit_factor``: per-tick step bound as a multiple of v_max, or ``None`` (off)."""
+    factor = cfg.control_loop.safety.get("step_limit_factor", None)
+    if factor is None:
+      return None
+    factor = float(factor)
+    if not factor >= 1.0:
+      raise ValueError(
+        f"control_loop.safety.step_limit_factor must be >= 1.0 (or null to disable); got {factor}. "
+        f"Below 1.0 the bound would cut into motion the planner already keeps within max_velocity.")
+    return factor
 
   def _check_home_inside_workspace(self, backend: RobotBackend) -> None:
     """Refuse an envelope that does not contain the arm's rest pose."""
@@ -146,6 +161,8 @@ class ControlLoop(PacedLoop):
     q_ref: np.ndarray,
     qd_ref: np.ndarray,
     qdd_ref: np.ndarray,
+    q_prev: np.ndarray | None = None,
+    dt: float | None = None,
   ) -> tuple[np.ndarray | None, dict[str, Any] | None]:
     """Constrain the trajectory's reference against the measured state.
 
@@ -157,6 +174,10 @@ class ControlLoop(PacedLoop):
     instead of being trusted to keep extending a planned motion. Without this,
     a starved read degrades the loop to open-loop control silently — exactly
     the failure the staleness tracking exists to catch.
+
+    ``q_prev`` is the command written on the previous tick and ``dt`` the
+    tick's duration. Given both (and ``safety.step_limit_factor``), the final
+    stage bounds the per-joint step from ``q_prev``; see :meth:`_step_limit`.
     """
     lower, upper = self._backend.joint_limits()
     q_cmd        = np.clip(q_ref, lower, upper)
@@ -193,7 +214,62 @@ class ControlLoop(PacedLoop):
         self._breach(ws)
         return None, limits
 
+    if q_prev is not None and dt is not None and self._step_factor is not None:
+      q_cmd = self._step_limit(q_cmd, q_prev, dt, limits)
+
     return q_cmd, limits
+
+  def _step_limit(
+    self,
+    q_cmd: np.ndarray,
+    q_prev: np.ndarray,
+    dt: float,
+    limits: dict[str, Any],
+  ) -> np.ndarray:
+    """Bound each joint's step from the previous command to ``factor * v_max * dt``.
+
+    The trajectory keeps its *reference* within the dynamic limits, but the
+    stages above can still make the written command jump: a joint clamp the
+    planner then rebases onto, the planner's bounded horizon search on a long
+    move, or workspace scaling that flips between ticks. This stage sees the
+    command that actually goes to the servos, so it is the one place the
+    velocity limit holds whatever happened upstream.
+
+    Each joint only moves from ``q_prev`` toward the upstream command, so the
+    result stays inside the joint envelope (both ends are inside it) and never
+    reaches further than the upstream command did. With a workspace envelope
+    the per-joint clip can still bend the tip's path, so if the bounded
+    command's tip leaves the region the tick holds ``q_prev`` instead, which
+    the envelope accepted a tick ago.
+    """
+    span   = max(self.period, min(float(dt), float(self._traj_cfg.dt_max)))
+    reach  = self._step_factor * np.asarray(self._traj_cfg.v_max, dtype=np.float64) * span
+    step   = q_cmd - q_prev
+    ratio  = np.abs(step) / reach
+    limits["step_ratio"] = float(np.max(ratio)) if ratio.size else 0.0
+    if not np.any(ratio > 1.0):
+      self._step_limiting    = False
+      limits["step_limited"] = False
+      return q_cmd
+
+    q_out = q_prev + np.clip(step, -reach, reach)
+    held  = False
+    if self._workspace is not None and not self._workspace.region.contains(self._workspace.ee_pos(q_out)):
+      q_out = np.array(q_prev, dtype=np.float64, copy=True)
+      held  = True
+
+    limits["step_limited"] = True
+    limits["clamped"]      = True
+    if not self._step_limiting:
+      # Announce the start of a limited stretch only: at the control rate a
+      # per-tick event would bury the log. The per-tick flag is in telemetry.
+      j = int(np.argmax(ratio))
+      self._telemetry.emit_event(
+        "step_limited", tick=self._ticks,
+        detail=(f"joint={j} step={step[j]:+.4f}rad limit={reach[j]:.4f}rad "
+                f"ratio={limits['step_ratio']:.2f}" + (" held: bounded step left the workspace" if held else "")))
+    self._step_limiting = True
+    return q_out
 
   def _tip(self, q: np.ndarray) -> np.ndarray | None:
     """Measured tip position for telemetry, or ``None`` without an FK model.
@@ -243,6 +319,11 @@ class ControlLoop(PacedLoop):
     current_action = None
     trajectory     = ControlTrajectory.hold(state.q, self._traj_cfg)
     q_cmd_last     = None
+    # The step limiter's anchor. Seeded from the measured pose (clipped into the
+    # joint envelope, so every command stays inside it) so the very first
+    # write is bounded too, not just the ones after it.
+    lower, upper   = self._backend.joint_limits()
+    q_step_from    = np.clip(np.asarray(state.q, dtype=np.float64), lower, upper)
 
     for _ in self.paced():
       metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._ticks)
@@ -278,9 +359,14 @@ class ControlLoop(PacedLoop):
           ref        = trajectory.tick(dt)
 
         if ref is not None:
-          q_cmd, limits = self._safety_limit(state, *ref)
+          # An e-stop freezes at the measured pose at once: rate-limiting the
+          # jump back from a command the lagging arm had not reached yet would
+          # keep it moving forward for several ticks.
+          step_from     = None if mode is ControlMode.ESTOP else q_step_from
+          q_cmd, limits = self._safety_limit(state, *ref, q_prev=step_from, dt=dt)
           if q_cmd is not None:
-            q_cmd_last = q_cmd
+            q_cmd_last  = q_cmd
+            q_step_from = q_cmd
             with metrics.timed("write_positions_s"):
               self._backend.write_positions(q_cmd)
           metrics.update(ref=ref, q_cmd=q_cmd, limits=limits)

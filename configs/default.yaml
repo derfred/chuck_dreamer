@@ -255,6 +255,14 @@ runtime:
       max_velocity: 1.5
       max_acceleration: 3.0
       coast_to_stop_time: 0.1  # seconds to coast to a stop when the source goes idle
+      # Per-tick step bound on the command written to the servos, as a
+      # multiple of max_velocity: |q_cmd - q_cmd_prev| <= factor * v_max * dt.
+      # The last stage of the safety limiter, so it holds whatever the planner,
+      # joint clamp or workspace limiter did upstream. The margin over 1.0
+      # leaves room for the planner's sampled limit check; the limiter should
+      # only bite on real violations, each logged as a `step_limited` event and
+      # in control/step_limited. null disables it.
+      step_limit_factor: 1.25
 
       # Cartesian workspace envelope: the box the end-effector tip may not
       # leave, as the two opposite corners spanning it -- [[x, y, z], [x, y, z]]

@@ -54,6 +54,10 @@ class TelemetryRecord:
   ws_scale: float = 1.0
   ws_breach_m: float = 0.0
 
+  # per-tick step limiter (control_loop.safety.step_limit_factor)
+  step_limited: bool = False
+  step_ratio: float = 0.0      # largest |step| / allowed step, before limiting
+
   ee_pos: np.ndarray | None = None
 
   # Servo diagnostics from the tick's ControlState (None when not measured).
@@ -136,6 +140,8 @@ class TelemetryRecord:
       self.stale       = bool(limits.get("stale", False))
       self.ws_scale    = float(limits.get("ws_scale", 1.0))
       self.ws_breach_m = float(limits.get("ws_breach_m", 0.0))
+      self.step_limited = bool(limits.get("step_limited", False))
+      self.step_ratio   = float(limits.get("step_ratio", 0.0))
 
   def update_policy(self, *, action=None, dt: float = 0.0) -> None:
     """Fold one policy step's outcome into the record (policy thread).

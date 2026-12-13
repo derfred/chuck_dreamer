@@ -206,6 +206,8 @@ class RerunSink(ManagedThread):
         self._rec.log("control/action_age_s", rr.Scalars(float(rec.action_age_s)))
       self._rec.log("control/ws_scale", rr.Scalars(float(rec.ws_scale)))
       self._rec.log("control/ws_breach_m", rr.Scalars(float(rec.ws_breach_m)))
+      self._rec.log("control/step_limited", rr.Scalars(int(rec.step_limited)))
+      self._rec.log("control/step_ratio", rr.Scalars(float(rec.step_ratio)))
       if np.isfinite(rec.volt_min):
         self._rec.log("control/volt_min", rr.Scalars(float(rec.volt_min)))
       for name, arr in (("q_meas", rec.q_meas), ("q_cmd", rec.q_cmd), ("target", rec.target), ("load", rec.load)):
