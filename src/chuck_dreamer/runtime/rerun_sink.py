@@ -17,6 +17,11 @@ reused from ``common/episode_writer.py``'s ``RerunEpisodeWriter``; frames ride
 as per-step
 ``rr.Image`` rather than an encoded video blob — simpler for a streaming sink,
 at the cost of a larger ``.rrd`` (a fine M3 trade).
+
+Whole-run context (the resolved runtime config, the command line) is written
+once, as static ``rr.TextDocument`` cells on ``metadata/<key>`` -- the same
+convention as ``RerunEpisodeWriter`` -- so a recording can be debugged after
+the fact without knowing how the run was launched.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import queue
 import threading
 import time
 from pathlib import Path
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -72,8 +78,10 @@ class RerunSink(ManagedThread):
     n_joints: int,
     application_id: str = "chuck_dreamer",
     obs_queue_maxsize: int = 256,
+    metadata: Mapping[str, str] | None = None,
   ) -> None:
     self._rrd_dir = Path(rrd_dir)
+    self._metadata = dict(metadata or {})
     self._telemetry = telemetry
     self._n_joints = n_joints
     self._application_id = application_id
@@ -117,6 +125,10 @@ class RerunSink(ManagedThread):
     self._rec = rr.RecordingStream(
       application_id=self._application_id, recording_id=recording_id)
     self._rec.save(str(self._path))
+    # Before the logger thread starts, so the run's context is the first thing
+    # in the file and survives a recording that is cut short.
+    for key, text in self._metadata.items():
+      self._rec.log(f"metadata/{key}", rr.TextDocument(text), static=True)
     super().start()
 
   def _on_stop(self) -> None:

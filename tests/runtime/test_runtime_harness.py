@@ -492,3 +492,24 @@ def test_policy_loop_reports_an_overrun():
 
   events = [r.event for r in telem.drain() if r.event]
   assert "policy_overrun" in events
+
+
+def test_recording_carries_the_resolved_runtime_config(tmp_path):
+  # Real rerun: the .rrd itself holds the config, readable back post hoc.
+  from chuck_dreamer.training.episode_dataset import _collect_rerun_chunks
+
+  cfg = _cfg(tmp_path, control_loop={"safety": {"workspace": [[0.1, -0.2, 0.02], [0.45, 0.2, 0.3]]}})
+  rt = Runtime(cfg)
+  rt.run()
+
+  _, static = _collect_rerun_chunks(rt.sink.path)
+
+  def text(key):
+    cell = static[f"/metadata/{key}"]["TextDocument:text"][0]
+    return cell[0] if isinstance(cell, list) else cell
+
+  logged = OmegaConf.create(text("runtime_config"))
+  assert OmegaConf.to_container(logged.control_loop.safety.workspace) == [[0.1, -0.2, 0.02], [0.45, 0.2, 0.3]]
+  assert logged.backend.target == cfg.runtime.backend.target
+  assert text("seed") == str(cfg.seed)
+  assert text("command")

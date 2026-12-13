@@ -32,6 +32,7 @@ class _FakeRec:
     self.flushed = False
     self.application_id = None
     self.recording_id = None
+    self.static_paths: set[str] = set()
 
   def save(self, path):
     self.saved_path = path
@@ -39,8 +40,10 @@ class _FakeRec:
   def set_time(self, timeline, **kw):
     self.events.append(("time", timeline, kw))
 
-  def log(self, path, archetype, **_kw):
+  def log(self, path, archetype, static=False, **_kw):
     self.events.append(("log", path, archetype))
+    if static:
+      self.static_paths.add(path)
 
   def flush(self, timeout_sec=0.0):
     self.flushed = True
@@ -72,6 +75,9 @@ class _FakeRerun(types.ModuleType):
 
   def TextLog(self, s):  # noqa: N802
     return _FakeArchetype("textlog", s)
+
+  def TextDocument(self, text):  # noqa: N802
+    return _FakeArchetype("textdocument", text)
 
   def Points3D(self, p):  # noqa: N802
     return _FakeArchetype("points3d", np.asarray(p))
