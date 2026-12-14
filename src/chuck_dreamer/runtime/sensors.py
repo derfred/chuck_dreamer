@@ -154,6 +154,11 @@ def _parse_device(device: int | str) -> int | str:
   return device
 
 
+def _fourcc_code(fourcc: str) -> int:
+  """Pack a 4-char code (e.g. ``"MJPG"``) as OpenCV's little-endian int fourcc."""
+  return sum(ord(ch) << (8 * i) for i, ch in enumerate(fourcc))
+
+
 class WebcamSensor(PacedLoop):
   """Real camera via ``cv2.VideoCapture`` on a background poll thread.
 
@@ -217,7 +222,7 @@ class WebcamSensor(PacedLoop):
         f"could not open camera {self._device!r} (missing device, wrong index/path, "
         f"no permission, or already in use by another process)")
     if self._fourcc is not None:
-      cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._fourcc))
+      cap.set(cv2.CAP_PROP_FOURCC, _fourcc_code(self._fourcc))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
     if self._fps is not None:

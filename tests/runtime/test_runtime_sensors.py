@@ -124,7 +124,6 @@ def fake_cv2(monkeypatch):
   fake.CAP_PROP_FPS = _CAP_FPS
   fake.CAP_PROP_FOURCC = _CAP_FOURCC
   fake.COLOR_BGR2RGB = 4
-  fake.VideoWriter_fourcc = lambda *c: sum(ord(ch) << (8 * i) for i, ch in enumerate(c))
 
   def cvtColor(frame, code):  # noqa: N802
     return frame[..., ::-1].copy()   # BGR -> RGB
@@ -186,7 +185,7 @@ def test_webcam_applies_fps_and_fourcc(fake_cv2):
   sensor.stop()
   props = fake_cv2.instances[0].props
   assert props[_CAP_FPS] == 15
-  assert props[_CAP_FOURCC] == sum(ord(ch) << (8 * i) for i, ch in enumerate("MJPG"))
+  assert props[_CAP_FOURCC] == 0x47504A4D   # cv2.VideoWriter_fourcc(*"MJPG")
 
 
 def test_webcam_rejects_bad_fourcc():
