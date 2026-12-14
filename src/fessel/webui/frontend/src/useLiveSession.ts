@@ -8,7 +8,7 @@
 // stalled media as a DISTINCT condition (Stalled), caught by polling stats,
 // not by an ICE event (WebRTC fires none for "media stopped while ICE up").
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { config } from "./config";
 import { AuthError, reauthenticate } from "./api";
 import { deleteWhepSession, startWhep } from "./whep";
@@ -60,6 +60,10 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
   // Monotonically increasing token; bumped on every teardown so stale async
   // callbacks (signaling, stats, scheduled reconnects) become no-ops.
   const genRef = useRef<number>(0);
+  // poll/connectOnce and beginReconnect call each other. The first two are
+  // declared earlier, so they reach beginReconnect through this ref (kept in
+  // sync by a layout effect below) instead of referencing it before declaration.
+  const beginReconnectRef = useRef<(gen: number, reason: string) => void>(() => {});
 
   const setLiveState = useCallback((s: LiveState, d = "") => {
     stateRef.current = s;
@@ -126,7 +130,7 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
       // ICE off `connected` is a separate, faster path to Stalled.
       const ice = pc.iceConnectionState;
       if (ice === "failed" || ice === "disconnected" || ice === "closed") {
-        beginReconnect(gen, `connection ${ice}`);
+        beginReconnectRef.current(gen, `connection ${ice}`);
         return;
       }
 
@@ -168,12 +172,10 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
         const bytesStalled = sample.bytes <= oldest.bytes;
         const timeStalled = sample.currentTime <= oldest.currentTime;
         if (bytesStalled && timeStalled) {
-          beginReconnect(gen, "media stalled");
+          beginReconnectRef.current(gen, "media stalled");
         }
       }
     },
-    // beginReconnect/setLiveState defined below; refs make the closure safe.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [videoRef, setLiveState],
   );
 
@@ -225,10 +227,9 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
       } catch (e) {
         if (gen !== genRef.current) return;
         // Signaling/network failure during a fresh start vs a reconnect.
-        beginReconnect(gen, e instanceof Error ? e.message : "connection failed");
+        beginReconnectRef.current(gen, e instanceof Error ? e.message : "connection failed");
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [videoRef, setLiveState, escalateReauth, clearTimers, teardown, poll],
   );
 
@@ -266,6 +267,9 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
     },
     [clearTimers, closePc, setLiveState, connectOnce],
   );
+  useLayoutEffect(() => {
+    beginReconnectRef.current = beginReconnect;
+  }, [beginReconnect]);
 
   const start = useCallback(() => {
     teardown();

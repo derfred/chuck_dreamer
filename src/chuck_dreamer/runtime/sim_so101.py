@@ -14,7 +14,7 @@ surface down to the register bytes:
 
 * **The bus.** Every transaction costs real wall-clock time: USB-serial
   turnaround, bytes on the wire at the configured baud rate, jitter, optional
-  latency spikes and corrupted status packets (:class:`BusTiming`). The bus is
+  latency spikes and unanswered reads (:class:`BusTiming`). The bus is
   half-duplex — a read waits for a write still on the wire. Registers are
   served as little-endian bytes with the STS sign-magnitude encodings, and
   decoded/normalised with the same formulas lerobot uses (including its
@@ -93,8 +93,7 @@ _NORMALIZED = frozenset({"Present_Position", "Goal_Position"})
 _LOAD_FULL_SCALE = 1000                             # 0.1 % per count
 _CURR_PER_CNT    = 0.0065                           # 6.5 mA per count
 
-_COMM_SUCCESS    = 0
-_COMM_RX_CORRUPT = -7                               # scservo_sdk COMM_RX_CORRUPT
+_STATUS_OK       = 0                               # no alarm bits in the status packet
 
 _BYTE_TIME_BITS  = 10                               # 8N1: start + 8 data + stop
 
@@ -139,8 +138,9 @@ class BusTiming:
     + N * return_delay_s                     (servo response delay)
     + Exp(jitter_s) [+ spike_s with probability spike_prob]
 
-  and with probability ``error_prob`` fails after ``timeout_s`` with a
-  ``ConnectionError`` (lerobot's "incorrect status packet"). A sync-write is
+  and with probability ``error_prob`` goes unanswered for ``timeout_s``: a raw
+  read then raises rustypot's ``RuntimeError``, a ``sync_read`` lerobot's
+  ``ConnectionError``. A sync-write is
   fire-and-forget: the caller blocks for ``write_call_s``, and the goal lands
   ``usb_latency_s / 2`` plus its wire time later.
 
@@ -506,27 +506,38 @@ class _Calibration:
   range_max:     int
 
 
-class _SimSyncReader:
-  """The scservo ``GroupSyncRead`` buffer: last span read, decoded on demand."""
+class _SimRawBus:
+  """The slice of rustypot's ``Bus`` (lerobot's ``bus._connected_bus``) in use.
 
-  def __init__(self) -> None:
-    self.start_address          = 0
-    self.data_length            = 0
-    self._data: dict[int, bytes] = {}
+  ``sync_read_raw_with_error`` answers like rustypot's: per motor, in the
+  order asked, the span's raw bytes and the status packet's error byte. A bus
+  that does not answer raises ``RuntimeError`` after ``1 + retries`` attempts.
+  """
 
-  def load(self, addr: int, length: int, data: dict[int, bytes]) -> None:
-    self.start_address, self.data_length, self._data = addr, length, data
+  def __init__(self, bus: SimFeetechBus) -> None:
+    self._bus = bus
 
-  def getData(self, scs_id: int, address: int, data_length: int) -> int:  # noqa: N802 (SDK name)
-    buf = self._data.get(scs_id)
-    off = address - self.start_address
-    if buf is None or off < 0 or off + data_length > self.data_length:
-      return 0
-    return int.from_bytes(buf[off:off + data_length], "little")
+  def sync_read_raw_with_error(
+    self, ids: list[int], addr: int, length: int, retries: int = 0,
+  ) -> list[tuple[list[int], int]]:
+    data = self._bus._raw_read(addr, length, list(ids), retries)
+    if data is None:
+      raise RuntimeError(f"sync read @{addr}+{length} from {list(ids)}: no status packet (simulated)")
+    return [(list(data[id_]), _STATUS_OK) for id_ in ids]
+
+
+def _sts3215_definition() -> Any:
+  """rustypot's STS3215 servo definition: the real register table, no port."""
+  import rustypot
+
+  found = rustypot.find_model("sts3215")
+  if found is None:
+    raise RuntimeError("rustypot has no STS3215 definition")
+  return found[1]
 
 
 class SimFeetechBus:
-  """The slice of lerobot's ``FeetechMotorsBus`` that the runtime touches.
+  """The slice of lerobot's ``SerialMotorsBus`` (Feetech) that the runtime touches.
 
   Transactions are serialised on an internal lock and paced on ``clock``;
   ``stats`` counts them so tests and benchmarks can see what the backend spent.
@@ -546,7 +557,8 @@ class SimFeetechBus:
     modes             = _norm_modes(use_degrees)
     self.motors       = {m: _Motor(i + 1, "sts3215", modes[m]) for i, m in enumerate(_LEADER_MOTORS)}
     self.calibration  = calibration
-    self.sync_reader  = _SimSyncReader()
+    definition        = _sts3215_definition()
+    self._definitions = {m.id: definition for m in self.motors.values()}
     self.timing       = timing
     self.arm          = arm
     self._clock       = clock
@@ -597,7 +609,7 @@ class SimFeetechBus:
         ids_values[id_] = _encode_sign_magnitude(ids_values[id_], bit)
     return ids_values
 
-  def _decode_sign(self, data_name: str, ids_values: dict[int, int]) -> dict[int, int]:
+  def _decode_signs(self, data_name: str, ids_values: dict[int, int]) -> dict[int, int]:
     bit = _SIGN_BITS.get(data_name)
     if bit is not None:
       for id_ in ids_values:
@@ -666,23 +678,24 @@ class SimFeetechBus:
       j += t.spike_s
     return j
 
-  def _sync_read(
-    self, addr: int, length: int, motor_ids: list[int], *,
-    num_retry: int = 0, raise_on_error: bool = True, err_msg: str = "",
-  ) -> tuple[dict[int, int], int]:
-    """One sync-read transaction per attempt, paced in real time."""
+  @property
+  def _connected_bus(self) -> _SimRawBus:
+    """The open raw bus, as lerobot's ``SerialMotorsBus._connected_bus``."""
     self._require_connected()
-    comm = _COMM_SUCCESS
-    for _ in range(1 + int(num_retry)):
-      comm = self._read_once(addr, length, list(motor_ids))
-      if comm == _COMM_SUCCESS:
-        break
-    if comm != _COMM_SUCCESS and raise_on_error:
-      raise ConnectionError(f"{err_msg} [TxRxResult] There is no status packet! (simulated)".strip())
-    values = {id_: self.sync_reader.getData(id_, addr, length) for id_ in motor_ids}
-    return values, comm
+    return _SimRawBus(self)
 
-  def _read_once(self, addr: int, length: int, ids: list[int]) -> int:
+  def _raw_read(self, addr: int, length: int, ids: list[int], retries: int = 0) -> dict[int, bytes] | None:
+    """One sync-read transaction per attempt, paced in real time.
+
+    Returns each motor's span bytes, or ``None`` if every attempt failed.
+    """
+    for _ in range(1 + int(retries)):
+      data = self._read_once(addr, length, ids)
+      if data is not None:
+        return data
+    return None
+
+  def _read_once(self, addr: int, length: int, ids: list[int]) -> dict[int, bytes] | None:
     t, n = self.timing, len(ids)
     with self._lock:
       t_start = max(self._clock.now(), self._bus_free_at)
@@ -694,28 +707,34 @@ class SimFeetechBus:
         self.stats["errors"] += 1
         self.stats["read_s"] += t_end - t_start
         self._log(self.error_log, (t_start, t_end, addr))
-        return _COMM_RX_CORRUPT
+        return None
       # The servos latch their registers when the instruction reaches them.
       t_sample = t_start + t.usb_latency_s / 2 + t.wire_s(8 + n)
       t_end    = (t_sample + t.wire_s(n * (6 + length)) + n * t.return_delay_s
                   + t.usb_latency_s / 2 + self._jitter())
       self._clock.sleep_until(t_sample)
       regs = self._register_values(t_sample)
-      self.sync_reader.load(addr, length, {id_: self._span_bytes(regs[id_ - 1], addr, length) for id_ in ids})
+      data = {id_: self._span_bytes(regs[id_ - 1], addr, length) for id_ in ids}
       self._clock.sleep_until(t_end)
       self._bus_free_at     = t_end
       self.stats["reads"]  += 1
       self.stats["read_s"] += t_end - t_start
       present = np.array([regs[id_ - 1]["Present_Position"] for id_ in ids], dtype=np.float64)
       self._log(self.read_log, (t_start, t_sample, t_end, addr, present))
-      return _COMM_SUCCESS
+      return data
 
   def sync_read(self, data_name: str, motors=None, *, normalize: bool = True, num_retry: int = 0) -> dict[str, float]:
     names        = list(self.motors) if motors is None else ([motors] if isinstance(motors, str) else list(motors))
     ids          = [self.motors[m].id for m in names]
     addr, length = self._name_to_reg(data_name)
-    raw, _       = self._sync_read(addr, length, ids, num_retry=num_retry, err_msg=f"Failed to sync read '{data_name}'")
-    vals: dict[int, Any] = self._decode_sign(data_name, raw)
+    self._require_connected()
+    data         = self._raw_read(addr, length, ids, num_retry)
+    if data is None:
+      # lerobot 0.7 turns rustypot's transport error into a ConnectionError.
+      raise ConnectionError(
+        f"Failed to sync read '{data_name}' from motor IDs {ids} after {num_retry + 1} tries. (simulated)")
+    raw          = {id_: int.from_bytes(data[id_], "little") for id_ in ids}
+    vals: dict[int, Any] = self._decode_signs(data_name, raw)
     if normalize and data_name in _NORMALIZED:
       vals = self._normalize(vals)
     return {self._id_to_name(i): v for i, v in vals.items()}

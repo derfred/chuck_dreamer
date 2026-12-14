@@ -131,7 +131,7 @@ def test_sync_read_costs_latency_plus_wire_time():
   f             = _follower(clock, timing=timing)
   ids           = [m.id for m in f.bus.motors.values()]
   t0            = clock.t
-  f.bus._sync_read(56, 8, ids)
+  f.bus._connected_bus.sync_read_raw_with_error(ids, 56, 8)
   n             = len(ids)
   expected      = 0.001 + (8 + n + n * (6 + 8)) * 10 / 1e6 + n * timing.return_delay_s
   assert clock.t - t0 == pytest.approx(expected)
@@ -146,7 +146,7 @@ def test_write_lands_after_its_wire_time_and_reads_wait_for_the_bus():
   arrive = t0 + 0.001 + (8 + 6 * 3) * 10 / 1e6
   assert f.arm.sample(arrive - 1e-6)["goal"][0] != f.arm.sample(arrive + 1e-6)["goal"][0]
   # Half-duplex: a read issued now cannot start before the write is off the wire.
-  f.bus._sync_read(56, 2, [1])
+  f.bus._connected_bus.sync_read_raw_with_error([1], 56, 2)
   assert clock.t >= arrive
   assert goal["shoulder_pan.pos"] == 10.0
 
@@ -156,9 +156,11 @@ def test_registers_are_sign_magnitude_like_the_sts3215():
   f     = _follower(clock)
   f.send_action({**f.get_observation(), "shoulder_pan.pos": -90.0})
   clock.t += 0.1                                       # mid-move, decelerating or cruising
-  raw, _ = f.bus._sync_read(58, 2, [1])
-  assert raw[1] & (1 << 15)                            # negative velocity: sign bit set
-  assert f.bus._decode_sign("Present_Velocity", dict(raw))[1] < 0
+  ((data, status),) = f.bus._connected_bus.sync_read_raw_with_error([1], 58, 2)
+  raw = int.from_bytes(bytes(data), "little")
+  assert status == 0
+  assert raw & (1 << 15)                               # negative velocity: sign bit set
+  assert f.bus._decode_signs("Present_Velocity", {1: raw})[1] < 0
 
 
 def test_goal_is_truncated_to_counts_like_lerobot():

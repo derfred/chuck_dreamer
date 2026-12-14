@@ -205,12 +205,12 @@ def _collect_rerun_chunks(path: str | Path) -> tuple[dict[str, list[Any]], dict[
     * ``static[path]`` carries the small metadata chunks as plain
       pydicts; they're tiny and read once.
 
-  Uses the experimental ``RrdReader`` (added in rerun 0.32). The
+  Uses ``rerun.chunk.RrdReader`` (formerly ``rerun.experimental``). The
   per-file speedup (~50× on real recordings) comes from extracting
   pixels via Arrow's ``ListArray.values.values`` instead of materializing
   every row through ``to_pydict()``.
   """
-  from rerun.experimental import RrdReader
+  from rerun.chunk import RrdReader
 
   reader = RrdReader(str(path))
   # ``reader.stream()`` (not ``reader.store()``) so footerless recordings
