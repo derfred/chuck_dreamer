@@ -1,0 +1,13 @@
+# CEM planner params, read by `sim/cli.py`'s `show-scene` command.
+real:
+  policy:
+    cem:
+      horizon:        12
+      num_samples:    256
+      num_elites:     32
+      num_iterations: 4
+      init_std:       0.02     # initial sampling std of the action sequence
+      min_std:        0.002    # floor on the refit std
+      discount:       1.0      # reward discount over the horizon
+      ee_max_delta:   0.005    # per-step EE translation cap (m), act_mode "ee"
+      ee_freeze_quat: true     # hold the EE orientation fixed, act_mode "ee"

@@ -1,0 +1,28 @@
+# Default configuration for Chuck Dreamer.
+#
+# configs/base/ holds every repository default, one file per top-level topic;
+# together they are the whole config tree, and nothing else may add a key to
+# it. On top of the base, in this order (last wins):
+#
+#   1. group variants   configs/<group>/<variant>.yaml, one chosen per group
+#                       (see each group's _group.yaml for where it mounts)
+#   2. a profile        -p <name>: configs/profiles/<name>.yaml
+#   3. -c files         whole-tree overlays, in the order given
+#   4. CLI shortcuts    --backend, --policy, --duration, ...
+#   5. -o overrides     -o key.path=value
+#
+# Group choices come from each group's default, then the profile, then the
+# -c files, then -g group=variant on the command line (last wins). Your own
+# groups, variants and profiles can live outside the repo: list the
+# directories in CHUCK_CONFIG_PATH or pass --config-dir; they are searched
+# before configs/.
+#
+# `python main.py config show [--explain KEY]` prints the result and where
+# each value came from; `python main.py config groups` lists the choices.
+
+seed: null  # Randomized at runtime if unset
+
+# Written by the loader: the profile, group choices, files, overrides and
+# git commit this config was composed from. Recordings and checkpoints carry
+# it, and `python main.py config rebuild` composes the config again from it.
+composition: null

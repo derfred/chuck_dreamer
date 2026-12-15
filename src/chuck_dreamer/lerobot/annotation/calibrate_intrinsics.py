@@ -15,7 +15,7 @@ Sources:
 --video and --episodes can be combined and repeated; their frames are pooled.
 
 Checkerboard geometry, distortion model, and the inspect coverage grid come
-from ``object_localization`` in the project config (see configs/default.yaml).
+from ``object_localization`` in the project config (see configs/base/object_localization.yaml).
 
 Examples:
   main.py import-lerobot calibrate-intrinsics --video clip.mp4 --inspect
@@ -33,7 +33,7 @@ from typing import Any, Iterator
 import click
 import numpy as np
 
-from chuck_dreamer.cli import override_option
+from chuck_dreamer.cli import config_args, override_option
 from chuck_dreamer.config import load_config
 from chuck_dreamer.lerobot.episode_spec import EpisodeSpec
 from chuck_dreamer.perception.config import (
@@ -534,7 +534,7 @@ def calibrate_intrinsics_cmd(ctx, camera_id: str | None,
   if resolution is not None and not using_camera:
     raise click.UsageError("--resolution only applies to --camera.")
 
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides)
+  cfg = load_config(**config_args(ctx), overrides=overrides)
   ol_cfg = init_from_config(cfg)
   try:
     store = require_store(cfg, "calibrate-intrinsics")

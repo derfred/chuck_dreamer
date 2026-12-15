@@ -8,7 +8,7 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.config import load_config
 
-from ..cli import override_option
+from ..cli import config_args, override_option
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def train_cmd(ctx, experiment_name, seed, resume, overrides):
   from chuck_dreamer.trainer import Trainer
 
   cfg = load_config(
-    ctx.obj["config_path"],
+    **config_args(ctx),
     overrides=overrides,
     aliases={
       "seed":                    seed,

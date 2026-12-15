@@ -47,6 +47,7 @@ from .modalities import (
 )
 from .perception import PerceptionPipeline
 from .recording import EpisodeAware, EpisodeOutput, RecordingSink, component_name
+from ..config_compose import component_list
 from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS, construct, import_symbol
 from .rerun_sink import RerunSink
 from .telemetry import DiscardSink, TelemetryQueue, TelemetryRecord
@@ -231,6 +232,7 @@ class Runtime:
     target               = str(rt.backend.target)
     params               = _params_dict(rt.backend.get("params"))
     spec: dict[str, Any] = {"target": target, "params": params}
+    _check_physical_arm_is_boxed(target, rt)
 
     if target == _FAKE_BACKEND_TARGET:
       limits = rt.control_loop.joint_limits
@@ -311,7 +313,7 @@ class Runtime:
     """
     return [
       cast("Sensor", self._construct_component(entry))
-      for entry in (rt.get("sensors") or [])
+      for entry in component_list(rt.get("sensors"), "runtime.sensors")
     ]
 
   def _build_perception(self, rt: DictConfig) -> PerceptionPipeline:
@@ -323,7 +325,7 @@ class Runtime:
     """
     modules = [
       cast("PerceptionModule", self._construct_component(entry))
-      for entry in (rt.get("perception") or [])
+      for entry in component_list(rt.get("perception"), "runtime.perception")
     ]
     return PerceptionPipeline(modules)
 
@@ -448,6 +450,8 @@ def recording_metadata(cfg: DictConfig) -> dict[str, str]:
     # the recording; the unresolved form is still far better than nothing.
     runtime = OmegaConf.to_yaml(cfg.runtime)
   meta = {"runtime_config": runtime, "command": shlex.join(sys.argv)}
+  if cfg.get("composition") is not None:
+    meta["composition"] = OmegaConf.to_yaml(cfg.composition)
   if cfg.get("seed") is not None:
     meta["seed"] = str(cfg.seed)
   return meta
@@ -486,10 +490,29 @@ def _accepted_params(factory, params: dict[str, Any], target: str) -> dict[str, 
     name for name, p in sig.parameters.items()
     if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
   }
-  ignored = sorted(set(params) - accepted)
-  if ignored:
-    logger.warning("%s ignoring policy params it does not use: %s", target, ignored)
-  return {k: v for k, v in params.items() if k in accepted}
+  unknown = sorted(set(params) - accepted)
+  if unknown:
+    raise ValueError(
+      f"{target} does not take the params {unknown} (it takes {sorted(accepted)}); "
+      "check runtime.policy.params for typos")
+  return params
+
+
+def _check_physical_arm_is_boxed(target: str, rt: DictConfig) -> None:
+  """Refuse a physical arm without a Cartesian workspace box, unless explicitly allowed.
+
+  Checked before the backend is even constructed. ``allow_no_workspace`` is
+  the explicit opt-out (``-g safety=unboxed``).
+  """
+  if not bool(getattr(import_symbol(target), "physical", False)):
+    return
+  safety = rt.control_loop.safety
+  if safety.get("workspace") is None and not bool(safety.get("allow_no_workspace", False)):
+    raise ValueError(
+      f"{target} drives a physical arm, and runtime.control_loop.safety.workspace is not "
+      "set. Choose a workspace box (-g safety=<variant>, see `python main.py config groups`), "
+      "or run deliberately without one: -g safety=unboxed "
+      "(runtime.control_loop.safety.allow_no_workspace=true).")
 
 
 def _params_dict(params_cfg) -> dict[str, Any]:

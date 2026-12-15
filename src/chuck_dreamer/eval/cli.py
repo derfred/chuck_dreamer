@@ -10,7 +10,7 @@ import click
 
 from chuck_dreamer.config import load_config
 
-from ..cli import override_option
+from ..cli import config_args, override_option
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ def eval_cmd(ctx, name, run_all, recordings, checkpoint_path, num_episodes,
   if name and name not in notebooks:
     raise click.BadParameter(f"unknown notebook {name!r}. Available: {sorted(notebooks)}")
 
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides, aliases={"seed": seed})
+  cfg = load_config(**config_args(ctx), overrides=overrides, aliases={"seed": seed})
 
   if checkpoint_path is None:
     experiment = cfg.logging.experiment_name or "default"

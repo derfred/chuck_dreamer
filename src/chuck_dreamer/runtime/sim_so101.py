@@ -47,7 +47,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, ClassVar, Mapping, Protocol
 
 import numpy as np
 
@@ -944,6 +944,8 @@ class SimSO101Backend(FeetechBackend):
 
   Nothing is kept or written when the runtime's recording is disabled.
   """
+
+  physical: ClassVar[bool] = False   # the arm is simulated
 
   def __init__(
     self,

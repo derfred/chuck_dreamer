@@ -30,7 +30,7 @@ def _as_plain(value: Any) -> Any:
 _LEADER_MOTORS = (
   "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper",
 )
-# Follower envelope order (configs/default.yaml runtime.safety.joint_names). The
+# Follower envelope order (configs/base/runtime.yaml runtime.safety.joint_names). The
 # first five line up 1:1 with the leader's angular motors; the sixth is the jaw.
 _FOLLOWER_JOINTS = (
   "Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll", "Jaw",

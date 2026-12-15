@@ -38,7 +38,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
@@ -201,6 +201,10 @@ class FeetechBackend:
   envelope.
   """
 
+  # Drives a real arm: the runtime refuses it without a workspace box
+  # (runtime.control_loop.safety.allow_no_workspace opts out).
+  physical: ClassVar[bool] = True
+
   def __init__(
     self,
     *,
@@ -336,12 +340,15 @@ class FeetechBackend:
 
     resolved_port = port if port is not None else params.pop("port", None)
     if resolved_port is None:
-      raise ValueError("FeetechBackend requires a serial `port` (set runtime.backend.params.port)")
+      raise ValueError(
+        "FeetechBackend requires a serial `port`: choose a rig (-g rig=<name>, "
+        "runtime.rig.follower_port) or set runtime.backend.params.port")
     resolved_home = home_qpos if home_qpos is not None else params.pop("home_qpos", None)
     if resolved_home is None:
       raise ValueError(
         "FeetechBackend requires an explicit `home_qpos` (radians, follower "
-        "order) — set runtime.backend.params.home_qpos. A real arm's rest pose "
+        "order): choose a rig (-g rig=<name>, runtime.rig.home_qpos) or set "
+        "runtime.backend.params.home_qpos. A real arm's rest pose "
         "is a physical choice; there is no safe default")
     return cls(
       port=str(resolved_port),
