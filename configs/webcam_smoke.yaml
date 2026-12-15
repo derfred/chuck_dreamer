@@ -1,0 +1,34 @@
+# Webcam proof-of-life overlay: stream one real camera into the runtime's .rrd.
+#
+#   python main.py --config configs/webcam_smoke.yaml run --backend fake --duration 10
+#
+# Then open the recording (path is logged at startup, under runtime.logging.dir)
+# with `rerun <file>.rrd` and look for a moving image at camera/image.
+#
+# One camera per run: both sensors would produce the same `image` modality.
+# Find the device paths with `v4l2-ctl --list-devices` / `ls -l /dev/v4l/by-id/`
+# and the supported modes with `v4l2-ctl -d <dev> --list-formats-ext`. The
+# sensor logs the negotiated size/fps at startup and warns if it differs from
+# render_size.
+#
+# Pick the camera from the command line via the `webcam` block below, e.g. for
+# the Azure Kinect DK's color camera (a plain UVC device; it has no 640x480
+# mode, its smallest is 1280x720):
+#   -o webcam.device=/dev/v4l/by-id/<azure-kinect-color> \
+#   -o webcam.render_size=720x1280 -o webcam.fourcc=MJPG
+
+webcam:
+  device: 0                 # index or path, e.g. /dev/v4l/by-id/usb-...-video-index0
+  render_size: "480x640"    # HxW
+  fps: 30
+  fourcc: null              # e.g. MJPG; null keeps the device default
+
+runtime:
+  sensors:
+    - target: "chuck_dreamer.runtime.sensors:WebcamSensor"
+      params:
+        device: ${webcam.device}
+        render_size: ${webcam.render_size}
+        fps: ${webcam.fps}
+        fourcc: ${webcam.fourcc}
+        name: "camera/front"
