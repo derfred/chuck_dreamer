@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from .backend import RobotBackend
 from .control_channel import ControlChannel
@@ -20,6 +21,33 @@ from .workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Keys of ``runtime.control_loop`` that may be changed while the loop runs
+# (via ControlLoop.request_config / the server's `set` RPC). Everything else --
+# rate_hz, joint_limits -- is boot-fixed: it shapes construction, not per-tick
+# behaviour.
+LIVE_CONFIG_KEYS = frozenset({
+  "read.budget_s",
+  "read.stale_hold_s",
+  "safety.max_velocity",
+  "safety.max_acceleration",
+  "safety.coast_to_stop_time",
+  "safety.workspace",
+  "safety.workspace_margin_m",
+  "safety.workspace_funnel_m",
+})
+
+
+def _nest(updates: dict[str, Any]) -> dict[str, Any]:
+  """``{"read.budget_s": v}`` -> ``{"read": {"budget_s": v}}``."""
+  out: dict[str, Any] = {}
+  for key, value in updates.items():
+    parts = str(key).split(".")
+    node  = out
+    for part in parts[:-1]:
+      node = node.setdefault(part, {})
+    node[parts[-1]] = value
+  return out
 
 
 def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
@@ -48,29 +76,119 @@ class ControlLoop(PacedLoop):
   ) -> None:
     super().__init__("runtime-control", float(cfg.control_loop.rate_hz))
 
-    read_cfg = cfg.control_loop.get("read", {}) or {}
-
     self._cfg                             = cfg
     self._backend                         = backend
     self._channel                         = channel
     self._telemetry                       = telemetry
     self._ticks                           = 0
     self._modes                           = ControlModeMachine()
-    self._budget_s                        = parse_read_budget(read_cfg)
-    # A stale measurement must not silently become an open-loop command; the
-    # limiter refuses to extend motion past this bound (see _safety_limit).
-    self._stale_hold_s                    = float(read_cfg.get("stale_hold_s", 0.100))
-    self._traj_cfg                        = ControlTrajectoryConfig.build(cfg, n_joints=backend.n_joints)
-    self._ee: EeTracker | None
-    self._workspace: WorkspaceLimiter | None
-    if workspace is not None:
-      self._workspace = workspace
-      self._ee        = workspace.tracker
-    else:
-      self._ee        = self._build_ee_tracker(cfg)
-      self._workspace = build_workspace_limiter(cfg, tracker=self._ee, home_qpos=backend.home_qpos)
+    self._policy_rate_hz                   = float(cfg.policy_rate_hz)
+    # The effective control_loop config: a private copy, so live `set` merges
+    # never mutate the caller's cfg (recording metadata must keep the boot
+    # values). Derived state (budget, trajectory config, workspace) is rebuilt
+    # from it by _rebuild_derived.
+    self._eff_cl: DictConfig              = cast(DictConfig, OmegaConf.merge(OmegaConf.create({}), cfg.control_loop))
+    self._workspace_injected              = workspace
+    # Live-config mailbox. RPC threads enqueue (updates, ack event, result);
+    # the control thread applies them at the top of a tick, where rebuilding the
+    # workspace limiter is safe (the FK tracker is only touched on this thread).
+    self._cfg_lock                        = threading.Lock()
+    self._pending_cfg: list[tuple[dict, threading.Event, list]] = []
+    self._traj_cfg_dirty                  = False
+    self._budget_s: float               = math.inf
+    self._stale_hold_s: float             = 0.1
+    self._traj_cfg: ControlTrajectoryConfig
+    self._ee: EeTracker | None = (
+      workspace.tracker if workspace is not None else self._build_ee_tracker(cfg))
+    self._workspace: WorkspaceLimiter | None = workspace
+    self._rebuild_derived()
     if self._workspace is not None:
       self._check_home_inside_workspace(backend)
+
+  # -- live configuration -----------------------------------------------------
+
+  def request_config(self, updates: dict[str, Any], timeout: float = 2.0) -> tuple[bool, str]:
+    """Merge live config ``updates`` (keys relative to ``control_loop``).
+
+    Whitelisted keys only (see :data:`LIVE_CONFIG_KEYS`); anything else — joint
+    limits, rate, anything hardware-shaped — is boot-fixed and refused. When
+    the loop is running the update is applied on the control thread (the next
+    tick at the latest) and this call blocks until it lands or ``timeout``
+    elapses, returning ``(ok, detail)``. When the loop is not running it is
+    applied immediately on the caller's thread.
+    """
+    unknown = sorted(set(updates) - LIVE_CONFIG_KEYS)
+    if unknown:
+      return False, f"not live-settable (boot-fixed or unknown): {unknown}"
+    if self._workspace_injected is not None and any(k.startswith("safety.workspace") for k in updates):
+      return False, "the workspace limiter was injected at construction, not built from config; live workspace changes are not supported"
+    with self._cfg_lock:
+      if not self.running:
+        try:
+          self._apply_config_update(updates)
+        except Exception as exc:                                # noqa: BLE001
+          return False, str(exc)
+        return True, ""
+      ack: threading.Event = threading.Event()
+      result: list[tuple[bool, str]] = []
+      self._pending_cfg.append((dict(updates), ack, result))
+    if not ack.wait(timeout):
+      return False, "control loop did not apply the change in time"
+    return result[0] if result else (False, "no result")
+
+  def _drain_pending_config(self) -> None:
+    """Apply queued live-config updates; control thread only."""
+    while True:
+      with self._cfg_lock:
+        if not self._pending_cfg:
+          return
+        updates, ack, result = self._pending_cfg.pop(0)
+      try:
+        self._apply_config_update(updates)
+        result.append((True, ""))
+      except Exception as exc:                                  # noqa: BLE001
+        result.append((False, str(exc)))
+      ack.set()
+
+  def _apply_config_update(self, updates: dict[str, Any]) -> None:
+    """Validate and commit one live-config update; raises to reject it.
+
+    The trial config is validated end to end (including the
+    home-inside-workspace check) before anything is committed; on any error
+    the previous derived state is restored, so a rejected update leaves the
+    running loop exactly as it was.
+    """
+    old = (self._eff_cl, self._budget_s, self._stale_hold_s, self._traj_cfg, self._workspace)
+    try:
+      self._eff_cl = cast(DictConfig, OmegaConf.merge(self._eff_cl, OmegaConf.create(_nest(updates))))
+      self._rebuild_derived()
+      if self._workspace is not None:
+        self._check_home_inside_workspace(self._backend)
+    except Exception:
+      (self._eff_cl, self._budget_s, self._stale_hold_s,
+       self._traj_cfg, self._workspace) = old
+      raise
+    self._traj_cfg_dirty = True
+
+  def _rebuild_derived(self) -> None:
+    """Rebuild budget / stale-hold / trajectory config / workspace from ``self._eff_cl``."""
+    cl   = self._eff_cl
+    read = cl.get("read", {}) or {}
+    budget     = parse_read_budget(read)
+    stale_hold = float(read.get("stale_hold_s", 0.100))
+    if stale_hold <= 0:
+      raise ValueError("control_loop.read.stale_hold_s must be positive")
+    eff_rt   = OmegaConf.create({"control_loop": cl, "policy_rate_hz": self._policy_rate_hz})
+    traj_cfg = ControlTrajectoryConfig.build(eff_rt, n_joints=self._backend.n_joints)
+    workspace: WorkspaceLimiter | None
+    if self._workspace_injected is not None:
+      workspace = self._workspace_injected
+    else:
+      workspace = build_workspace_limiter(eff_rt, tracker=self._ee, home_qpos=self._backend.home_qpos)
+    self._budget_s     = budget
+    self._stale_hold_s = stale_hold
+    self._traj_cfg     = traj_cfg
+    self._workspace    = workspace
 
   @staticmethod
   def _build_ee_tracker(cfg: DictConfig) -> EeTracker | None:
@@ -246,6 +364,15 @@ class ControlLoop(PacedLoop):
 
     for _ in self.paced():
       metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._ticks)
+
+      # Live config first, so this tick already runs on the new settings. A
+      # changed trajectory config re-stamps the in-flight segment: its planned
+      # coefficients stay as planned, but everything derived from the config
+      # from here on (stale reach, new segments, rest threshold) is new.
+      self._drain_pending_config()
+      if self._traj_cfg_dirty:
+        trajectory      = trajectory.with_cfg(self._traj_cfg)
+        self._traj_cfg_dirty = False
 
       with metrics.timed("read_state_s"):
         state = self._backend.read_state(self._budget_s).at_tick(self._ticks)

@@ -125,3 +125,31 @@ python main.py run --checkpoint PATH_TO_CHECKPOINT --port /dev/tty.YOUR_SO101_PO
 ```
 
 The `run` command will show a window with the live camera feed and provide basic control over the robot.
+
+#### Client-server mode (persistent runtime)
+
+Starting a one-shot `run` pays the full boot cost every time (interpreter + heavy
+imports, servo connect/calibration, camera open, model load) and drops the arm's
+torque when the process exits. In client-server mode the plant boots once and
+stays up:
+
+```
+# terminal 1 — boots the backend, control loop, sensors and recording once,
+# then listens on a unix socket (0600) until Ctrl-C:
+python main.py serve --backend feetech -o runtime.backend.params.port=/dev/tty.YOUR_SO101_PORT ...
+
+# terminal 2 — runs the policy in ITS OWN process and streams actions to the server:
+python main.py run --remote runtime_logs/runtime.sock --policy sine_sweep --duration 30
+```
+
+Each `run --remote` is one *session*: the server runs a policy loop on the
+connection, records one episode per session (naming fields `{policy}` etc. work
+as usual), and on session end — duration, `session.stop`, or client
+disconnect — brakes and **holds** the arm (torque stays on; only server
+shutdown disconnects the backend). The socket speaks a tiny framed-pickle RPC
+(`status`, `estop`, `brake`, `release`, `set`, `config`, `session.start/stop`);
+any process can open it, e.g. to e-stop or change live config mid-session:
+`set` accepts the whitelisted `control_loop` keys (`read.budget_s`,
+`safety.max_velocity`, `safety.workspace`, ...) and `policy_rate_hz` during a
+session; joint limits, backend and sensors stay boot-fixed. `run` without
+`--remote` is unchanged (in-process policy, one-shot).

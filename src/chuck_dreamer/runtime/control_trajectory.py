@@ -228,6 +228,18 @@ class ControlTrajectory:
       q, _, _ = self.eval()
     return ControlTrajectory.hold(q, self.cfg)
 
+  def with_cfg(self, cfg: ControlTrajectoryConfig) -> "ControlTrajectory":
+    """The same planned segment under a new config (e.g. a live safety change).
+
+    The coefficients were planned under the old limits and are not re-planned;
+    the new config governs everything planned from here on (``update`` /
+    ``brake`` / ``stop`` all read ``self.cfg``) and the rest threshold.
+    """
+    return ControlTrajectory(
+      c=self.c, T=self.T, q_end=self.q_end, qd_end=self.qd_end,
+      q_prev_end=self.q_prev_end, t_target=self.t_target, P_est=self.P_est,
+      cfg=cfg)
+
   def brake(self) -> "ControlTrajectory":
     """Smooth coast-to-stop from where the reference is *now*."""
     q0, v0, a0 = self.eval()

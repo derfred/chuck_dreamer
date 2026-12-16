@@ -24,7 +24,7 @@ from chuck_dreamer.sim.cli import generate_scenes_cmd, show_scene_cmd
 from chuck_dreamer.lerobot.cli import import_lerobot_cmd
 from chuck_dreamer.training.cli import train_cmd
 from chuck_dreamer.eval.cli import eval_cmd
-from chuck_dreamer.runtime.cli import run_cmd
+from chuck_dreamer.runtime.cli import run_cmd, serve_cmd
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -36,6 +36,7 @@ for _cmd in (
   train_cmd,
   eval_cmd,
   run_cmd,
+  serve_cmd,
 ):
   cli.add_command(_cmd)
 
