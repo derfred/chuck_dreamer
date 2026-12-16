@@ -390,6 +390,18 @@ runtime:
   viewer:
     enabled: false
 
+  # Client-server mode: `main.py serve` keeps the plant (backend, control
+  # loop, sensors, leader, recording) alive and listens on this unix socket;
+  # policy processes attach with `main.py run --remote <socket>` and stream
+  # actions. Between sessions the arm brakes and HOLDS (torque stays on); only
+  # server shutdown disconnects the backend and drops torque.
+  server:
+    socket_path: "runtime_logs/runtime.sock"
+    # How long the policy loop waits for a remote action before treating the
+    # step as setpoint-less (the control loop then coasts on the last action).
+    # On client disconnect the session ends immediately and the arm brakes.
+    action_timeout_s: 1.0
+
 # Object-localization pipeline (chuck_dreamer.real.object_localization).
 # Used by `python main.py calibrate-intrinsics` + `python main.py annotate-mat`
 # to calibrate cameras from LeRobot recordings, and by the

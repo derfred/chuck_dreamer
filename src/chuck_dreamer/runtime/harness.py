@@ -30,12 +30,12 @@ import signal
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 
-from ..policy import Policy
+from ..policy import Action, Policy
 from .backend import RobotBackend, ViewableBackend
 from .control_channel import ControlChannel
 from .control_loop import ControlLoop, build_control_config
@@ -62,10 +62,22 @@ logger = logging.getLogger(__name__)
 _FAKE_BACKEND_TARGET = "chuck_dreamer.runtime.backend:FakeBackend"
 
 
+class StepPolicy(Protocol):
+  """What :class:`PolicyLoop` actually needs from a policy.
+
+  Structurally the same as :class:`~chuck_dreamer.policy.Policy`, except ``act``
+  may return ``None``: "no new setpoint this step" (a remote policy whose
+  client timed out or vanished). The loop then simply keeps the last published
+  action. A plain ``Policy`` (``act -> Action``) satisfies this protocol.
+  """
+  def reset(self, start: Any) -> None: ...
+  def act(self, obs: Any) -> Action | None: ...
+
+
 class PolicyLoop(PacedLoop):
   def __init__(
     self,
-    policy: Policy,
+    policy: StepPolicy,
     channel: ControlChannel,
     backend: RobotBackend,
     *,
@@ -87,6 +99,11 @@ class PolicyLoop(PacedLoop):
     self._telemetry  = telemetry
     # Only for the overrun event, which fires outside the loop body.
     self._step       = 0
+
+  @property
+  def steps(self) -> int:
+    """How many policy steps have run (the overrun counter's companion)."""
+    return self._step
 
   def _on_start(self) -> None:
     self._policy.reset(self._backend.home_qpos)
@@ -129,7 +146,11 @@ class PolicyLoop(PacedLoop):
 
         with metrics.timed("act_s"):
           action = self._policy.act(obs)
-        self._channel.publish(action)
+        # A policy may legitimately return None ("no new setpoint this step") --
+        # e.g. a remote policy whose client timed out -- in which case the last
+        # published action simply stays in force (the loop coasts on it).
+        if action is not None:
+          self._channel.publish(action)
 
       if self._sink is not None:
         self._sink.log_observation(obs, step=step, t=t_mono)
@@ -143,80 +164,56 @@ class PolicyLoop(PacedLoop):
       self._step = step
 
 
-class Runtime:
-  """Boots the SO-101 runtime from ``cfg`` and owns its thread lifecycle."""
+class Plant:
+  """The process-persistent half of the runtime: backend, control loop, channel,
+  telemetry, leader, sensors, perception.
 
-  backend: RobotBackend
+  Built and started once, torn down once. :class:`Runtime` layers a single
+  policy + recording on top of it (one-shot mode); :class:`~chuck_dreamer.runtime.server.RuntimeServer`
+  layers any number of sessions (remote policy + per-session recording) on top.
+  Everything safety-critical — the control loop, the safety limiter, the bus —
+  lives here and never restarts between sessions.
+  """
 
   def __init__(self, cfg: DictConfig) -> None:
-    self.cfg = cfg
-    rt_cfg   = cfg.runtime
+    self.cfg   = cfg
+    rt_cfg     = cfg.runtime
 
-    # One recording per episode (spec §3.11). Episode lifecycle is M7; until
-    # then a single episode spans the run. Resolved before anything is built so
-    # a bad name or format fails fast.
-    self.output  = self._build_output(cfg)
-    self.backend = self._build_backend(rt_cfg)
-    n_joints     = self.backend.n_joints
-
-    # 3. Channel, telemetry queue, recording sink, loops.
-    self.channel   = ControlChannel()
-    self.telemetry = TelemetryQueue(maxsize=int(rt_cfg.logging.queue_maxsize))
-    self.sink: RecordingSink
-    if self.output.enabled:
-      rerun_cfg = rt_cfg.logging.get("rerun") or {}
-      self.sink = RerunSink(
-        self.output.dir, self.telemetry, n_joints=n_joints,
-        obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
-        metadata=recording_metadata(cfg),
-      )
-    else:
-      self.sink = DiscardSink(self.telemetry)
-
-    self.control_loop = ControlLoop(build_control_config(rt_cfg, n_joints=n_joints), self.backend, self.channel, self.telemetry)
-    self.policy       = self._build_policy(rt_cfg)
+    self.backend      = self._build_backend(rt_cfg)
+    self.channel      = ControlChannel()
+    self.telemetry    = TelemetryQueue(maxsize=int(rt_cfg.logging.queue_maxsize))
+    self.control_loop = ControlLoop(build_control_config(rt_cfg, n_joints=self.backend.n_joints), self.backend, self.channel, self.telemetry)
     self.leader       = self._build_leader(rt_cfg)
 
-    # 4. Observation half (M3): sensors + perception pipeline, then compose the
-    #    active modality set and fail fast (spec §9.1 step 4-5) before any thread
-    #    starts if a required modality is unproduced.
+    # Observation half (M3): sensors + perception pipeline, then compose the
+    # active modality set and fail fast (spec §9.1 step 4-5) before any thread
+    # starts if a required modality is unproduced.
     self.sensors     = self._build_sensors(rt_cfg)
     self.perception  = self._build_perception(rt_cfg)
     self.available   = compose_modalities(self.sensors, self.perception.modules, leader_present=self.leader is not None)
     check_required(required_modalities(rt_cfg), self.available)
 
-    self.policy_loop = PolicyLoop(
-      self.policy, self.channel, self.backend,
-      rate_hz=float(rt_cfg.policy_rate_hz), leader=self.leader,
-      sensors=self.sensors, perception=self.perception, sink=self.sink,
-      telemetry=self.telemetry,
-    )
+  def start(self) -> None:
+    """Bring the plant online: bus/physics first, then sensors, control, leader."""
+    self.backend.start()
+    for s in self.sensors:   # after backend: SimCameraSensor renders its model/data
+      s.start()
+    self.control_loop.start()
+    if self.leader is not None:
+      self.leader.start()
 
-    self._duration_s     = None if rt_cfg.duration_s is None else float(rt_cfg.duration_s)
-    self._viewer_enabled = bool(rt_cfg.viewer.enabled)
-    self._shutdown       = threading.Event()
+  def stop(self) -> None:
+    """Brake, then tear down in reverse; never raises midway."""
+    if not self.control_loop.stop_for_shutdown():
+      logger.warning("control loop did not come to rest in time; tearing down anyway")
+    self.control_loop.stop()
+    for s in self.sensors:
+      s.stop()
+    if self.leader is not None:
+      self.leader.stop()
+    self.backend.stop()
 
   # -- construction helpers -------------------------------------------------
-
-  @staticmethod
-  def _build_output(cfg: DictConfig) -> EpisodeOutput:
-    """Resolve ``runtime.logging`` into this episode's recording destination."""
-    rt     = cfg.runtime
-    policy = _registry_spec(rt.get("policy"))["target"] if rt.get("policy") is not None else "none"
-    fields = {
-      "policy":  component_name(str(policy), POLICY_SHORTHANDS),
-      "backend": component_name(str(rt.backend.target), BACKEND_SHORTHANDS),
-      "seed":    cfg.get("seed"),
-    }
-    output = EpisodeOutput.from_config(rt.logging, fields=fields)
-    if output.enabled and output.format != "rerun":
-      raise NotImplementedError(
-        f"runtime.logging.format={output.format!r} is reserved but has no writer yet; use 'rerun'")
-    return output
-
-  def _episode_aware(self) -> list[EpisodeAware]:
-    """Components that write files of their own alongside the recording."""
-    return [c for c in (self.backend,) if isinstance(c, EpisodeAware)]
 
   def _build_backend(self, rt: DictConfig) -> RobotBackend:
     """Construct the configured backend; it is the source of truth for the
@@ -258,12 +255,6 @@ class Runtime:
     if callable(from_config):
       return cast(RobotBackend, from_config(self.cfg, **params))
     return cast(RobotBackend, construct(spec))
-
-  def _build_policy(self, rt: DictConfig) -> Policy:
-    spec    = _registry_spec(rt.get("policy"))
-    factory = import_symbol(spec["target"])
-    params  = _accepted_params(factory, spec["params"], spec["target"])
-    return cast(Policy, construct({"target": spec["target"], "params": params}))
 
   def _build_leader(self, rt: DictConfig) -> "LeaderReader | None":
     """Construct the leader-reader when a leader is enabled, else None.
@@ -352,9 +343,71 @@ class Runtime:
       extra["backend"] = self.backend
     return construct(spec, **extra)
 
+
+class Runtime:
+  """Boots the SO-101 runtime from ``cfg`` and owns its thread lifecycle.
+
+  One-shot mode: a :class:`Plant` plus one policy and one recording, run until
+  SIGINT / duration / viewer close. For a persistent plant with swappable remote
+  policies (client-server mode), see
+  :class:`~chuck_dreamer.runtime.server.RuntimeServer`.
+  """
+
+  backend: RobotBackend
+
+  def __init__(self, cfg: DictConfig) -> None:
+    self.cfg = cfg
+    rt_cfg   = cfg.runtime
+
+    self.plant = Plant(cfg)
+    # The plant's components are the runtime's public surface.
+    self.backend       = self.plant.backend
+    self.channel       = self.plant.channel
+    self.telemetry     = self.plant.telemetry
+    self.control_loop  = self.plant.control_loop
+    self.leader        = self.plant.leader
+    self.sensors       = self.plant.sensors
+    self.perception    = self.plant.perception
+    self.available     = self.plant.available
+
+    # One recording per episode (spec §3.11). Episode lifecycle is M7; until
+    # then a single episode spans the run. Resolved before anything is built so
+    # a bad name or format fails fast.
+    self.output  = build_output(cfg)
+    n_joints     = self.backend.n_joints
+
+    self.sink: RecordingSink
+    if self.output.enabled:
+      rerun_cfg = rt_cfg.logging.get("rerun") or {}
+      self.sink = RerunSink(
+        self.output.dir, self.telemetry, n_joints=n_joints,
+        obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
+        metadata=recording_metadata(cfg),
+      )
+    else:
+      self.sink = DiscardSink(self.telemetry)
+
+    self.policy       = build_policy(rt_cfg)
+    self.policy_loop = PolicyLoop(
+      self.policy, self.channel, self.backend,
+      rate_hz=float(rt_cfg.policy_rate_hz), leader=self.leader,
+      sensors=self.sensors, perception=self.perception, sink=self.sink,
+      telemetry=self.telemetry,
+    )
+
+    self._duration_s     = None if rt_cfg.duration_s is None else float(rt_cfg.duration_s)
+    self._viewer_enabled = bool(rt_cfg.viewer.enabled)
+    self._shutdown       = threading.Event()
+
+  def _episode_aware(self) -> list[EpisodeAware]:
+    """Components that write files of their own alongside the recording."""
+    return [c for c in (self.backend,) if isinstance(c, EpisodeAware)]
+
   # -- lifecycle ------------------------------------------------------------
 
   def start(self) -> None:
+    # NB: drives the self.* aliases, not plant.start(): tests (and callers)
+    # may replace individual components (rt.leader = ...) after construction.
     for c in self._episode_aware():
       c.on_episode_start(self.output)
     self.backend.start()
@@ -375,34 +428,13 @@ class Runtime:
     self.start()
     try:
       if self._viewer_enabled:
-        self._run_viewer_loop()
+        run_viewer_loop(self.backend, self._shutdown, self._duration_s)
       else:
         self._shutdown.wait(self._duration_s)  # None blocks until SIGINT
     finally:
       if installed is not None:
         signal.signal(signal.SIGINT, installed)
       self.shutdown()
-
-  def _run_viewer_loop(self) -> None:
-    """Drive the backend's viewer on the main thread (macOS requirement)."""
-    backend = self.backend
-    if not isinstance(backend, ViewableBackend):
-      logger.warning("viewer enabled but backend is not viewable; waiting headless")
-      self._shutdown.wait(self._duration_s)
-      return
-    # The viewer reads the backend's mjData on this (main) thread while the
-    # physics thread writes it; serialize sync() against mj_step under the
-    # backend's lock. draw_overlays acquires that lock internally (briefly),
-    # so it must run OUTSIDE the `with` to avoid re-entrant deadlock.
-    deadline = None if self._duration_s is None else time.monotonic() + self._duration_s
-    with backend.open_viewer() as viewer:
-      while viewer.is_running() and not self._shutdown.is_set():
-        backend.draw_overlays(viewer)
-        with backend.physics_lock():
-          viewer.sync()
-        if deadline is not None and time.monotonic() >= deadline:
-          break
-        self._shutdown.wait(1.0 / 60.0)
 
   def _end_episode(self) -> None:
     """Let components finish their own files, once the recording is closed."""
@@ -430,6 +462,59 @@ class Runtime:
       logger.warning("dropped %d telemetry records (queue full)", self.telemetry.dropped)
     if self.sink.dropped:
       logger.warning("dropped %d observation records (rerun queue full)", self.sink.dropped)
+
+
+def build_policy(rt: DictConfig) -> Policy:
+  """Construct the policy from ``runtime.policy`` (the ``{target, params}`` registry spec).
+
+  Used by :class:`Runtime` for the in-process policy and by a remote client
+  (``run --remote``) to build the policy it runs in its own process.
+  """
+  spec    = _registry_spec(rt.get("policy"))
+  factory = import_symbol(spec["target"])
+  params  = _accepted_params(factory, spec["params"], spec["target"])
+  return cast(Policy, construct({"target": spec["target"], "params": params}))
+
+
+def build_output(cfg: DictConfig, *, policy_name: str | None = None) -> EpisodeOutput:
+  """Resolve ``runtime.logging`` into this episode's recording destination.
+
+  ``policy_name`` overrides the ``{policy}`` naming field (server mode, where
+  the policy runs remotely and its name arrives with the session).
+  """
+  rt     = cfg.runtime
+  policy = _registry_spec(rt.get("policy"))["target"] if rt.get("policy") is not None else "none"
+  fields = {
+    "policy":  policy_name if policy_name is not None else component_name(str(policy), POLICY_SHORTHANDS),
+    "backend": component_name(str(rt.backend.target), BACKEND_SHORTHANDS),
+    "seed":    cfg.get("seed"),
+  }
+  output = EpisodeOutput.from_config(rt.logging, fields=fields)
+  if output.enabled and output.format != "rerun":
+    raise NotImplementedError(
+      f"runtime.logging.format={output.format!r} is reserved but has no writer yet; use 'rerun'")
+  return output
+
+
+def run_viewer_loop(backend: RobotBackend, shutdown: threading.Event, duration_s: float | None) -> None:
+  """Drive the backend's viewer on the calling (main) thread (macOS requirement)."""
+  if not isinstance(backend, ViewableBackend):
+    logger.warning("viewer enabled but backend is not viewable; waiting headless")
+    shutdown.wait(duration_s)
+    return
+  # The viewer reads the backend's mjData on this (main) thread while the
+  # physics thread writes it; serialize sync() against mj_step under the
+  # backend's lock. draw_overlays acquires that lock internally (briefly),
+  # so it must run OUTSIDE the `with` to avoid re-entrant deadlock.
+  deadline = None if duration_s is None else time.monotonic() + duration_s
+  with backend.open_viewer() as viewer:
+    while viewer.is_running() and not shutdown.is_set():
+      backend.draw_overlays(viewer)
+      with backend.physics_lock():
+        viewer.sync()
+      if deadline is not None and time.monotonic() >= deadline:
+        break
+      shutdown.wait(1.0 / 60.0)
 
 
 def recording_metadata(cfg: DictConfig) -> dict[str, str]:
