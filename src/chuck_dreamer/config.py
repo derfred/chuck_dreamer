@@ -1,10 +1,13 @@
 """Configuration management using OmegaConf."""
 
-from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+from .config_compose import (  # noqa: F401 -- re-exported
+  BASE_DIR, Composed, Composition, ConfigError, compose, discover_groups, search_dirs,
+)
 
 
 # Spatial dim at the CNN bottleneck (after all encoder strided convs).
@@ -35,56 +38,78 @@ OmegaConf.register_new_resolver(
 )
 
 
-_DEFAULT_CONFIG_PATH = Path(__file__).parent.parent.parent / "configs" / "default.yaml"
+def load_composed(
+  config_path: Optional[str | Sequence[str]] = None,
+  overrides: Sequence[str] = (),
+  aliases: Optional[Mapping[str, Any]] = None,
+  *,
+  profile: Optional[str] = None,
+  groups: Sequence[str] = (),
+  config_dirs: Sequence[str] = (),
+) -> Composed:
+  """Compose the config (see :mod:`chuck_dreamer.config_compose`), then normalize it.
 
+  Precedence (lowest -> highest, last wins):
+    1. ``configs/base/*.yaml`` (every repository default).
+    2. The chosen variant of each config group (``groups`` as
+       ``"group=variant"``, on top of the profile's and ``-c`` files' choices).
+    3. ``profile`` (``configs/profiles/<name>.yaml``, or a path).
+    4. Each path in ``config_path`` in order.
+    5. ``aliases`` (CLI shortcuts; ``None`` values skipped).
+    6. ``overrides`` (``-o key=value`` flags).
 
-def load_config(
-  config_path: Optional[str | list[str] | tuple[str, ...]] = None,
-  overrides: tuple[str, ...] = (),
-  aliases: Optional[dict[str, Any]] = None,
-) -> DictConfig:
-  """Load YAML config(s), apply dotted-path overrides, normalize, return.
+  ``config_dirs`` are searched for groups and profiles before ``configs/``
+  (as is ``$CHUCK_CONFIG_PATH``). A key no base file defines is an error,
+  outside the free-form component params.
 
-  Precedence (lowest → highest, last wins):
-    1. ``configs/default.yaml`` (always the base).
-    2. Each path in ``config_path`` in order — pass a list to factor out
-       machine- / experiment-specific overlays (e.g. an ``h200.yaml``
-       with scale-out settings) without editing the base.
-    3. ``aliases`` (CLI shortcuts; ``None`` values skipped).
-    4. ``overrides`` (``-o key=value`` flags).
-
-  Passing a single string for ``config_path`` is treated as a one-entry
-  overlay list (kept for backward compatibility with older callers).
-
-  After this returns, callers can assume
-  ``cfg.training.data.warmup_source`` is a ``list[dict]`` whose entries
-  each carry ``path``, ``format``, ``num_episodes``.
+  Afterwards ``cfg.training.data.warmup_source`` and ``cfg.eval.source`` are
+  ``list[dict]`` with ``path``, ``format``, ``num_episodes`` per entry, and
+  ``runtime.sensors`` / ``runtime.perception`` are ordered lists.
   """
   if config_path is None:
-    overlay_paths: list[str] = []
+    configs: list[str] = []
   elif isinstance(config_path, str):
-    overlay_paths = [config_path]
+    configs = [config_path]
   else:
-    overlay_paths = list(config_path)
+    configs = list(config_path)
 
-  cfg = cast(DictConfig, OmegaConf.load(_DEFAULT_CONFIG_PATH))
-  for p in overlay_paths:
-    overlay = cast(DictConfig, OmegaConf.load(Path(p)))
-    cfg = cast(DictConfig, OmegaConf.merge(cfg, overlay))
-
-  merged: list[str] = []
-  if aliases:
-    merged.extend(f"{k}={v}" for k, v in aliases.items() if v is not None)
-  if overrides:
-    merged.extend(overrides)
-  if merged:
-    cfg = cast(DictConfig, OmegaConf.merge(cfg, OmegaConf.from_dotlist(merged)))
+  composed = compose(
+    profile=profile, configs=configs, groups=groups, aliases=aliases,
+    overrides=overrides, config_dirs=config_dirs,
+  )
+  cfg = composed.cfg
   if cfg.get("seed") is None:
     cfg.seed = int(np.random.default_rng().integers(0, 2**31))
   _normalize_warmup_source(cfg)
   _normalize_eval_source(cfg)
   _normalize_obs_mode(cfg)
-  return cfg
+  return composed
+
+
+def load_config(
+  config_path: Optional[str | Sequence[str]] = None,
+  overrides: Sequence[str] = (),
+  aliases: Optional[Mapping[str, Any]] = None,
+  *,
+  profile: Optional[str] = None,
+  groups: Sequence[str] = (),
+  config_dirs: Sequence[str] = (),
+) -> DictConfig:
+  """The composed, normalized config; see :func:`load_composed` for the layers.
+
+  Notebooks and scripts select a profile or variants the same way the CLI
+  does: ``load_config(profile="bench", groups=["safety=lab_box"])``.
+  """
+  return load_composed(
+    config_path, overrides, aliases,
+    profile=profile, groups=groups, config_dirs=config_dirs,
+  ).cfg
+
+
+def group_variants(group: str, config_dirs: Sequence[str] = ()) -> list[str]:
+  """Variant names of a config group on the search path (``[]`` if no such group)."""
+  info = discover_groups(search_dirs(config_dirs)).get(group)
+  return sorted(info.variants) if info else []
 
 
 def lookup_device(

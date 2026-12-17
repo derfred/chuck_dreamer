@@ -1,0 +1,5 @@
+# Artifact store (docs/trainer/artifact_store.md): persisted pipeline
+# artifacts + provenance records. The segmentation stage caches its SAM2
+# masks here so re-imports skip the GPU pass. Unset/empty disables caching.
+store:
+  root: "store"

@@ -7,9 +7,9 @@ import logging
 import click
 from omegaconf import OmegaConf
 
-from chuck_dreamer.config import load_config
+from chuck_dreamer.config import group_variants, load_composed
 
-from ..cli import override_option
+from ..cli import config_args, override_option
 from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS
 
 logger = logging.getLogger(__name__)
@@ -27,9 +27,10 @@ def _policy_target(policy: str | None) -> str | None:
 
 @click.command("run")
 @click.option("--backend", default=None, type=str,
-              help="Backend: the shorthands 'fake' | 'mujoco' | 'feetech' | 'sim' "
-                   "(ideal simulated SO-101 behind the real Feetech backend), or any "
-                   "import path (alias for -o runtime.backend.target=...).")
+              help="Backend: a variant of the `backend` config group -- 'fake' | 'mujoco' | "
+                   "'feetech' | 'sim' (ideal simulated SO-101 behind the real Feetech "
+                   "backend) -- (alias for -g backend=...), or any import path (alias for "
+                   "-o runtime.backend.target=...).")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
                    "'sine_sweep' | 'manual' | 'poses' | 'figure_eight', or any import path (alias for "
@@ -62,12 +63,20 @@ def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, log_dir, log,
   if leader_port is not None and policy is None:
     policy = "manual"
 
-  cfg = load_config(
-    ctx.obj["config_path"],
+  args = config_args(ctx)
+  backend_target = None
+  if backend is not None:
+    if backend in group_variants("backend", args["config_dirs"]):
+      args["groups"] = [*args["groups"], f"backend={backend}"]
+    else:
+      backend_target = _backend_target(backend)
+
+  composed = load_composed(
+    **args,
     overrides=overrides,
     aliases={
       "seed":                       seed,
-      "runtime.backend.target":     _backend_target(backend),
+      "runtime.backend.target":     backend_target,
       "runtime.policy.target":      _policy_target(policy),
       "runtime.leader.enabled":     leader_enabled,
       "runtime.leader.target":      leader_target,
@@ -78,6 +87,10 @@ def run_cmd(ctx, backend, policy, leader_port, viewer, duration_s, log_dir, log,
       "runtime.logging.enabled":    log,
     },
   )
+  cfg = composed.cfg
   click.echo("Runtime config:")
   click.echo(OmegaConf.to_yaml(cfg.runtime))
+  click.echo("Safety settings from:")
+  for path, sources in composed.explain("runtime.control_loop.safety"):
+    click.echo(f"  {path.removeprefix('runtime.control_loop.safety.')}: {sources[-1]}")
   Runtime(cfg).run()

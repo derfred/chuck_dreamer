@@ -641,8 +641,7 @@ def _build_only_cfg(tmp_path, **runtime_overrides):
   cfg = load_config()
   base = {"duration_s": 0.1, "sensors": [],
           "logging": {"dir": str(tmp_path / "rrd")}}
-  cfg.runtime = OmegaConf.merge(cfg.runtime, OmegaConf.create(base),
-                                OmegaConf.create(runtime_overrides))
+  cfg.runtime = merge_runtime(cfg.runtime, base, runtime_overrides)
   return cfg
 
 

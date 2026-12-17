@@ -1,0 +1,5 @@
+# Where a run executes: device and scale-out settings for one machine.
+# Variants are whole-tree overlays (they touch training, hardware, ...).
+package: _global_
+default: null
+order: 0

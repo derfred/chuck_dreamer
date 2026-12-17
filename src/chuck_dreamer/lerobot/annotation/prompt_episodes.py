@@ -51,7 +51,7 @@ from chuck_dreamer.perception.config import init_from_config
 from .scene_bg import ensure_scene_bg
 from chuck_dreamer.perception.types import CameraCalibration
 from chuck_dreamer.store import MissingArtifact, load_calibration
-from chuck_dreamer.cli import override_option
+from chuck_dreamer.cli import config_args, override_option
 from chuck_dreamer.lerobot.episode_spec import EpisodeSpec
 
 if TYPE_CHECKING:
@@ -123,7 +123,7 @@ def prompt_episodes_cmd(ctx, sources: tuple[str, ...],
   Picks up where you left off if interrupted (already-clicked manual
   keyframes are skipped unless --force).
   """
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides)
+  cfg = load_config(**config_args(ctx), overrides=overrides)
   ol_cfg = init_from_config(cfg)
   try:
     store = require_store(cfg, "prompt-episodes")

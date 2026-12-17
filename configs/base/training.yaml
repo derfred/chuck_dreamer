@@ -1,0 +1,64 @@
+training:
+  policy: "dreamer"  # "dreamer" or "scripted"
+  batch_size: 32
+  seq_len: 50
+  num_iterations: 100
+  num_collect_episodes: 5
+  num_gradient_steps: 10
+  min_episode_len: 50
+  save_every: 10
+  eval_every: 5
+
+  collector:
+    # "sync"  — collect episodes inline in the trainer process (today's
+    #           behavior, default for local dev).
+    # "async" — spawn ``num_workers`` worker processes that collect
+    #           continuously in the background; the trainer drains the
+    #           queue between train phases.
+    mode: "sync"
+    num_workers: 4               # ignored when mode=sync
+    max_pending: 64              # episode_q cap (async only); backpressures workers when trainer falls behind
+    # How often (in iterations) the trainer broadcasts the latest model
+    # weights to async workers. Workers train on stale weights between
+    # broadcasts — fine for Dreamer's WM (off-policy data) but you may
+    # want this lower if the actor/critic depend on fresh data. Ignored
+    # when mode=sync or policy=scripted.
+    weight_broadcast_every_n_iters: 5
+
+  data:
+    # These defaults are applied to all warmup sources, but you can override per-source in the list form of warmup_source.
+    warmup_format: "rerun"  # "hdf5" or "rerun"
+    warmup_num_episodes: 100  # null = load all; otherwise sample this many at random
+
+    # Accepts: a single path string, a dict {path, [format], [num_episodes]},
+    # or a list of either. load_config() normalizes to a list[dict] with every
+    # entry fully populated.
+    warmup_source: "data/warmup/"
+    # Example list form:
+    # warmup_source:
+    #   - "data/warmup_sim/"
+    #   - path: "data/real/"
+    #     num_episodes: null   # load all real recordings
+
+    protected_tags: []
+    tag_weights: {}
+
+    warmup_num_workers: null   # null = os.cpu_count(); 0 = sequential load
+    buffer_size: 10000
+
+  optimizer:
+    wm_lr: 6e-4
+    actor_lr: 8e-5
+    critic_lr: 8e-5
+    adam_eps: 1e-5
+    gradient_clipping: 100.0
+
+  losses:
+    recon_scale: 1.0
+    reward_scale: 1.0
+    kl_scale: 1.0
+    free_nats: 3.0
+    # Auxiliary head loss (object_xy + ee_pos regression from the latent).
+    aux_scale: 0.0
+    focus_masks: ["segmentation_target", "segmentation_arm", "segmentation_goal"]  # obs keys to apply "focus" weighting to
+    focus_scale: 5.0 # an additional weight on obs reconstruction loss for the "focus region"

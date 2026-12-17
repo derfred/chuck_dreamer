@@ -59,7 +59,7 @@ def _check_leaf(name: str, ctx: Any, episode_index: int) -> LeafStatus | None:
     mesh = Path(ctx.ol_cfg.mesh_path)
     return LeafStatus(
       name, str(mesh), ok=mesh.exists(),
-      remediation="set object_localization.mesh_path in configs/default.yaml "
+      remediation="set object_localization.mesh_path in configs/base/object_localization.yaml "
                   "to a valid .obj/.ply")
   if name == "sam2_weights":
     from chuck_dreamer.common import asset_manifest_entry
