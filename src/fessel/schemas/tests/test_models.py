@@ -2,6 +2,8 @@ import pytest
 from pydantic import ValidationError
 
 from fessel_schemas import (
+  ArmMode,
+  ArmState,
   Capabilities,
   LiveActivate,
   LiveState,
@@ -155,3 +157,28 @@ def test_anomaly_recording_metadata_is_listing_compatible():
   assert dumped["operator"] is None
   assert dumped["flagged_for_upload"] is False
   assert dumped["upload_state"] == "none"
+
+
+def test_arm_state_from_a_runtime_state_body():
+  # The `arm` block chuck_dreamer's runtime.status_server serves under GET /state.
+  arm = ArmState.model_validate({
+    "mode": "estop",
+    "faults": ["OVER_TEMP"],
+    "breach": {"ee_pos": [0.1, 0.2, 0.3], "outside_by_m": 0.03, "tick": 7, "t_wall": 1.5},
+    "ticks": 9,
+  })
+  assert arm.mode is ArmMode.estop
+  assert arm.breach is not None and arm.breach.outside_by_m == 0.03
+  assert ArmState.model_validate({"mode": "normal"}).model_dump() == {
+    "mode": "normal", "faults": [], "breach": None, "ticks": None}
+  with pytest.raises(ValidationError):
+    ArmState.model_validate({"mode": "flying"})
+
+
+def test_jetson_passthrough_stays_opaque_with_or_without_arm():
+  # A Jetson without an `arm` block (the J3.1 mock) is unchanged, and an `arm`
+  # block is passed through verbatim, not coerced or rejected here.
+  assert StateResponse(jetson={"state": "active", "home": True}).model_dump()["jetson"] == {
+    "state": "active", "home": True}
+  odd = {"state": "stopped", "arm": {"mode": "unexpected"}}
+  assert StateResponse(jetson=odd).model_dump()["jetson"] == odd
