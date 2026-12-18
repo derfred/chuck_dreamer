@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -20,6 +22,30 @@ from .workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BreachRecord:
+  """The workspace breach that latched the current e-stop."""
+  ee_pos:       tuple[float, float, float]  # latest measured tip outside the box, arm frame, m
+  outside_by_m: float                       # its distance outside the box, metres
+  tick:         int                         # tick the breach was first detected
+  t_wall:       float                       # time.time() when it was first detected
+
+
+@dataclass(frozen=True, slots=True)
+class LoopStatus:
+  """A consistent-enough snapshot of the loop's safety state, for observers.
+
+  ``breach`` is the breach behind the current latch: it is set when a breach
+  latches the e-stop and cleared on the first tick back in NORMAL, so it is
+  ``None`` whenever the arm is not held by a breach. A release while the tip is
+  still outside re-latches on the next tick and records a fresh breach.
+  """
+  mode:   ControlMode
+  faults: FaultFlags
+  breach: BreachRecord | None
+  ticks:  int
 
 
 def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
@@ -56,6 +82,8 @@ class ControlLoop(PacedLoop):
     self._telemetry                       = telemetry
     self._ticks                           = 0
     self._modes                           = ControlModeMachine()
+    self._status_lock                     = threading.Lock()
+    self._last_breach: BreachRecord | None = None
     self._budget_s                        = parse_read_budget(read_cfg)
     # A stale measurement must not silently become an open-loop command; the
     # limiter refuses to extend motion past this bound (see _safety_limit).
@@ -104,6 +132,22 @@ class ControlLoop(PacedLoop):
     """What the loop is currently doing."""
     return self._modes.mode
 
+  def status(self) -> LoopStatus:
+    """Snapshot of mode, latest fault flags and the latching breach (any thread)."""
+    state = self._channel.state()
+    with self._status_lock:
+      breach = self._last_breach
+    return LoopStatus(
+      mode=self._modes.mode,
+      faults=FaultFlags(state.faults) if state is not None else FaultFlags.NONE,
+      breach=breach,
+      ticks=self._ticks,
+    )
+
+  def _set_breach(self, breach: BreachRecord | None) -> None:
+    with self._status_lock:
+      self._last_breach = breach
+
   def request_estop(self, timeout: float | None = 1.0) -> bool:
     """Latch an immediate freeze; block until the loop has stopped commanding.
 
@@ -127,6 +171,9 @@ class ControlLoop(PacedLoop):
     arm is still coasting to a stop
     """
     self._modes.release()
+    if not self.running:
+      # No control thread to observe the return to NORMAL and clear it.
+      self._set_breach(None)
     return self._await(ControlMode.NORMAL, timeout)
 
   def _await(self, mode: ControlMode, timeout: float | None) -> bool:
@@ -215,6 +262,16 @@ class ControlLoop(PacedLoop):
     """
     already = self._modes.mode is ControlMode.ESTOP
     self._modes.request_estop()
+    # Keep the tip's latest measured position outside the box, so an operator
+    # can watch it come back; tick/t_wall stay those of the first detection.
+    x, y, z = (float(v) for v in np.asarray(ws.ee_pos, dtype=np.float64).reshape(3))
+    ee = (x, y, z)
+    with self._status_lock:
+      first = self._last_breach
+      self._last_breach = BreachRecord(
+        ee_pos=ee, outside_by_m=float(ws.breach_m),
+        tick=self._ticks if first is None else first.tick,
+        t_wall=time.time() if first is None else first.t_wall)
     if not already:
       self._telemetry.emit_event(
         "workspace_breach", tick=self._ticks,
@@ -258,6 +315,11 @@ class ControlLoop(PacedLoop):
         self._telemetry.emit_event("read_degraded", tick=self._ticks, detail=f"{FaultFlags(state.faults)!s} q_age={state.q_age:.4f}")
 
       mode, entered = self._modes.take()
+      if entered and mode is ControlMode.NORMAL:
+        # Back in NORMAL: whatever breach latched the stop no longer holds the
+        # arm. Cleared here, on the control thread, so it cannot race with a
+        # re-breach recorded later in this same tick.
+        self._set_breach(None)
       if entered:
         self._telemetry.emit_event("mode_change", tick=self._ticks, detail=f"{mode.name} q_age={state.q_age:.4f}")
       if stop_trajectory := self._check_stops(mode, entered, trajectory, state):

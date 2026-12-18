@@ -14,6 +14,9 @@
 // one On/Off group per plug, in config order. They are utility switches, so
 // no confirmation modal.
 //
+// The arm panel (ArmStatus) is read-only: the runtime's control mode, fault
+// flags and any workspace breach, from the `arm` block of the Jetson state.
+//
 // Recording is NOT here: it is an action on the live scene, so it lives in the
 // Monitor video panel's header bar (RecordingControls). Embedded in Monitor,
 // this panel is fed the shared state poll via `injectedState`; rendered
@@ -30,6 +33,7 @@ import {
   reauthenticate,
   type ControlAction,
 } from "./api";
+import { ArmStatus } from "./ArmStatus";
 import { config } from "./config";
 import { navigate } from "./nav";
 import { RecordingControls } from "./RecordingControls";
@@ -211,6 +215,8 @@ export function Dashboard({
           State unavailable — showing last known. Retrying…
         </div>
       )}
+
+      <ArmStatus jetson={state?.jetson} />
 
       <SensingStrip vision={state?.vision} audio={state?.audio} history={activityHistory} />
 
