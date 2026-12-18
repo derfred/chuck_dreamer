@@ -264,7 +264,8 @@ class ControlLoop(PacedLoop):
     self._modes.request_estop()
     # Keep the tip's latest measured position outside the box, so an operator
     # can watch it come back; tick/t_wall stay those of the first detection.
-    ee = tuple(float(v) for v in np.asarray(ws.ee_pos, dtype=np.float64).reshape(3))
+    x, y, z = (float(v) for v in np.asarray(ws.ee_pos, dtype=np.float64).reshape(3))
+    ee = (x, y, z)
     with self._status_lock:
       first = self._last_breach
       self._last_breach = BreachRecord(
