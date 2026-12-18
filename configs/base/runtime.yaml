@@ -178,3 +178,13 @@ runtime:
   # Optional MuJoCo viewer (off by default -> headless / test-safe)
   viewer:
     enabled: false
+
+  # Read-only HTTP status endpoint (GET /state, GET /healthz): the Jetson
+  # control-API state shape plus an `arm` block (control mode, fault flags,
+  # latching workspace breach) that the fessel supervisor passes through to the
+  # dashboard. No control routes. Off by default; bind 0.0.0.0 (or the tailnet
+  # address) for the supervisor to reach it from the Pi.
+  status_server:
+    enabled: false
+    host: 127.0.0.1
+    port: 8081
