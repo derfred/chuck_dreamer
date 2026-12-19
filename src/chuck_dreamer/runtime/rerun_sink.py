@@ -26,6 +26,7 @@ the fact without knowing how the run was launched.
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -36,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .modalities import EE, OBJECT_UV, OBJECT_XY
-from .telemetry import TelemetryQueue, TelemetryRecord
+from .telemetry import EVENT_LEVELS, TelemetryQueue, TelemetryRecord
 from .threads import ManagedThread
 
 if TYPE_CHECKING:
@@ -67,14 +68,12 @@ class _ObsSnapshot:
 _VECTOR_MODALITIES = (EE, OBJECT_XY, OBJECT_UV)
 
 
-# Rerun log level per telemetry event, so the viewer's log panel can filter
-# and colour them: a stop is an error, a degraded tick a warning.
-_EVENT_LEVELS = {
-  "estop":            "ERROR",
-  "workspace_breach": "ERROR",
-  "read_degraded":    "WARN",
-  "control_overrun":  "WARN",
-}
+_RERUN_LEVELS = {logging.ERROR: "ERROR", logging.WARNING: "WARN"}
+
+
+def _event_level(event: str) -> str:
+  """Rerun's TextLog level for a telemetry event."""
+  return _RERUN_LEVELS.get(EVENT_LEVELS.get(event, logging.INFO), "INFO")
 
 
 class RerunSink(ManagedThread):
@@ -204,7 +203,7 @@ class RerunSink(ManagedThread):
       self._rec.set_time("step", sequence=int(rec.tick))
     self._rec.set_time("time", duration=float(rec.t_mono) - self._t0)
     if rec.event:
-      self._rec.log("events", rr.TextLog(f"{rec.event}: {rec.detail}", level=_EVENT_LEVELS.get(rec.event, "INFO")))
+      self._rec.log("events", rr.TextLog(f"{rec.event}: {rec.detail}", level=_event_level(rec.event)))
       return
     if rec.kind == "policy":
       self._rec.log("policy/sensor_s", rr.Scalars(float(rec.sensor_s)))

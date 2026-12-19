@@ -9,6 +9,7 @@ a sink thread drains and writes them.
 from __future__ import annotations
 
 import csv
+import logging
 import queue
 import threading
 import time
@@ -21,6 +22,17 @@ from typing import Any
 import numpy as np
 
 from .threads import ManagedThread
+
+logger = logging.getLogger(__name__)
+
+# Severity per event name; unlisted events are INFO. Events at ERROR are also
+# logged when emitted, so the operator sees a stop as it happens.
+EVENT_LEVELS = {
+  "estop":            logging.ERROR,
+  "workspace_breach": logging.ERROR,
+  "read_degraded":    logging.WARNING,
+  "control_overrun":  logging.WARNING,
+}
 
 
 @dataclass
@@ -211,7 +223,13 @@ class TelemetryQueue:
         self._dropped += 1
 
   def emit_event(self, name: str, *, tick: int = -1, detail: str = "") -> None:
-    """Emit a sparse event row stamped with the current wall/mono clocks."""
+    """Emit a sparse event row stamped with the current wall/mono clocks.
+
+    ERROR-level events (see ``EVENT_LEVELS``) are logged too; warnings are
+    not, since they can recur every tick.
+    """
+    if EVENT_LEVELS.get(name, logging.INFO) >= logging.ERROR:
+      logger.error("%s at tick %d: %s", name, tick, detail)
     self.emit(TelemetryRecord(
       t_wall=time.time(), t_mono=time.monotonic(),
       tick=tick, event=name, detail=detail,
@@ -241,9 +259,7 @@ class TelemetryQueue:
 class CsvSink(ManagedThread):
   """Logger thread draining a :class:`TelemetryQueue` to a CSV file.
 
-  CSV has no place for a document, so ``metadata`` (the run setup, ``{key:
-  text}``, as in the Rerun recording) goes to a YAML file next to it:
-  ``telemetry.csv`` -> ``telemetry.metadata.yaml``.
+  ``metadata`` goes to a YAML file beside it (``x.csv`` -> ``x.metadata.yaml``).
   """
 
   def __init__(
@@ -272,7 +288,6 @@ class CsvSink(ManagedThread):
     if self._metadata:
       from omegaconf import OmegaConf
 
-      # Before any row, so a run cut short still says how it was set up.
       self.metadata_path.write_text(OmegaConf.to_yaml(OmegaConf.create(self._metadata)))
 
   def _run(self) -> None:

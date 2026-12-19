@@ -16,23 +16,15 @@ the Cartesian half:
   motion's direction is preserved -- clamping per-axis would bend the path
   sideways along the wall, which is a different (and surprising) motion than
   the policy asked for;
-* an **inset** (``workspace_inset_m``): the taper aims that far *inside* each
-  wall rather than at it. A tip that converges onto the wall itself sits on a
-  knife edge: one encoder count (~0.5 mm at the tip) or a little servo lag
-  reads as outside;
-* a **breach check**: if the *measured* tip is outside the envelope by more
-  than ``workspace_breach_tol_m`` it is already violated -- nothing the
-  limiter does to the next command can undo that -- so it is reported as a
-  breach and the loop latches an e-stop that only an explicit ``release()``
-  clears. Within the tolerance the tip is treated as *on* the wall: it may
-  slide along it or retreat, never move further out;
-* an optional **home funnel** (``workspace_funnel_m``): a corridor from the
-  box to a small cube around the tip at the arm's home (rest) pose. A box set
-  *in front of* a folded rest pose does not contain it, and with the box alone
-  the arm could neither leave home (it would breach on the first tick) nor
-  return to it (the limiter stops it at the wall). The corridor enters the box
-  through *one* face and lies entirely outside it, so it never opens space
-  under, over or beside the box itself.
+* an **inset** (``workspace_inset_m``): the taper stops that far inside each
+  wall, so encoder noise and servo lag at rest do not read as outside;
+* a **breach check**: a *measured* tip more than ``workspace_breach_tol_m``
+  outside latches an e-stop that only ``release()`` clears. Within the
+  tolerance the tip counts as on the wall: it may slide or retreat, not go
+  further out;
+* an optional **home funnel** (``workspace_funnel_m``): a corridor through one
+  box face to a cube around the tip at the rest pose, for a rest pose outside
+  the box. It lies entirely outside the box.
 
 Only the outward component of a step is limited. A command that moves *away*
 from a near wall is never slowed, so the arm can always retreat from (and be
@@ -195,12 +187,8 @@ def outside_faces(box: WorkspaceBox, p: np.ndarray) -> dict[str, float]:
 def choose_funnel_face(box: WorkspaceBox, home: np.ndarray, face: str | None = None) -> str | None:
   """The box face the funnel corridor enters through, or ``None`` if home is inside.
 
-  ``face`` names it explicitly; it must be a face home lies beyond. Otherwise:
-  of the faces home lies beyond, the floor (``z-``) is passed over whenever
-  there is another -- the floor is the table, and a corridor through it opens
-  exactly the space the box exists to close -- and the rest are ranked by how
-  far beyond them home is, farthest first: that is the direction the arm
-  mostly has to travel to get home.
+  An explicit ``face`` must be one home lies beyond. Otherwise the face home
+  is farthest beyond, skipping the floor (``z-``, the table) if there is another.
   """
   beyond = outside_faces(box, home)
   if not beyond:
@@ -232,28 +220,12 @@ def _hull(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 class WorkspaceFunnel:
   """The box plus a corridor down to the tip's home (rest) position.
 
-  The corridor is the convex hull of one box face and a cube of half-width
-  ``radius_m`` around ``home`` (the tip at the home pose), cut off at that
-  face's plane: it lies entirely on the outside of the face, so it adds the
-  space between the box and home and nothing else. The envelope is the union
-  of the two convex pieces, joined at the face. That face is an *open* wall
-  of both pieces: the tip passes through it without slowing down.
-
-  An earlier version used the convex hull of the box and the cube. With home
-  below the floor and behind the box -- a folded rest pose on a table -- that
-  hull's floor is a plane slanting from under home up to the box's far edge,
-  and the space under most of the box became legal.
-
-  The cube (rather than the bare point) is what lets the arm actually *sit*
-  at home: the measured rest pose never reproduces the configured one
-  exactly, and a region that ends in a point would put every real start a
-  hair outside it -- an immediate breach. It also gives the corridor some
-  width for the arc a joint-space move to or from home traces, which is not
-  the straight line between the two.
-
-  ``face`` picks the face the corridor enters through (see
-  :func:`choose_funnel_face`). With home inside the box there is no corridor
-  and the envelope is the box.
+  The corridor is the convex hull of one box face (see
+  :func:`choose_funnel_face`) and a cube of half-width ``radius_m`` around
+  ``home``, cut at the face's plane, so it adds only space outside the box.
+  The face is an *open* wall of both pieces: the tip crosses it at speed. The
+  cube absorbs the gap between the measured and configured rest pose and the
+  arc of a joint-space move. With home inside the box the envelope is the box.
   """
 
   box:      WorkspaceBox
@@ -370,10 +342,8 @@ class WorkspaceLimiter:
   The envelope is a :class:`WorkspaceBox` or, with a home funnel, a
   :class:`WorkspaceFunnel`; the limiter only sees its convex pieces.
 
-  ``inset_m`` is where the taper aims: that far inside each (closed) wall.
-  ``breach_tol_m`` is how far outside the measured tip may be before it is a
-  breach; up to there it counts as on the wall. Both default to 0 (aim at the
-  wall, latch on any excursion); the runtime config sets them.
+  ``inset_m``: the taper stops that far inside each closed wall.
+  ``breach_tol_m``: how far outside the measured tip may be before it is a breach.
 
   One instance per control loop; ``limit`` is called on the control thread
   every tick and must stay cheap (it is two Pinocchio calls plus arithmetic).
@@ -474,9 +444,7 @@ class WorkspaceLimiter:
     if not np.any(step):
       return q_cmd, WorkspaceLimit(scale=1.0, breach_m=breach_m, ee_pos=p, tol_m=self._tol)
 
-    # Cartesian displacement this step would produce, to first order. The tip
-    # may be in more than one piece (where they join); any piece it is in may
-    # carry the step, so the most permissive one wins.
+    # First-order Cartesian step. Where pieces join, the most permissive wins.
     dp     = self._tracker.jacobian(q_meas) @ self._positioning(step)
     pieces = [pc for pc in self._region.pieces if pc.outside_by(p) <= self._tol]
     scale  = max(self._scale_for(pc, p, dp) for pc in pieces)
@@ -489,20 +457,12 @@ class WorkspaceLimiter:
     return min(pc.excess(p, self._inset) for pc in self._region.pieces)
 
   def _pulled_in(self, q: np.ndarray, iters: int = 3) -> np.ndarray:
-    """``q``, moved back onto the inset envelope if its tip lies past it.
+    """``q``, moved inward onto the inset envelope if its tip lies past it.
 
-    Only a command whose tip is in the band between the inset line and the
-    wall (or within the breach tolerance beyond it) is touched, and only
-    *inward*, by at most ``inset + tolerance``. Without this, holding there
-    means commanding the measured pose, and a measurement that sits outside
-    the command -- gravity sag, servo lag, an encoder count -- ratchets the
-    arm outward by that much every tick until it breaches. Commanding the
-    inset line instead is a fixed point: the arm settles that far inside the
-    wall plus its sag, and stays.
-
-    A least-squares joint correction along the most-violated wall's normal,
-    checked against real FK; ``q`` unchanged if that does not improve it (a
-    singular pose, say).
+    Holding at the measured pose would let sag or encoder noise ratchet the
+    arm outward tick by tick; commanding the inset line is a fixed point.
+    A pseudo-inverse step along the most-violated wall's normal, kept only if
+    real FK confirms it helps.
     """
     best   = q
     e_best = self._excess(self.ee_pos(q))
@@ -530,17 +490,12 @@ class WorkspaceLimiter:
 
     :meth:`_scale_for` works off the Jacobian, which is exact only in the
     limit: over a large joint step the tip's true path curves away from the
-    linear prediction and can end up outside an envelope the first-order
-    estimate said it would stay inside. And an open wall between two pieces
-    is not ramped at all, so a step across it is only checked here.
+    linear prediction and can end up outside the envelope. Steps across open
+    walls are only checked here.
 
-    Acceptable means: inside the inset envelope, or -- for a tip already in
-    the band between the inset and the wall, or within the breach tolerance
-    beyond it -- no further out than it is now, so it can slide along the
-    wall or retreat but never creep outward. The scaled endpoint is checked
-    against real FK and halved until it holds. The loop terminates: ``scale =
-    0`` is the measured pose, which meets the condition by definition, so the
-    worst case is a hold.
+    Acceptable: inside the inset envelope, or no further out than the tip is
+    now. Halved until it holds; ``scale = 0`` always does, so the worst case
+    is a hold.
     """
     bound = max(excess_now, 0.0) + 1e-12
     for _ in range(self._verify_iters):
@@ -624,14 +579,8 @@ def build_workspace_limiter(
   ``table_to_arm`` first, and how that transform reaches the runtime is not
   settled; convert the bounds yourself for now.
 
-  ``control_loop.safety.workspace_funnel_m`` (metres, default off) adds a
-  :class:`WorkspaceFunnel` corridor down to the tip at ``home_qpos``, so an
-  arm that rests outside the box can still leave and return to its rest pose.
-  The value is the half-width of the cube kept around the home tip;
-  ``workspace_funnel_face`` (default: chosen, never the floor if avoidable)
-  names the box face the corridor enters through. ``workspace_inset_m`` and
-  ``workspace_breach_tol_m`` set where the taper stops and how far outside is
-  a breach.
+  ``workspace_funnel_m`` / ``workspace_funnel_face`` add a
+  :class:`WorkspaceFunnel` to the tip at ``home_qpos``.
   """
   ws = OmegaConf.select(cfg, "control_loop.safety.workspace")
   if ws is None:

@@ -140,7 +140,7 @@ def test_the_harness_writes_the_trace_next_to_the_episode(tmp_path):
   # Both files say how the run was set up.
   for path in (episode, sim):
     entities = {str(c.entity_path) for c in RrdReader(path).stream()}
-    assert {"/metadata/config", "/metadata/runtime_config", "/metadata/command"} <= entities, path
+    assert {"/metadata/config", "/metadata/command"} <= entities, path
 
 
 def test_the_trace_can_be_turned_off(tmp_path):

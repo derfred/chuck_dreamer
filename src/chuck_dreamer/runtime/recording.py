@@ -115,12 +115,8 @@ class EpisodeOutput:
   at zero on the recording's ``time`` timeline; it is known once the sink has
   started, so it is ``None`` in :meth:`EpisodeAware.on_episode_start`.
 
-  ``metadata`` is how the run was set up (the composed config, the command
-  line, ...; see ``harness.recording_metadata``), as ``{key: text}``. Every
-  file of the episode should carry it, so any one of them is enough to tell
-  what produced it: the sink writes it into the recording, and an
-  :class:`EpisodeAware` component that writes a file of its own writes it
-  there too.
+  ``metadata`` is the run setup (``harness.recording_metadata``); every file
+  the episode writes should carry it.
   """
 
   enabled: bool

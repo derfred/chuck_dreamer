@@ -328,7 +328,7 @@ def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
   backend.start()
   loop    = ControlLoop(_loop_cfg(), backend, ControlChannel(), telem, workspace=_limiter())
   try:
-    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.control_loop"):
+    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.telemetry"):
       st = ControlState(now=time.monotonic(), q=_q(0.5, 0.5, 1.4), q_age=0.0, faults=FaultFlags.NONE)
       for _ in range(3):   # the breach persists: it must not re-announce every tick
         loop._safety_limit(st, _q(0.5, 0.5, 1.5), np.zeros(_N), np.zeros(_N))
@@ -336,9 +336,10 @@ def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
     backend.stop()
 
   assert loop.mode is ControlMode.ESTOP
-  logged = [r for r in caplog.records if "E-STOP" in r.message]
-  assert len(logged) == 1
-  assert "workspace breach" in logged[0].message and "outside_by=0.4000m" in logged[0].message
+  logged = [r.message for r in caplog.records]
+  assert len(logged) == 2
+  assert logged[0].startswith("workspace_breach") and "outside_by=0.4000m" in logged[0]
+  assert logged[1].startswith("estop") and "workspace breach" in logged[1]
   events = [r.event for r in telem.drain() if r.event]
   assert events.count("workspace_breach") == 1
   assert events.count("estop") == 1

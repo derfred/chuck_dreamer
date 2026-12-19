@@ -439,28 +439,17 @@ def _to_yaml(node) -> str:
   try:
     return OmegaConf.to_yaml(node, resolve=True)
   except Exception:                                      # noqa: BLE001
-    # An interpolation that only resolves later (or never) must not cost
-    # the recording; the unresolved form is still far better than nothing.
+    # An interpolation that does not resolve yet must not cost the recording.
     return OmegaConf.to_yaml(node)
 
 
 def recording_metadata(cfg: DictConfig) -> dict[str, str]:
-  """What a recording should carry about how its run was set up.
+  """How the run was set up, as ``{key: text}``; every file an episode writes carries it.
 
-  Every file an episode writes carries this (see ``EpisodeOutput.metadata``).
-  ``config`` is the whole composed config the run was started with;
-  ``runtime_config`` repeats its ``runtime`` block -- what the run actually
-  used: the backend and its params, joint limits, workspace box and funnel,
-  policy, leader -- on its own, for quick reading. The command line and the
-  seed are there because overrides and a random seed are invisible once the
-  run is over. Defaults, ``-c`` files and ``-o`` overrides have all been merged
-  in by then, so this is the single source of truth.
+  ``config`` is the fully merged config (defaults, groups, ``-c``, ``-o``).
+  The command line and seed are kept because they are invisible afterwards.
   """
-  meta = {
-    "config":         _to_yaml(cfg),
-    "runtime_config": _to_yaml(cfg.runtime),
-    "command":        shlex.join(sys.argv),
-  }
+  meta = {"config": _to_yaml(cfg), "command": shlex.join(sys.argv)}
   if cfg.get("composition") is not None:
     meta["composition"] = OmegaConf.to_yaml(cfg.composition)
   if cfg.get("seed") is not None:

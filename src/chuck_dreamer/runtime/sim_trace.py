@@ -144,9 +144,8 @@ def write_trace_rrd(
   """Write ``trace`` to ``path`` as a Rerun recording; returns the path.
 
   ``t0`` is the monotonic instant that is zero on the ``time`` timeline; pass
-  the episode sink's epoch so both files line up. ``metadata`` (the episode's
-  run setup, ``{key: text}``) goes in as static ``metadata/<key>`` text
-  documents, as in the episode recording.
+  the episode sink's epoch so both files line up. ``metadata`` is logged as
+  static ``metadata/<key>`` text documents.
   """
   import rerun as rr
 

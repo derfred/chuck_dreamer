@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import time
 
 import pytest
@@ -58,6 +59,16 @@ def test_event_rows_recorded(tmp_path):
   assert rows[0]["detail"] == "stall"
   # Per-joint columns are blank for event rows.
   assert rows[0]["q_cmd_0"] == ""
+
+
+def test_only_error_level_events_are_logged_when_emitted(caplog):
+  q = TelemetryQueue()
+  with caplog.at_level(logging.DEBUG, logger="chuck_dreamer.runtime.telemetry"):
+    q.emit_event("estop", tick=7, detail="operator")
+    q.emit_event("control_overrun", tick=8, detail="late")
+    q.emit_event("mode_change", tick=9, detail="BRAKED")
+  assert [(r.levelno, r.message) for r in caplog.records] == [(logging.ERROR, "estop at tick 7: operator")]
+  assert len(q.drain()) == 3
 
 
 def test_emit_never_blocks_and_counts_drops():

@@ -236,14 +236,14 @@ def test_a_record_without_a_tip_logs_no_tip_entities(fake_rerun):
 
 def test_metadata_is_logged_once_as_static_text_documents(fake_rerun):
   sink = RerunSink("unused", TelemetryQueue(), n_joints=1,
-                   metadata={"runtime_config": "a: 1\n", "command": "main.py run"})
+                   metadata={"config": "a: 1\n", "command": "main.py run"})
   sink.start("ep")
   sink.stop()
 
   rec = fake_rerun.rec
-  assert [a.value for a in rec.logged("metadata/runtime_config")] == ["a: 1\n"]
+  assert [a.value for a in rec.logged("metadata/config")] == ["a: 1\n"]
   assert [a.value for a in rec.logged("metadata/command")] == ["main.py run"]
-  assert {"metadata/runtime_config", "metadata/command"} <= rec.static_paths
+  assert {"metadata/config", "metadata/command"} <= rec.static_paths
 
 
 def test_no_metadata_logs_nothing_under_metadata(fake_rerun):
