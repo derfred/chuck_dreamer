@@ -79,13 +79,14 @@ class ConvexPiece:
 
   A:    np.ndarray                 # (n, 3)
   b:    np.ndarray                 # (n,)
-  open: np.ndarray = field(default=None)  # type: ignore[assignment]  # (n,) bool
+  open: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))  # (n,) bool; empty: all closed
 
   def __post_init__(self) -> None:
     A = np.asarray(self.A, dtype=np.float64).reshape(-1, 3)
     object.__setattr__(self, "A", A)
     object.__setattr__(self, "b", np.asarray(self.b, dtype=np.float64).reshape(len(A)))
-    op = np.zeros(len(A), dtype=bool) if self.open is None else np.asarray(self.open, dtype=bool).reshape(len(A))
+    op = np.asarray(self.open, dtype=bool).reshape(-1)
+    op = np.zeros(len(A), dtype=bool) if op.size == 0 else op.reshape(len(A))
     object.__setattr__(self, "open", op)
 
   def outside_by(self, p: np.ndarray) -> float:
@@ -259,6 +260,7 @@ class WorkspaceFunnel:
   home:     np.ndarray   # (3,) tip at the home pose, arm frame, metres
   radius_m: float
   face:     str | None = None
+  _pieces:  tuple[ConvexPiece, ...] = field(init=False, repr=False, compare=False, default=())
 
   def __post_init__(self) -> None:
     if not self.radius_m > 0.0:
@@ -296,7 +298,7 @@ class WorkspaceFunnel:
 
   @property
   def pieces(self) -> tuple[ConvexPiece, ...]:
-    return self._pieces  # type: ignore[attr-defined]
+    return self._pieces
 
   def contains(self, p: np.ndarray, *, tol: float = 0.0) -> bool:
     """Whether ``p`` (arm frame, metres) is inside, allowing ``tol`` slop."""
@@ -342,7 +344,6 @@ class EeTracker:
     padded          = np.zeros(N_POSITIONING_JOINTS, dtype=np.float64)
     padded[:q.size] = q
     return padded
-
 
 
 @dataclass(frozen=True)

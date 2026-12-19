@@ -270,10 +270,10 @@ class CsvSink(ManagedThread):
   def _on_start(self) -> None:
     self._path.parent.mkdir(parents=True, exist_ok=True)
     if self._metadata:
-      import yaml
+      from omegaconf import OmegaConf
 
       # Before any row, so a run cut short still says how it was set up.
-      self.metadata_path.write_text(yaml.safe_dump(self._metadata, sort_keys=False, allow_unicode=True))
+      self.metadata_path.write_text(OmegaConf.to_yaml(OmegaConf.create(self._metadata)))
 
   def _run(self) -> None:
     fieldnames = record_fieldnames(self._n_joints)
