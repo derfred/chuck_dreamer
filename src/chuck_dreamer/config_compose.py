@@ -630,6 +630,13 @@ def _validate(cfg: DictConfig) -> None:
   v = get(f"{s}.workspace_funnel_m")
   if v is not None and not (_is_number(v) and v > 0):
     problems.append(f"{s}.workspace_funnel_m must be null or a positive number; got {v!r}")
+  v = get(f"{s}.workspace_funnel_face")
+  if v is not None and v not in ("x-", "x+", "y-", "y+", "z-", "z+"):
+    problems.append(f"{s}.workspace_funnel_face must be null or one of x- x+ y- y+ z- z+; got {v!r}")
+  for key in ("workspace_inset_m", "workspace_breach_tol_m"):
+    v = get(f"{s}.{key}")
+    if not (_is_number(v) and v >= 0):
+      problems.append(f"{s}.{key} must be a number >= 0; got {v!r}")
   v = get(f"{s}.allow_no_workspace")
   if not isinstance(v, bool):
     problems.append(f"{s}.allow_no_workspace must be true or false; got {v!r}")

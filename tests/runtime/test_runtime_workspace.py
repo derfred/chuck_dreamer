@@ -15,6 +15,7 @@ the real Pinocchio model are marked, and skip when the URDF is absent.
 
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
@@ -321,6 +322,28 @@ def test_the_loop_estops_when_the_measured_tip_is_outside_the_box():
     backend.stop()
 
 
+def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
+  telem   = TelemetryQueue()
+  backend = FakeBackend(_N, lower=np.full(_N, -2.0), upper=np.full(_N, 2.0), q_init=_q(0.5, 0.5, 0.5))
+  backend.start()
+  loop    = ControlLoop(_loop_cfg(), backend, ControlChannel(), telem, workspace=_limiter())
+  try:
+    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.control_loop"):
+      st = ControlState(now=time.monotonic(), q=_q(0.5, 0.5, 1.4), q_age=0.0, faults=FaultFlags.NONE)
+      for _ in range(3):   # the breach persists: it must not re-announce every tick
+        loop._safety_limit(st, _q(0.5, 0.5, 1.5), np.zeros(_N), np.zeros(_N))
+  finally:
+    backend.stop()
+
+  assert loop.mode is ControlMode.ESTOP
+  logged = [r for r in caplog.records if "E-STOP" in r.message]
+  assert len(logged) == 1
+  assert "workspace breach" in logged[0].message and "outside_by=0.4000m" in logged[0].message
+  events = [r.event for r in telem.drain() if r.event]
+  assert events.count("workspace_breach") == 1
+  assert events.count("estop") == 1
+
+
 def test_a_breach_aborts_the_write_on_the_tick_it_is_detected():
   """A breached tick writes nothing at all, and says why.
 
@@ -559,4 +582,192 @@ def test_real_fk_folded_rest_pose_reaches_a_box_in_front_through_the_funnel():
     q = _drive(lim, rest, goal, step=0.01, ticks=600)
     np.testing.assert_allclose(q, goal, atol=1e-6)
     q = _drive(lim, q, rest, step=0.01, ticks=600)
+    np.testing.assert_allclose(q, rest, atol=1e-6)
+
+
+# -- the funnel is a corridor, not a hull --------------------------------------
+#
+# The bench of 2026-12-19: a box in front of the arm, the folded rest pose's
+# tip behind it *and* below its floor. The old convex-hull funnel turned the
+# box's floor into a plane slanting from under home up to the far edge, and
+# teleop reached the table under most of the box.
+
+_BENCH_BOX  = WorkspaceBox.from_corners([0.173, -0.243, 0.046], [0.429, 0.174, 0.451])
+_BENCH_HOME = np.array([0.1367, 0.0097, -0.0144])
+
+
+def _bench_funnel(**kw):
+  return WorkspaceFunnel(_BENCH_BOX, home=_BENCH_HOME, radius_m=0.03, **kw)
+
+
+def test_the_bench_funnel_enters_through_the_back_face_not_the_floor():
+  # Home is beyond both x- (3.6 cm) and z- (6.0 cm); the floor is never chosen
+  # while there is another face.
+  assert _bench_funnel().face == "x-"
+
+
+@pytest.mark.parametrize("tip", [
+  [0.227, -0.0109, -0.0006],    # the teleop run's table contact (was 0.0 mm outside the hull)
+  [0.221, 0.1521, 0.0308],      # the walls run's breach point
+  [0.25, 0.0, 0.02],
+  [0.30, 0.0, 0.0],
+])
+def test_the_floor_under_the_box_stays_closed(tip):
+  f = _bench_funnel()
+  assert not f.contains(np.array(tip))
+  assert f.outside_by(np.array(tip)) == pytest.approx(_BENCH_BOX.outside_by(np.array(tip)))
+
+
+def test_nothing_under_over_or_beside_the_box_is_opened():
+  f   = _bench_funnel()
+  rng = np.random.default_rng(0)
+  pts = rng.uniform([-0.1, -0.5, -0.2], [0.7, 0.5, 0.7], size=(20000, 3))
+  # Every point the funnel adds lies behind the x- face, i.e. between the box and home.
+  added = [p for p in pts if f.contains(p) and not _BENCH_BOX.contains(p)]
+  assert added, "the corridor should add some space"
+  assert max(p[0] for p in added) <= _BENCH_BOX.lower[0] + 1e-9
+
+
+def test_the_bench_funnel_holds_home_and_the_corridor():
+  f = _bench_funnel()
+  assert f.contains(_BENCH_HOME)
+  assert f.contains(_BENCH_HOME + np.array([0.02, -0.02, 0.02]))      # the cube's slop
+  mid = 0.5 * (_BENCH_HOME + np.array([0.173, 0.0, 0.2]))
+  assert f.contains(mid)
+  assert f.contains(np.array([0.30, 0.0, 0.20]))                      # the box itself
+
+
+def test_the_arm_passes_from_home_into_the_box_and_back_without_stalling():
+  lim  = _limiter(box=_bench_funnel(), margin_m=0.05, inset_m=0.002, breach_tol_m=0.003)
+  home = _q(*_BENCH_HOME)
+  goal = _q(0.25, 0.0, 0.35)          # the straight line to it crosses the x- face
+  q    = _drive(lim, home, goal, step=0.005, ticks=200)
+  np.testing.assert_allclose(q, goal, atol=1e-9)
+  q    = _drive(lim, q, home, step=0.005, ticks=200)
+  np.testing.assert_allclose(q, home, atol=1e-9)
+
+
+def test_the_funnel_face_can_be_named_and_is_checked():
+  assert _bench_funnel(face="z-").face == "z-"
+  with pytest.raises(ValueError, match="not beyond that face"):
+    _bench_funnel(face="x+")
+  with pytest.raises(ValueError, match="must be one of"):
+    _bench_funnel(face="front")
+
+
+def test_a_home_inside_the_box_needs_no_corridor():
+  f = WorkspaceFunnel(_BENCH_BOX, home=np.array([0.3, 0.0, 0.2]), radius_m=0.03)
+  assert f.face is None
+  assert len(f.pieces) == 1
+  assert not f.contains(np.array([0.3, 0.0, 0.0]))
+
+
+def test_the_funnel_face_comes_from_config():
+  cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_funnel_m=0.05, workspace_funnel_face="z-")
+  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()), home_qpos=_q(-0.5, 0.5, -0.5))
+  assert lim.region.face == "z-"
+
+
+# -- inset and breach tolerance -----------------------------------------------
+#
+# The limiter used to converge on the wall itself, and the breach check had no
+# tolerance: one encoder count past it (0.0-0.6 mm on 2026-12-19) latched the
+# e-stop while the operator was simply holding against the wall.
+
+
+def test_the_taper_brings_the_tip_to_rest_at_the_inset_not_the_wall():
+  lim = _limiter(margin_m=0.1, inset_m=0.002)
+  q   = _drive(lim, _q(0.5, 0.5, 0.5), _q(0.5, 0.5, 1.5), step=0.01, ticks=2000)
+  z   = lim.ee_pos(q)[2]
+  assert z <= 1.0 - 0.002 + 1e-9
+  assert z > 1.0 - 0.003               # and it does get there
+
+
+def test_a_tip_within_the_tolerance_outside_is_not_a_breach():
+  lim = _limiter(margin_m=0.1, inset_m=0.002, breach_tol_m=0.003)
+  out, info = lim.limit(_q(0.5, 0.5, 1.001), _q(0.5, 0.5, 1.001))
+  assert info.breach_m == pytest.approx(0.001)
+  assert not info.breached
+
+
+def test_a_tip_beyond_the_tolerance_is_a_breach():
+  lim = _limiter(margin_m=0.1, inset_m=0.002, breach_tol_m=0.003)
+  meas = _q(0.5, 0.5, 1.004)
+  out, info = lim.limit(meas, _q(0.5, 0.5, 0.9))
+  assert info.breached
+  np.testing.assert_allclose(out, meas)
+
+
+def test_on_the_wall_the_tip_may_retreat_or_slide_but_not_go_further_out():
+  lim  = _limiter(margin_m=0.1, inset_m=0.002, breach_tol_m=0.003)
+  meas = _q(0.5, 0.5, 1.001)           # 1 mm past the wall, inside the tolerance
+
+  # Pushing further out: the command goes back to the inset line, not past it.
+  out, _ = lim.limit(meas, _q(0.5, 0.5, 1.01))
+  assert lim.ee_pos(out)[2] == pytest.approx(0.998, abs=1e-5)
+  # Retreating is free.
+  out, info = lim.limit(meas, _q(0.5, 0.5, 0.95))
+  assert info.scale == 1.0
+  np.testing.assert_allclose(lim.ee_pos(out), [0.5, 0.5, 0.95])
+  # Sliding along the wall too, at the inset line.
+  out, info = lim.limit(meas, _q(0.6, 0.5, 1.001))
+  assert info.scale == 1.0
+  np.testing.assert_allclose(lim.ee_pos(out), [0.6, 0.5, 0.998], atol=1e-5)
+
+
+def test_sag_past_the_command_does_not_ratchet_the_arm_through_the_wall():
+  # The arm settles 1 mm beyond whatever it is told (gravity toward the
+  # wall). Holding by re-commanding the measurement walked it out by 1 mm a
+  # tick; commanding the inset line is a fixed point.
+  lim = _limiter(margin_m=0.05, inset_m=0.002, breach_tol_m=0.003)
+  sag = _q(0.0, 0.0, 0.001)
+  cmd = _q(0.5, 0.5, 0.9)
+  for _ in range(2000):
+    meas      = cmd + sag
+    cmd, info = lim.limit(meas, meas + _q(0.0, 0.0, 0.01))   # operator keeps pushing
+    assert not info.breached
+  assert lim.ee_pos(cmd + sag)[2] == pytest.approx(0.999, abs=1e-4)
+
+
+def test_holding_against_a_wall_with_encoder_noise_never_latches():
+  # Measured pose = last command + up to an encoder count of noise, while the
+  # source keeps pushing outward: the situation of the floor teleop run.
+  lim = _limiter(margin_m=0.05, inset_m=0.002, breach_tol_m=0.003)
+  rng = np.random.default_rng(1)
+  q   = _q(0.5, 0.5, 0.9)
+  for _ in range(3000):
+    meas    = q + np.r_[rng.uniform(-0.0005, 0.0005, 3), np.zeros(3)]
+    q, info = lim.limit(meas, meas + _q(0.0, 0.0, 0.01))
+    assert not info.breached
+  assert lim.ee_pos(q)[2] < 1.0
+
+
+def test_inset_and_tolerance_come_from_config():
+  cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_inset_m=0.004, workspace_breach_tol_m=0.006)
+  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()))
+  assert (lim.inset_m, lim.breach_tol_m) == (0.004, 0.006)
+
+
+@pytest.mark.skipif(not FK_MODEL_PATH.exists(), reason="SO-101 URDF not present")
+def test_real_fk_bench_rest_pose_reaches_the_box_through_the_back_face():
+  # The 2026-12-19 rig: joint-space moves from its folded rest pose into the
+  # box and back. The rest->goal arc crosses x = 0.17 a few cm above the base
+  # origin, so it needs a floor near z = 0 (where the table actually is); the
+  # 0.046 floor probed off the base plate stops it at the face's lower edge.
+  from chuck_dreamer.common.fk import FK
+
+  ee   = EeTracker(FK(FK_MODEL_PATH))
+  rest = np.array([-0.083, -1.801, 1.7, 1.303, -0.196, -0.171])
+  box  = WorkspaceBox.from_corners([0.173, -0.243, 0.0], [0.429, 0.174, 0.451])
+  f    = WorkspaceFunnel(box, home=ee(rest), radius_m=0.03)
+  assert f.face == "x-"
+  lim  = WorkspaceLimiter(ee, f, margin_m=0.05, inset_m=0.002, breach_tol_m=0.003)
+  for goal in ([0.13, 0.371, -0.184, 0.257, -0.329, -0.174],
+               [0.618, -0.144, 0.615, 0.259, -0.329, -0.174],
+               [0.044, -0.149, 0.876, 0.258, -0.329, -0.174]):
+    goal = np.array(goal)
+    assert box.contains(ee(goal))
+    q = _drive(lim, rest, goal, step=0.01, ticks=1500)
+    np.testing.assert_allclose(q, goal, atol=1e-6)
+    q = _drive(lim, q, rest, step=0.01, ticks=1500)
     np.testing.assert_allclose(q, rest, atol=1e-6)

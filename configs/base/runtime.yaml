@@ -56,15 +56,35 @@ runtime:
       # wall. Wider = gentler approach; must be positive.
       workspace_margin_m: 0.05
       #
+      # Inset (m). The slowdown ramp brings the tip to rest this far inside
+      # each wall rather than on it, so encoder quantisation (~0.5 mm at the
+      # tip) and servo lag do not read as being outside.
+      workspace_inset_m: 0.002
+      #
+      # Breach tolerance (m). The measured tip may be this far outside the
+      # envelope before it counts as a breach and latches the e-stop; up to
+      # there it is treated as on the wall (it may slide along it or retreat).
+      # Keep it above the inset's worth of noise and below a real excursion.
+      workspace_breach_tol_m: 0.003
+      #
       # Home funnel (m, null = off). The box must contain the tip at the
       # backend's home_qpos, or the runtime refuses to start. When the rest
       # pose sits outside the box (e.g. folded "rabbit" pose behind a box set
-      # in front of the arm), this widens the envelope to the convex hull of
-      # the box and a cube of this half-width around the home tip: a funnel
-      # the arm can leave home and come back through. The half-width absorbs
-      # the gap between the measured and the configured rest pose and the arc
-      # a joint-space move traces; 0.02-0.05 is a reasonable range.
+      # in front of the arm), this adds a corridor from one face of the box to
+      # a cube of this half-width around the home tip: a funnel the arm can
+      # leave home and come back through. The corridor lies entirely outside
+      # the box, so the box's own walls stay where they are. The half-width
+      # absorbs the gap between the measured and the configured rest pose and
+      # the arc a joint-space move traces; 0.02-0.05 is a reasonable range.
       workspace_funnel_m: null
+      #
+      # The box face the funnel enters through: x- x+ y- y+ z- z+, or null to
+      # choose -- of the faces the home tip lies beyond, the one it is farthest
+      # beyond, never the floor (z-) when there is another. The startup log
+      # says which face was used. Set it when home is beyond two faces and the
+      # choice matters, e.g. x- for a rest pose behind the box and below its
+      # floor.
+      workspace_funnel_face: null
       #
       # A physical arm (FeetechBackend) refuses to start without a workspace
       # box unless this is true. Set it only for a deliberate unboxed run.
