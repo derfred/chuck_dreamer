@@ -200,3 +200,24 @@ def test_policy_row_records_joint_space_goal_only():
   cart = TelemetryRecord(t_wall=0.0, t_mono=0.0, tick=0)
   cart.update_policy(action=Action(None, arm_pos=[0.2, 0.0, 0.1]), dt=0.1)
   assert cart.action_q is None
+
+
+def test_csv_sink_writes_the_run_metadata_next_to_the_csv(tmp_path):
+  import yaml
+
+  q    = TelemetryQueue()
+  sink = CsvSink(tmp_path / "telemetry.csv", q, n_joints=1,
+                 metadata={"config": "runtime:\n  a: 1\n", "command": "main.py run"})
+  sink.start()
+  sink.stop()
+
+  assert sink.metadata_path == tmp_path / "telemetry.metadata.yaml"
+  assert yaml.safe_load(sink.metadata_path.read_text()) == {
+    "config": "runtime:\n  a: 1\n", "command": "main.py run"}
+
+
+def test_csv_sink_without_metadata_writes_no_sidecar(tmp_path):
+  sink = CsvSink(tmp_path / "telemetry.csv", TelemetryQueue(), n_joints=1)
+  sink.start()
+  sink.stop()
+  assert not sink.metadata_path.exists()

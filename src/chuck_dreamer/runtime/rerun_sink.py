@@ -67,6 +67,16 @@ class _ObsSnapshot:
 _VECTOR_MODALITIES = (EE, OBJECT_XY, OBJECT_UV)
 
 
+# Rerun log level per telemetry event, so the viewer's log panel can filter
+# and colour them: a stop is an error, a degraded tick a warning.
+_EVENT_LEVELS = {
+  "estop":            "ERROR",
+  "workspace_breach": "ERROR",
+  "read_degraded":    "WARN",
+  "control_overrun":  "WARN",
+}
+
+
 class RerunSink(ManagedThread):
   """Logger thread draining control telemetry + policy observations to one .rrd."""
 
@@ -194,7 +204,7 @@ class RerunSink(ManagedThread):
       self._rec.set_time("step", sequence=int(rec.tick))
     self._rec.set_time("time", duration=float(rec.t_mono) - self._t0)
     if rec.event:
-      self._rec.log("events", rr.TextLog(f"{rec.event}: {rec.detail}"))
+      self._rec.log("events", rr.TextLog(f"{rec.event}: {rec.detail}", level=_EVENT_LEVELS.get(rec.event, "INFO")))
       return
     if rec.kind == "policy":
       self._rec.log("policy/sensor_s", rr.Scalars(float(rec.sensor_s)))

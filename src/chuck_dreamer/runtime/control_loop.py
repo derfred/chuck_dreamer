@@ -104,14 +104,31 @@ class ControlLoop(PacedLoop):
     """What the loop is currently doing."""
     return self._modes.mode
 
-  def request_estop(self, timeout: float | None = 1.0) -> bool:
+  def request_estop(self, timeout: float | None = 1.0, *, reason: str = "requested") -> bool:
     """Latch an immediate freeze; block until the loop has stopped commanding.
 
-    Returns whether the loop acknowledged within ``timeout``. A ``False`` return
+    ``reason`` is what the log and the recording say triggered it. Returns
+    whether the loop acknowledged within ``timeout``. A ``False`` return
     means the control thread is not running or is wedged
     """
-    self._modes.request_estop()
+    self._latch_estop(reason)
     return self._await(ControlMode.ESTOP, timeout)
+
+  def _latch_estop(self, reason: str) -> None:
+    """Latch the e-stop and announce it, once per latch, with why.
+
+    Every e-stop goes through here, so none is silent: the operator sees it
+    in the log the moment it happens (not only later in the recording), and
+    the recording gets an ``estop`` event carrying the same reason. A request
+    while already e-stopped changes nothing and is not re-announced, so a
+    breach that persists tick after tick logs once.
+    """
+    already = self._modes.mode is ControlMode.ESTOP
+    self._modes.request_estop()
+    if already:
+      return
+    logger.error("E-STOP at tick %d: %s. Holding position; release() required.", self._ticks, reason)
+    self._telemetry.emit_event("estop", tick=self._ticks, detail=reason)
 
   def stop_for_shutdown(self, timeout: float | None = 1.0) -> bool:
     """Bring the arm to rest for teardown; block until it is. Returns whether that happened within ``timeout``."""
@@ -213,12 +230,11 @@ class ControlLoop(PacedLoop):
     box, so the event is emitted only on the transition: a latched e-stop that
     re-announced itself at the control rate would bury the rest of the log.
     """
-    already = self._modes.mode is ControlMode.ESTOP
-    self._modes.request_estop()
-    if not already:
-      self._telemetry.emit_event(
-        "workspace_breach", tick=self._ticks,
-        detail=f"ee={np.round(ws.ee_pos, 4).tolist()} outside_by={ws.breach_m:.4f}m; release() required")
+    if self._modes.mode is ControlMode.ESTOP:
+      return
+    detail = f"ee={np.round(ws.ee_pos, 4).tolist()} outside_by={ws.breach_m:.4f}m"
+    self._telemetry.emit_event("workspace_breach", tick=self._ticks, detail=f"{detail}; release() required")
+    self._latch_estop(f"workspace breach, tip {detail}")
 
   def _check_stops(self, mode: ControlMode, entered: bool, trajectory: ControlTrajectory, state: ControlState) -> ControlTrajectory | None:
     """The trajectory that *replaces* the running one, or ``None`` to keep it.

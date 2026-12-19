@@ -169,7 +169,7 @@ class Runtime:
       self.sink = RerunSink(
         self.output.dir, self.telemetry, n_joints=n_joints,
         obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
-        metadata=recording_metadata(cfg),
+        metadata=self.output.metadata,
       )
     else:
       self.sink = DiscardSink(self.telemetry)
@@ -209,7 +209,7 @@ class Runtime:
       "backend": component_name(str(rt.backend.target), BACKEND_SHORTHANDS),
       "seed":    cfg.get("seed"),
     }
-    output = EpisodeOutput.from_config(rt.logging, fields=fields)
+    output = EpisodeOutput.from_config(rt.logging, fields=fields, metadata=recording_metadata(cfg))
     if output.enabled and output.format != "rerun":
       raise NotImplementedError(
         f"runtime.logging.format={output.format!r} is reserved but has no writer yet; use 'rerun'")
@@ -434,22 +434,33 @@ class Runtime:
       logger.warning("dropped %d observation records (rerun queue full)", self.sink.dropped)
 
 
-def recording_metadata(cfg: DictConfig) -> dict[str, str]:
-  """What a recording should carry about how its run was set up.
-
-  The resolved ``runtime`` block is what the run actually used: the backend
-  and its params, joint limits, workspace box and funnel, policy, leader. The
-  command line and the seed are there because overrides and a random seed
-  are invisible once the run is over. Defaults, ``-c`` files and ``-o`` overrides
-  have all been merged in by then, so this is the single source of truth.
-  """
+def _to_yaml(node) -> str:
+  """``node`` as YAML, resolved where it can be."""
   try:
-    runtime = OmegaConf.to_yaml(cfg.runtime, resolve=True)
+    return OmegaConf.to_yaml(node, resolve=True)
   except Exception:                                      # noqa: BLE001
     # An interpolation that only resolves later (or never) must not cost
     # the recording; the unresolved form is still far better than nothing.
-    runtime = OmegaConf.to_yaml(cfg.runtime)
-  meta = {"runtime_config": runtime, "command": shlex.join(sys.argv)}
+    return OmegaConf.to_yaml(node)
+
+
+def recording_metadata(cfg: DictConfig) -> dict[str, str]:
+  """What a recording should carry about how its run was set up.
+
+  Every file an episode writes carries this (see ``EpisodeOutput.metadata``).
+  ``config`` is the whole composed config the run was started with;
+  ``runtime_config`` repeats its ``runtime`` block -- what the run actually
+  used: the backend and its params, joint limits, workspace box and funnel,
+  policy, leader -- on its own, for quick reading. The command line and the
+  seed are there because overrides and a random seed are invisible once the
+  run is over. Defaults, ``-c`` files and ``-o`` overrides have all been merged
+  in by then, so this is the single source of truth.
+  """
+  meta = {
+    "config":         _to_yaml(cfg),
+    "runtime_config": _to_yaml(cfg.runtime),
+    "command":        shlex.join(sys.argv),
+  }
   if cfg.get("composition") is not None:
     meta["composition"] = OmegaConf.to_yaml(cfg.composition)
   if cfg.get("seed") is not None:

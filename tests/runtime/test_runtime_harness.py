@@ -529,3 +529,7 @@ def test_recording_carries_the_resolved_runtime_config(tmp_path):
   assert logged.backend.target == cfg.runtime.backend.target
   assert text("seed") == str(cfg.seed)
   assert text("command")
+  # The whole composed config, not only its runtime block.
+  full = OmegaConf.create(text("config"))
+  assert set(full.keys()) >= {"runtime", "model", "training"}
+  assert OmegaConf.to_container(full.runtime.control_loop.safety.workspace) == [[0.1, -0.2, 0.02], [0.45, 0.2, 0.3]]

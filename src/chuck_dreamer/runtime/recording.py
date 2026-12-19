@@ -114,6 +114,13 @@ class EpisodeOutput:
   can default its own files to the same one. ``t0`` is the monotonic instant
   at zero on the recording's ``time`` timeline; it is known once the sink has
   started, so it is ``None`` in :meth:`EpisodeAware.on_episode_start`.
+
+  ``metadata`` is how the run was set up (the composed config, the command
+  line, ...; see ``harness.recording_metadata``), as ``{key: text}``. Every
+  file of the episode should carry it, so any one of them is enough to tell
+  what produced it: the sink writes it into the recording, and an
+  :class:`EpisodeAware` component that writes a file of its own writes it
+  there too.
   """
 
   enabled: bool
@@ -124,6 +131,7 @@ class EpisodeOutput:
   fields: Mapping[str, Any] = field(default_factory=dict)
   prefix: str | None = None
   t0: float | None = None
+  metadata: Mapping[str, str] = field(default_factory=dict)
 
   @property
   def extension(self) -> str:
@@ -159,6 +167,7 @@ class EpisodeOutput:
     *,
     fields: Mapping[str, Any],
     when: datetime | None = None,
+    metadata: Mapping[str, str] | None = None,
   ) -> EpisodeOutput:
     """Resolve ``runtime.logging`` for one episode.
 
@@ -176,7 +185,8 @@ class EpisodeOutput:
     name    = resolve_name(name=get("name"), prefix=prefix, suffix=get("suffix"),
                            default_suffix=DEFAULT_SUFFIX, fields=fields, when=when)
     out     = cls(enabled=bool(get("enabled", True)), format=fmt, dir=Path(str(out_dir)),
-                  name=name, when=when, fields=dict(fields), prefix=prefix)
+                  name=name, when=when, fields=dict(fields), prefix=prefix,
+                  metadata=dict(metadata or {}))
     taken   = out.unique_path(name)
     return dataclasses.replace(out, name=taken.name[: -len(out.extension)])
 

@@ -12,7 +12,7 @@ import csv
 import queue
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -239,7 +239,12 @@ class TelemetryQueue:
 
 
 class CsvSink(ManagedThread):
-  """Logger thread draining a :class:`TelemetryQueue` to a CSV file."""
+  """Logger thread draining a :class:`TelemetryQueue` to a CSV file.
+
+  CSV has no place for a document, so ``metadata`` (the run setup, ``{key:
+  text}``, as in the Rerun recording) goes to a YAML file next to it:
+  ``telemetry.csv`` -> ``telemetry.metadata.yaml``.
+  """
 
   def __init__(
     self,
@@ -248,15 +253,27 @@ class CsvSink(ManagedThread):
     n_joints: int,
     *,
     flush_every_n: int = 50,
+    metadata: Mapping[str, str] | None = None,
   ) -> None:
     super().__init__("runtime-csv")
     self._path          = Path(path)
     self._queue         = queue_
     self._n_joints      = n_joints
     self._flush_every_n = max(1, flush_every_n)
+    self._metadata      = dict(metadata or {})
+
+  @property
+  def metadata_path(self) -> Path:
+    """Where the run metadata goes, next to the CSV."""
+    return self._path.with_suffix(".metadata.yaml")
 
   def _on_start(self) -> None:
     self._path.parent.mkdir(parents=True, exist_ok=True)
+    if self._metadata:
+      import yaml
+
+      # Before any row, so a run cut short still says how it was set up.
+      self.metadata_path.write_text(yaml.safe_dump(self._metadata, sort_keys=False, allow_unicode=True))
 
   def _run(self) -> None:
     fieldnames = record_fieldnames(self._n_joints)

@@ -34,6 +34,7 @@ metres):
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -138,11 +139,14 @@ def write_trace_rrd(
   t0: float,
   application_id: str = "chuck_dreamer",
   skeleton_hz: float = 30.0,
+  metadata: Mapping[str, str] | None = None,
 ) -> Path:
   """Write ``trace`` to ``path`` as a Rerun recording; returns the path.
 
   ``t0`` is the monotonic instant that is zero on the ``time`` timeline; pass
-  the episode sink's epoch so both files line up.
+  the episode sink's epoch so both files line up. ``metadata`` (the episode's
+  run setup, ``{key: text}``) goes in as static ``metadata/<key>`` text
+  documents, as in the episode recording.
   """
   import rerun as rr
 
@@ -150,6 +154,8 @@ def write_trace_rrd(
   path.parent.mkdir(parents=True, exist_ok=True)
   rec  = rr.RecordingStream(application_id=application_id, recording_id=recording_id)
   rec.save(str(path))
+  for key, text in (metadata or {}).items():
+    rec.log(f"metadata/{key}", rr.TextDocument(text), static=True)
 
   joints = list(_LEADER_MOTORS)
   xyz    = ["x", "y", "z"]

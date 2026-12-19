@@ -9,6 +9,7 @@ open-loop.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 
@@ -283,6 +284,37 @@ def test_estop_then_release_returns_to_normal():
     assert loop.mode is ControlMode.NORMAL
   finally:
     loop.stop()
+
+
+def test_an_estop_is_logged_once_with_its_reason(caplog):
+  telem = TelemetryQueue()
+  b     = FakeBackend(_N, lower=_LOWER, upper=_UPPER)
+  b.start()
+  loop  = ControlLoop(_cfg(), b, ControlChannel(), telem)
+  loop.start()
+  try:
+    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.control_loop"):
+      assert loop.request_estop(timeout=2.0, reason="operator pressed stop")
+      assert loop.request_estop(timeout=2.0, reason="pressed again")   # already latched
+  finally:
+    loop.stop()
+
+  logged = [r for r in caplog.records if "E-STOP" in r.message]
+  assert len(logged) == 1
+  assert logged[0].levelno == logging.ERROR
+  assert "operator pressed stop" in logged[0].message
+  events = [(r.event, r.detail) for r in telem.drain() if r.event == "estop"]
+  assert events == [("estop", "operator pressed stop")]
+
+
+def test_an_estop_without_a_reason_still_says_it_was_requested(caplog):
+  loop = _running()
+  try:
+    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.control_loop"):
+      assert loop.request_estop(timeout=2.0)
+  finally:
+    loop.stop()
+  assert any("E-STOP" in r.message and "requested" in r.message for r in caplog.records)
 
 
 def test_release_after_a_coast_down_resumes_normal():
