@@ -306,13 +306,13 @@ def test_a_renamed_key_is_moved_with_a_warning(tmp_path, caplog):
 
 @pytest.mark.parametrize("override, message", [
   ('runtime.control_loop.safety.workspace_margin_m="0.05"', "workspace_margin_m must be a positive number"),
-  ("runtime.control_loop.safety.workspace=[0.1,0.2,0.3,0.4,0.5,0.6]", "workspace must be two corners"),
+  ("runtime.control_loop.safety.workspace=[0.1,0.2,0.3,0.4,0.5,0.6]", "workspace must be null or two corners"),
   ("runtime.control_loop.safety.workspace=[[0.1,0.2,0.3],[0.1,0.4,0.5]]", "flat on some axis"),
   ("runtime.control_loop.safety.workspace_funnel_m=0", "workspace_funnel_m must be null or a positive"),
   ("runtime.control_loop.safety.max_velocity=[1.0,-1.0]", "max_velocity must be a positive"),
   ("runtime.control_loop.safety.allow_no_workspace=1", "allow_no_workspace must be true or false"),
   ("runtime.rig.home_qpos=[0.0,0.0]", "home_qpos has 2 joints; joint_limits has 6"),
-  ("runtime.rig.follower_port=1", "follower_port must be a string"),
+  ("runtime.rig.follower_port=1", "follower_port must be null or a string"),
 ])
 def test_safety_and_rig_values_are_type_checked(override, message):
   with pytest.raises(ConfigError, match=message):

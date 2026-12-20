@@ -9,10 +9,11 @@ a sink thread drains and writes them.
 from __future__ import annotations
 
 import csv
+import logging
 import queue
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -21,6 +22,17 @@ from typing import Any
 import numpy as np
 
 from .threads import ManagedThread
+
+logger = logging.getLogger(__name__)
+
+# Severity per event name; unlisted events are INFO. Events at ERROR are also
+# logged when emitted, so the operator sees a stop as it happens.
+EVENT_LEVELS = {
+  "estop":            logging.ERROR,
+  "workspace_breach": logging.ERROR,
+  "read_degraded":    logging.WARNING,
+  "control_overrun":  logging.WARNING,
+}
 
 
 @dataclass
@@ -211,7 +223,13 @@ class TelemetryQueue:
         self._dropped += 1
 
   def emit_event(self, name: str, *, tick: int = -1, detail: str = "") -> None:
-    """Emit a sparse event row stamped with the current wall/mono clocks."""
+    """Emit a sparse event row stamped with the current wall/mono clocks.
+
+    ERROR-level events (see ``EVENT_LEVELS``) are logged too; warnings are
+    not, since they can recur every tick.
+    """
+    if EVENT_LEVELS.get(name, logging.INFO) >= logging.ERROR:
+      logger.error("%s at tick %d: %s", name, tick, detail)
     self.emit(TelemetryRecord(
       t_wall=time.time(), t_mono=time.monotonic(),
       tick=tick, event=name, detail=detail,
@@ -239,7 +257,10 @@ class TelemetryQueue:
 
 
 class CsvSink(ManagedThread):
-  """Logger thread draining a :class:`TelemetryQueue` to a CSV file."""
+  """Logger thread draining a :class:`TelemetryQueue` to a CSV file.
+
+  ``metadata`` goes to a YAML file beside it (``x.csv`` -> ``x.metadata.yaml``).
+  """
 
   def __init__(
     self,
@@ -248,15 +269,26 @@ class CsvSink(ManagedThread):
     n_joints: int,
     *,
     flush_every_n: int = 50,
+    metadata: Mapping[str, str] | None = None,
   ) -> None:
     super().__init__("runtime-csv")
     self._path          = Path(path)
     self._queue         = queue_
     self._n_joints      = n_joints
     self._flush_every_n = max(1, flush_every_n)
+    self._metadata      = dict(metadata or {})
+
+  @property
+  def metadata_path(self) -> Path:
+    """Where the run metadata goes, next to the CSV."""
+    return self._path.with_suffix(".metadata.yaml")
 
   def _on_start(self) -> None:
     self._path.parent.mkdir(parents=True, exist_ok=True)
+    if self._metadata:
+      from omegaconf import OmegaConf
+
+      self.metadata_path.write_text(OmegaConf.to_yaml(OmegaConf.create(self._metadata)))
 
   def _run(self) -> None:
     fieldnames = record_fieldnames(self._n_joints)

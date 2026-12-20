@@ -52,7 +52,7 @@ import os
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence, cast
+from typing import Any, Callable, Iterable, Mapping, Sequence, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import ConfigKeyError, ConfigTypeError, OmegaConfBaseException
@@ -587,14 +587,75 @@ def component_list(node: Any, path: str = "component map") -> list[dict[str, Any
 
 
 # -- validation of safety-critical subtrees ------------------------------------
+#
+# Each rule is (key, check, what it must be). A check takes the resolved value
+# and returns whether it is acceptable; the helpers below combine into the
+# usual shapes. Rules for a subtree run only when that subtree exists.
+
+
+@dataclass(frozen=True)
+class _Check:
+  ok:   Callable[[Any], bool]
+  what: str
 
 
 def _is_number(v: Any) -> bool:
   return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _num(*, gt: float | None = None, ge: float | None = None) -> _Check:
+  bound = f" > {gt}" if gt is not None else f" >= {ge}" if ge is not None else ""
+  what  = "a positive number" if gt == 0 else f"a number{bound}"
+  return _Check(lambda v: _is_number(v) and (gt is None or v > gt) and (ge is None or v >= ge), what)
+
+
+def _optional(c: _Check) -> _Check:
+  return _Check(lambda v: v is None or c.ok(v), f"null or {c.what}")
+
+
+def _one_or_list(c: _Check) -> _Check:
+  return _Check(lambda v: (len(v) > 0 and all(c.ok(x) for x in v)) if isinstance(v, list) else c.ok(v),
+                f"{c.what} or a list of them")
+
+
+def _list_of(c: _Check, n: int | None = None, what: str = "") -> _Check:
+  return _Check(lambda v: isinstance(v, list) and len(v) > 0 and (n is None or len(v) == n)
+                and all(c.ok(x) for x in v), what or f"a list of {c.what}s")
+
+
+def _one_of(*options: str) -> _Check:
+  return _Check(lambda v: v in options, f"one of {' '.join(options)}")
+
+
+_BOOL   = _Check(lambda v: isinstance(v, bool), "true or false")
+_STRING = _Check(lambda v: isinstance(v, str), "a string")
+_ANY_NUMBER = _num()
+
+_RULES: dict[str, list[tuple[str, _Check]]] = {
+  "runtime.control_loop.safety": [
+    ("max_velocity",           _one_or_list(_num(gt=0))),
+    ("max_acceleration",       _one_or_list(_num(gt=0))),
+    ("coast_to_stop_time",     _num(ge=0)),
+    ("workspace",              _optional(_list_of(_list_of(_ANY_NUMBER, 3), 2,
+                                                  "two corners [[x, y, z], [x, y, z]] in metres"))),
+    ("workspace_margin_m",     _num(gt=0)),
+    ("workspace_funnel_m",     _optional(_num(gt=0))),
+    ("workspace_funnel_face",  _optional(_one_of("x-", "x+", "y-", "y+", "z-", "z+"))),
+    ("workspace_inset_m",      _num(ge=0)),
+    ("workspace_breach_tol_m", _num(ge=0)),
+    ("allow_no_workspace",     _BOOL),
+  ],
+  "runtime.rig": [
+    ("home_qpos",      _optional(_list_of(_ANY_NUMBER, what="a list of joint angles (radians)"))),
+    ("follower_port",  _optional(_STRING)),
+    ("leader_port",    _optional(_STRING)),
+    ("calibration_id", _optional(_STRING)),
+  ],
+}
+
+
 def _validate(cfg: DictConfig) -> None:
-  """Type and shape checks for the subtrees a wrong value would make unsafe."""
+  """Check the subtrees a wrong value would make unsafe; see ``_RULES``."""
   from omegaconf.errors import InterpolationResolutionError
 
   def get(path: str) -> Any:
@@ -605,48 +666,27 @@ def _validate(cfg: DictConfig) -> None:
     return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
 
   problems: list[str] = []
-  s = "runtime.control_loop.safety"
-  if OmegaConf.select(cfg, s) is None:
-    return
-  for key in ("max_velocity", "max_acceleration"):
-    v = get(f"{s}.{key}")
-    vals = v if isinstance(v, list) else [v]
-    if not vals or not all(_is_number(x) and x > 0 for x in vals):
-      problems.append(f"{s}.{key} must be a positive number or a list of them; got {v!r}")
-  v = get(f"{s}.coast_to_stop_time")
-  if not (_is_number(v) and v >= 0):
-    problems.append(f"{s}.coast_to_stop_time must be a number >= 0; got {v!r}")
-  ws = get(f"{s}.workspace")
-  if ws is not None:
-    ok = (isinstance(ws, list) and len(ws) == 2
-          and all(isinstance(c, list) and len(c) == 3 and all(_is_number(x) for x in c) for c in ws))
-    if not ok:
-      problems.append(f"{s}.workspace must be two corners [[x, y, z], [x, y, z]] in metres; got {ws!r}")
-    elif any(a == b for a, b in zip(ws[0], ws[1])):
-      problems.append(f"{s}.workspace is flat on some axis: {ws!r}")
-  v = get(f"{s}.workspace_margin_m")
-  if not (_is_number(v) and v > 0):
-    problems.append(f"{s}.workspace_margin_m must be a positive number; got {v!r}")
-  v = get(f"{s}.workspace_funnel_m")
-  if v is not None and not (_is_number(v) and v > 0):
-    problems.append(f"{s}.workspace_funnel_m must be null or a positive number; got {v!r}")
-  v = get(f"{s}.allow_no_workspace")
-  if not isinstance(v, bool):
-    problems.append(f"{s}.allow_no_workspace must be true or false; got {v!r}")
+  bad: set[str] = set()
+  for root, rules in _RULES.items():
+    if OmegaConf.select(cfg, root) is None:
+      continue
+    for key, check in rules:
+      path, v = f"{root}.{key}", get(f"{root}.{key}")
+      if not check.ok(v):
+        problems.append(f"{path} must be {check.what}; got {v!r}")
+        bad.add(path)
 
-  r = "runtime.rig"
-  if OmegaConf.select(cfg, r) is not None:
-    home  = get(f"{r}.home_qpos")
-    lower = get("runtime.control_loop.joint_limits.lower")
-    if home is not None:
-      if not (isinstance(home, list) and home and all(_is_number(x) for x in home)):
-        problems.append(f"{r}.home_qpos must be a list of joint angles (radians); got {home!r}")
-      elif isinstance(lower, list) and len(home) != len(lower):
-        problems.append(f"{r}.home_qpos has {len(home)} joints; joint_limits has {len(lower)}")
-    for key in ("follower_port", "leader_port", "calibration_id"):
-      v = get(f"{r}.{key}")
-      if v is not None and not isinstance(v, str):
-        problems.append(f"{r}.{key} must be a string or null; got {v!r}")
+  # Checks across values, only once each value is well formed.
+  ws_path = "runtime.control_loop.safety.workspace"
+  ws = get(ws_path) if ws_path not in bad else None
+  if ws is not None and any(a == b for a, b in zip(ws[0], ws[1])):
+    problems.append(f"{ws_path} is flat on some axis: {ws!r}")
+  home_path = "runtime.rig.home_qpos"
+  home  = get(home_path) if home_path not in bad else None
+  lower = get("runtime.control_loop.joint_limits.lower")
+  if home is not None and isinstance(lower, list) and len(home) != len(lower):
+    problems.append(f"{home_path} has {len(home)} joints; joint_limits has {len(lower)}")
+
   if problems:
     raise ConfigError("invalid config:\n  " + "\n  ".join(problems))
 

@@ -56,15 +56,25 @@ runtime:
       # wall. Wider = gentler approach; must be positive.
       workspace_margin_m: 0.05
       #
+      # Inset (m): the ramp stops the tip this far inside each wall, so
+      # encoder noise and servo lag do not read as outside.
+      workspace_inset_m: 0.002
+      #
+      # Breach tolerance (m): how far outside the measured tip may be before
+      # the e-stop latches. Up to there it may slide along the wall or retreat.
+      workspace_breach_tol_m: 0.003
+      #
       # Home funnel (m, null = off). The box must contain the tip at the
       # backend's home_qpos, or the runtime refuses to start. When the rest
-      # pose sits outside the box (e.g. folded "rabbit" pose behind a box set
-      # in front of the arm), this widens the envelope to the convex hull of
-      # the box and a cube of this half-width around the home tip: a funnel
-      # the arm can leave home and come back through. The half-width absorbs
-      # the gap between the measured and the configured rest pose and the arc
-      # a joint-space move traces; 0.02-0.05 is a reasonable range.
+      # pose sits outside the box (e.g. folded "rabbit" pose), this adds a
+      # corridor from one box face to a cube of this half-width around the
+      # home tip. It lies outside the box, so the box walls stay put.
+      # 0.02-0.05 is a reasonable range.
       workspace_funnel_m: null
+      #
+      # Funnel entry face: x- x+ y- y+ z- z+, or null for the face home is
+      # farthest beyond (avoiding z-). The startup log names the face used.
+      workspace_funnel_face: null
       #
       # A physical arm (FeetechBackend) refuses to start without a workspace
       # box unless this is true. Set it only for a deliberate unboxed run.
