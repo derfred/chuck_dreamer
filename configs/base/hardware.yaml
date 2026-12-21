@@ -1,0 +1,2 @@
+hardware:
+  device: "mlx"  # "auto", "mlx", "cpu", "cuda", "mps"

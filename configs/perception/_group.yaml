@@ -1,0 +1,5 @@
+# Sensors and perception modules, mixed as a set. Mounted at runtime, so a
+# variant writes `sensors:` and `perception:` entries (named maps).
+package: runtime
+default: null   # base: no sensors, no perception
+order: 30

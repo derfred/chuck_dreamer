@@ -310,7 +310,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def _add_common(p: argparse.ArgumentParser, *, needs_device: bool) -> None:
   p.add_argument("-p", "--path", required=True, help="Directory for parity artifacts.")
-  p.add_argument("-c", "--config", default=None, help="Path to a YAML config (defaults to configs/default.yaml).")
+  p.add_argument("-c", "--config", default=None, help="Path to a YAML overlay (on top of configs/base/).")
   p.add_argument("-o", "--override", action="append", default=[],
                  help="Dotted-path config overrides, e.g. -o env.obs_mode='[image]'. Repeatable.")
   if needs_device:

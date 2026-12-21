@@ -16,7 +16,7 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.config import load_config
 
-from ..cli import override_option
+from ..cli import config_args, override_option
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ def generate_scenes_cmd(ctx, episodes, output, seed, fmt, workers, min_steps, ov
   """Generate pushing scenes using the scripted heuristic policy."""
   import os
 
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides, aliases={"seed": seed})
+  cfg = load_config(**config_args(ctx), overrides=overrides, aliases={"seed": seed})
 
   if workers is None:
     workers = os.cpu_count() or 1
@@ -185,7 +185,7 @@ def show_scene_cmd(ctx, seed, step_delay, policy_type, checkpoint_path,
   from chuck_dreamer.policy import Action, GatedPolicy
   from chuck_dreamer.sim import PushingEnv, ScriptedPolicy
 
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides, aliases={"seed": seed})
+  cfg = load_config(**config_args(ctx), overrides=overrides, aliases={"seed": seed})
 
   click.echo(f"difficulty={cfg.env.difficulty}  seed={cfg.seed}  policy={policy_type}")
   env    = PushingEnv(cfg)

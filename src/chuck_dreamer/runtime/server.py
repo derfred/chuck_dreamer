@@ -24,6 +24,7 @@ that across processes.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import signal
@@ -37,7 +38,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from ..policy import Action
 from .control_mode import ControlMode
-from .harness import Plant, PolicyLoop, build_output, recording_metadata, run_viewer_loop, _install_sigint
+from .harness import Plant, PolicyLoop, build_output, run_viewer_loop, _install_sigint
 from .recording import EpisodeAware, EpisodeOutput, RecordingSink, component_name
 from .registry import BACKEND_SHORTHANDS
 from .remote import RemotePolicy
@@ -290,8 +291,9 @@ class RuntimeServer:
       session_cfg = cast(DictConfig, OmegaConf.merge(
         self.cfg, OmegaConf.create({"runtime": {"logging": logging_ov}})))
       output = build_output(session_cfg, policy_name=policy_name)
-      meta   = recording_metadata(session_cfg)
-      meta["session_params"] = json.dumps(params, default=str, sort_keys=True)
+      meta   = {**output.metadata,
+                "session_params": json.dumps(params, default=str, sort_keys=True)}
+      output = dataclasses.replace(output, metadata=meta)
 
       rerun_cfg = session_cfg.runtime.logging.get("rerun") or {}
       sink: RecordingSink
@@ -299,7 +301,7 @@ class RuntimeServer:
         sink = RerunSink(
           output.dir, self.plant.telemetry, n_joints=self.plant.backend.n_joints,
           obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
-          metadata=meta,
+          metadata=output.metadata,
         )
       else:
         sink = DiscardSink(self.plant.telemetry)

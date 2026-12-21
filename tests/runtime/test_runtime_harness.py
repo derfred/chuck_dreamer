@@ -45,16 +45,28 @@ def merge_runtime(runtime, *overrides):
 
   The ``params`` blocks under ``policy`` / ``leader`` / ``backend`` are exempt:
   their keys are defined by whichever registry target is selected, so an
-  unknown key there is the normal case, not a typo.
+  unknown key there is the normal case, not a typo. As in the config loader,
+  an override that changes a node's ``target`` replaces its ``params``.
   """
+  nodes  = ("policy", "leader", "backend")
   merged = OmegaConf.create(runtime)
   OmegaConf.set_struct(merged, True)
-  for node in ("policy", "leader", "backend"):
-    params = OmegaConf.select(merged, f"{node}.params")
-    if params is not None:
-      OmegaConf.set_struct(params, False)
+
+  def open_params():
+    for node in nodes:
+      params = OmegaConf.select(merged, f"{node}.params")
+      if params is not None:
+        OmegaConf.set_struct(params, False)
+
+  open_params()
   for override in overrides:
+    for node in nodes:
+      target = (override.get(node) or {}).get("target") if isinstance(override.get(node), dict) else None
+      if target is not None and target != OmegaConf.select(merged, f"{node}.target"):
+        OmegaConf.update(merged, f"{node}.params", {}, merge=False)
+    open_params()
     merged = OmegaConf.merge(merged, OmegaConf.create(override))
+    open_params()
   OmegaConf.set_struct(merged, False)   # the runtime itself may add keys
   return merged
 
@@ -270,16 +282,20 @@ def test_policy_target_can_be_any_import_path(tmp_path):
   assert isinstance(rt.policy, _ZeroPolicy)
 
 
-def test_policy_params_the_target_cannot_take_are_dropped(tmp_path, caplog):
-  # OmegaConf merges key-wise, so switching target leaves the previous policy's
-  # params behind. Building must warn and ignore them, not crash.
+def test_switching_policy_target_does_not_inherit_the_old_params(tmp_path):
+  # A layer that changes `target` replaces `params` (config loader and
+  # merge_runtime alike), so the SineSweep defaults do not reach ManualPolicy.
   from chuck_dreamer.runtime.sources import ManualPolicy
 
-  with caplog.at_level(logging.WARNING):
-    rt = Runtime(_cfg(tmp_path, policy={
-      "target": "chuck_dreamer.runtime.sources:ManualPolicy"}))
+  rt = Runtime(_cfg(tmp_path, policy={"target": "chuck_dreamer.runtime.sources:ManualPolicy"}))
   assert isinstance(rt.policy, ManualPolicy)
-  assert "amplitude" in caplog.text
+
+
+def test_policy_params_the_target_cannot_take_are_an_error(tmp_path):
+  cfg = _cfg(tmp_path, policy={"target": "chuck_dreamer.runtime.sources:GoToPose",
+                               "params": {"duraton_s": 1.0}})
+  with pytest.raises(ValueError, match=r"does not take the params \['duraton_s'\]"):
+    Runtime(cfg)
 
 
 def test_policy_without_target_fails_loudly(tmp_path):
@@ -494,7 +510,7 @@ def test_policy_loop_reports_an_overrun():
   assert "policy_overrun" in events
 
 
-def test_recording_carries_the_resolved_runtime_config(tmp_path):
+def test_recording_carries_the_resolved_config(tmp_path):
   # Real rerun: the .rrd itself holds the config, readable back post hoc.
   from chuck_dreamer.training.episode_dataset import _collect_rerun_chunks
 
@@ -508,8 +524,10 @@ def test_recording_carries_the_resolved_runtime_config(tmp_path):
     cell = static[f"/metadata/{key}"]["TextDocument:text"][0]
     return cell[0] if isinstance(cell, list) else cell
 
-  logged = OmegaConf.create(text("runtime_config"))
-  assert OmegaConf.to_container(logged.control_loop.safety.workspace) == [[0.1, -0.2, 0.02], [0.45, 0.2, 0.3]]
-  assert logged.backend.target == cfg.runtime.backend.target
   assert text("seed") == str(cfg.seed)
   assert text("command")
+  # The whole composed config, not only its runtime block.
+  full = OmegaConf.create(text("config"))
+  assert set(full.keys()) >= {"runtime", "model", "training"}
+  assert OmegaConf.to_container(full.runtime.control_loop.safety.workspace) == [[0.1, -0.2, 0.02], [0.45, 0.2, 0.3]]
+  assert full.runtime.backend.target == cfg.runtime.backend.target

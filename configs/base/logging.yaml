@@ -1,0 +1,10 @@
+logging:
+  logger: "trackio" # "none", "wandb", "trackio"
+  project_name: "chuck-dreamer"
+  save_dir: "checkpoints"
+  experiment_name: null  # Will be auto-generated if null
+  episodes:
+    dump_path: null         # null = disabled. Output dir for episode dumps (collect + eval).
+    dump_format: "rerun"    # "hdf5" or "rerun"
+    every_n_collects: 100   # int or null to disable, regularly dump the episodes produced during collect phase.
+    every_n_evals: 1        # int or null to disable, regularly dump the episodes processed during eval phase.

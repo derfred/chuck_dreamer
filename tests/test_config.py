@@ -14,11 +14,9 @@ from chuck_dreamer.config import load_config, lookup_device
 
 
 def _write_cfg(tmp_path: Path, overrides: dict) -> Path:
-  """Build a minimal config file by patching the default with ``overrides``."""
-  base = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs" / "default.yaml")
-  patched = OmegaConf.merge(base, OmegaConf.create(overrides))
+  """Write ``overrides`` as a ``-c`` overlay (it merges on top of configs/base/)."""
   out = tmp_path / "cfg.yaml"
-  out.write_text(OmegaConf.to_yaml(patched))
+  out.write_text(OmegaConf.to_yaml(OmegaConf.create(overrides)))
   return out
 
 

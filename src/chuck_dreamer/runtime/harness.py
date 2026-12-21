@@ -47,6 +47,7 @@ from .modalities import (
 )
 from .perception import PerceptionPipeline
 from .recording import EpisodeAware, EpisodeOutput, RecordingSink, component_name
+from ..config_compose import component_list
 from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS, construct, import_symbol
 from .rerun_sink import RerunSink
 from .telemetry import DiscardSink, TelemetryQueue, TelemetryRecord
@@ -228,6 +229,7 @@ class Plant:
     target               = str(rt.backend.target)
     params               = _params_dict(rt.backend.get("params"))
     spec: dict[str, Any] = {"target": target, "params": params}
+    _check_physical_arm_is_boxed(target, rt)
 
     if target == _FAKE_BACKEND_TARGET:
       limits = rt.control_loop.joint_limits
@@ -302,7 +304,7 @@ class Plant:
     """
     return [
       cast("Sensor", self._construct_component(entry))
-      for entry in (rt.get("sensors") or [])
+      for entry in component_list(rt.get("sensors"), "runtime.sensors")
     ]
 
   def _build_perception(self, rt: DictConfig) -> PerceptionPipeline:
@@ -314,7 +316,7 @@ class Plant:
     """
     modules = [
       cast("PerceptionModule", self._construct_component(entry))
-      for entry in (rt.get("perception") or [])
+      for entry in component_list(rt.get("perception"), "runtime.perception")
     ]
     return PerceptionPipeline(modules)
 
@@ -382,7 +384,7 @@ class Runtime:
       self.sink = RerunSink(
         self.output.dir, self.telemetry, n_joints=n_joints,
         obs_queue_maxsize=int(rerun_cfg.get("obs_queue_maxsize", 256)),
-        metadata=recording_metadata(cfg),
+        metadata=self.output.metadata,
       )
     else:
       self.sink = DiscardSink(self.telemetry)
@@ -489,7 +491,7 @@ def build_output(cfg: DictConfig, *, policy_name: str | None = None) -> EpisodeO
     "backend": component_name(str(rt.backend.target), BACKEND_SHORTHANDS),
     "seed":    cfg.get("seed"),
   }
-  output = EpisodeOutput.from_config(rt.logging, fields=fields)
+  output = EpisodeOutput.from_config(rt.logging, fields=fields, metadata=recording_metadata(cfg))
   if output.enabled and output.format != "rerun":
     raise NotImplementedError(
       f"runtime.logging.format={output.format!r} is reserved but has no writer yet; use 'rerun'")
@@ -517,22 +519,24 @@ def run_viewer_loop(backend: RobotBackend, shutdown: threading.Event, duration_s
       shutdown.wait(1.0 / 60.0)
 
 
-def recording_metadata(cfg: DictConfig) -> dict[str, str]:
-  """What a recording should carry about how its run was set up.
-
-  The resolved ``runtime`` block is what the run actually used: the backend
-  and its params, joint limits, workspace box and funnel, policy, leader. The
-  command line and the seed are there because overrides and a random seed
-  are invisible once the run is over. Defaults, ``-c`` files and ``-o`` overrides
-  have all been merged in by then, so this is the single source of truth.
-  """
+def _to_yaml(node) -> str:
+  """``node`` as YAML, resolved where it can be."""
   try:
-    runtime = OmegaConf.to_yaml(cfg.runtime, resolve=True)
+    return OmegaConf.to_yaml(node, resolve=True)
   except Exception:                                      # noqa: BLE001
-    # An interpolation that only resolves later (or never) must not cost
-    # the recording; the unresolved form is still far better than nothing.
-    runtime = OmegaConf.to_yaml(cfg.runtime)
-  meta = {"runtime_config": runtime, "command": shlex.join(sys.argv)}
+    # An interpolation that does not resolve yet must not cost the recording.
+    return OmegaConf.to_yaml(node)
+
+
+def recording_metadata(cfg: DictConfig) -> dict[str, str]:
+  """How the run was set up, as ``{key: text}``; every file an episode writes carries it.
+
+  ``config`` is the fully merged config (defaults, groups, ``-c``, ``-o``).
+  The command line and seed are kept because they are invisible afterwards.
+  """
+  meta = {"config": _to_yaml(cfg), "command": shlex.join(sys.argv)}
+  if cfg.get("composition") is not None:
+    meta["composition"] = OmegaConf.to_yaml(cfg.composition)
   if cfg.get("seed") is not None:
     meta["seed"] = str(cfg.seed)
   return meta
@@ -571,10 +575,29 @@ def _accepted_params(factory, params: dict[str, Any], target: str) -> dict[str, 
     name for name, p in sig.parameters.items()
     if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
   }
-  ignored = sorted(set(params) - accepted)
-  if ignored:
-    logger.warning("%s ignoring policy params it does not use: %s", target, ignored)
-  return {k: v for k, v in params.items() if k in accepted}
+  unknown = sorted(set(params) - accepted)
+  if unknown:
+    raise ValueError(
+      f"{target} does not take the params {unknown} (it takes {sorted(accepted)}); "
+      "check runtime.policy.params for typos")
+  return params
+
+
+def _check_physical_arm_is_boxed(target: str, rt: DictConfig) -> None:
+  """Refuse a physical arm without a Cartesian workspace box, unless explicitly allowed.
+
+  Checked before the backend is even constructed. ``allow_no_workspace`` is
+  the explicit opt-out (``-g safety=unboxed``).
+  """
+  if not bool(getattr(import_symbol(target), "physical", False)):
+    return
+  safety = rt.control_loop.safety
+  if safety.get("workspace") is None and not bool(safety.get("allow_no_workspace", False)):
+    raise ValueError(
+      f"{target} drives a physical arm, and runtime.control_loop.safety.workspace is not "
+      "set. Choose a workspace box (-g safety=<variant>, see `python main.py config groups`), "
+      "or run deliberately without one: -g safety=unboxed "
+      "(runtime.control_loop.safety.allow_no_workspace=true).")
 
 
 def _params_dict(params_cfg) -> dict[str, Any]:

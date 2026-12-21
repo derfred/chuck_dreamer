@@ -28,7 +28,7 @@ from .store_sync import (
 from chuck_dreamer.perception.config import init_from_config
 from chuck_dreamer.perception.types import Intrinsics, MatDetection
 from chuck_dreamer.store import MissingArtifact, for_dataset
-from chuck_dreamer.cli import override_option
+from chuck_dreamer.cli import config_args, override_option
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ def annotate_mat_cmd(ctx, dataset_ids: tuple[str, ...],
                      force: bool, review: bool,
                      overrides: tuple[str, ...]) -> None:
   """Annotate the mat fiducials and solve per-dataset extrinsics."""
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides)
+  cfg = load_config(**config_args(ctx), overrides=overrides)
   ol_cfg = init_from_config(cfg)
   try:
     store = require_store(cfg, "annotate-mat")
@@ -209,7 +209,7 @@ def annotate_mat_jpeg_cmd(ctx, image: Path, calib: Path, out: Path,
   import cv2
   import numpy as np
 
-  cfg = load_config(ctx.obj["config_path"], overrides=overrides)
+  cfg = load_config(**config_args(ctx), overrides=overrides)
   ol_cfg = init_from_config(cfg)
 
   bgr = cv2.imread(str(image), cv2.IMREAD_COLOR)

@@ -18,9 +18,10 @@ import pytest
 
 
 class _FakeArchetype:
-  def __init__(self, kind, value):
+  def __init__(self, kind, value, level=None):
     self.kind = kind
     self.value = value
+    self.level = level
 
 
 class _FakeRec:
@@ -73,8 +74,8 @@ class _FakeRerun(types.ModuleType):
   def Scalars(self, v):  # noqa: N802
     return _FakeArchetype("scalars", v)
 
-  def TextLog(self, s):  # noqa: N802
-    return _FakeArchetype("textlog", s)
+  def TextLog(self, s, level=None):  # noqa: N802
+    return _FakeArchetype("textlog", s, level)
 
   def TextDocument(self, text):  # noqa: N802
     return _FakeArchetype("textdocument", text)

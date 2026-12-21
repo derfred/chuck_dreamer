@@ -11,8 +11,56 @@ uv sync
 ## Usage
 
 ```bash
-python main.py [--config PATH] [--verbose] COMMAND [OPTIONS]
+python main.py [-p PROFILE] [-g GROUP=VARIANT ...] [-c FILE ...] [--config-dir DIR ...] [--verbose] COMMAND [OPTIONS]
 ```
+
+## Configuration
+
+The config is composed from layers. Each layer merges on top of the ones before it:
+
+1. **Base** (`configs/base/*.yaml`): every key with its repo default, split by topic (`model`, `training`, `runtime`, ...). This is the schema. A key that does not exist here is an error in every later layer, so a typo fails loudly instead of being ignored.
+2. **Groups** (`configs/<group>/<variant>.yaml`): interchangeable variants of one topic, mounted at a fixed place in the tree (`_group.yaml` says where). Pick one per group with `-g group=variant`:
+
+   | group        | mounts at                        | variants                                  |
+   |--------------|----------------------------------|-------------------------------------------|
+   | `machine`    | top level                        | `h200`                                    |
+   | `rig`        | `runtime.rig`                    | `example` (home pose, serial ports)       |
+   | `backend`    | `runtime.backend`                | `fake`, `sim`, `mujoco`, `feetech`        |
+   | `safety`     | `runtime.control_loop.safety`    | `example_box`, `unboxed`                  |
+   | `perception` | `runtime`                        | `webcam`, `sim_camera`, `sim_camera_ee`   |
+
+   A variant can build on another one in the same group (`defaults: [sim_camera]`) and can declare `requires: {backend: mujoco}`. If two groups set the same key, that is an error unless the later one lists the key under `override:`.
+3. **Profile** (`-p NAME`, from `profiles/NAME.yaml`): a named setup that spans topics. It chooses group variants in its `defaults:` list (`- backend: fake`), can inherit from other profiles (`- other_profile`), and can override any key.
+4. **Files** (`-c FILE`, repeatable): ad-hoc overlays of the whole tree. They can also have a `defaults:` list.
+5. **Command line**: command options such as `--policy` and `--backend`, then `-o key=value`.
+
+Group choices are resolved before anything is merged. A `-g` on the command line beats the profile's choice, which beats the group default. `--backend X` is shorthand for `-g backend=X` when the variant exists.
+
+Personal variants and profiles live outside the repo. Add their directory with `--config-dir DIR` (repeatable) or `CHUCK_CONFIG_PATH=dir1:dir2`. These directories are searched before `configs/`, so a file there with the same name shadows the repo's file. Use the same layout: `DIR/safety/my_box.yaml`, `DIR/profiles/bench.yaml`. A group that exists only in your directory needs a `_group.yaml`.
+
+```bash
+python main.py --config-dir ~/chuck -p bench -g safety=my_box run
+python main.py -p webcam_smoke run      # webcam + fake arm, no hardware needed
+python main.py -g machine=h200 train    # big-GPU training settings
+```
+
+Inspecting the result:
+
+```bash
+python main.py config groups                         # groups, variants, profiles
+python main.py -p bench config show runtime.control_loop.safety
+python main.py -p bench config show runtime.control_loop.safety --explain   # which file set each key
+python main.py config rebuild run.rrd                # the command line that reproduces a recording/checkpoint
+```
+
+Every composed config records its own recipe under `composition`: profile, files, group choices, overrides, and git commit. Recordings and checkpoints embed it, and `config rebuild` reads it back.
+
+Some details:
+
+- `runtime.sensors` and `runtime.perception` are **named maps** (`sensors: {front: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`front: null`) entries. Entries run in `order`, then in definition order.
+- Changing the `target` of `runtime.backend`, `runtime.policy`, or `runtime.leader` discards the old `params`. Params the new target does not take are an error.
+- A physical arm (`backend: feetech`) will not start without a workspace box. Choose a safety variant with a box, or use `-g safety=unboxed` to run without one on purpose.
+- The machine-specific settings (home pose, serial ports, calibration id) belong to a `rig` variant in your own config dir. See `configs/rig/example.yaml`. The ports can also come from `CHUCK_FOLLOWER_PORT`/`CHUCK_LEADER_PORT`.
 
 ## How to get started
 
@@ -91,15 +139,15 @@ These can be combined using the `-o env.obs_mode='["image", "object_uv", ...]` o
 python main.py train -o ..overrides... -c ..configfile...
 ```
 
-All training options are documented in the default config file `configs/default.yaml`. For the next section we will focus on the data-mixing options, which are relevant for the purposes of augmenting the simulated data with real-world data. The relevant incantations are:
+All training options are documented in the default config files under `configs/base/` (see the Configuration section below). For the next section we will focus on the data-mixing options, which are relevant for the purposes of augmenting the simulated data with real-world data. The relevant incantations are:
 
 ```
-python main.py train -o 'data.training.protected_tags=["real"]' -o data.training.tag_weights.real=2.0
+python main.py train -o 'training.data.protected_tags=["real"]' -o training.data.tag_weights.real=2.0
 ```
 
 This will instruct the replay buffer to sample real-world episodes with twice the probability of simulated episodes. The `protected_tags` option ensures that all episodes with the "real" tag are not evicted from the replay buffer. The significance of this is that during training new simulated episodes are generated and added to the replay buffer, as we can cheaply generate these on the fly. For real-world episodes this is not the case.
 
-Finally the trainer provides some options for scaling the training process. For this purpose a `config/h200.yaml` file is provided that has optimized settings for training on an NVIDIA H200 GPU. We provide our highest performing checkpoint here: (final.safetensors)[final.safetensors].
+Finally the trainer provides some options for scaling the training process. For this purpose the `machine` config group has an `h200` variant (`python main.py -g machine=h200 train ...`) with optimized settings for training on an NVIDIA H200 GPU. We provide our highest performing checkpoint here: (final.safetensors)[final.safetensors].
 
 ### Evaluation
 

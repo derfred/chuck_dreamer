@@ -45,7 +45,7 @@ class ObjectLocalizationConfig:
   intrinsics_n_frames_min:    int
   intrinsics_rms_threshold_px: float
   intrinsics_coverage_grid:   tuple[int, int]
-  intrinsics_distortion_model: int   # 0, 2, or 5 (see configs/default.yaml)
+  intrinsics_distortion_model: int   # 0, 2, or 5 (see configs/base/object_localization.yaml)
   intrinsics_fix_aspect_ratio:    bool
   intrinsics_fix_principal_point: bool
 

@@ -1,0 +1,90 @@
+# Object-localization pipeline (chuck_dreamer.real.object_localization).
+# Used by `python main.py calibrate-intrinsics` + `python main.py annotate-mat`
+# to calibrate cameras from LeRobot recordings, and by the
+# `import-lerobot --with-object-pose` stage to populate object_xy. All
+# distance values are in millimeters.
+object_localization:
+  # Camera frame key shared across calibration datasets.
+  camera_key: "observation.images.front"
+
+  # Episode indices (shared across calibration datasets).
+  episodes:
+    empty:        0   # mat + arm, no checkerboard, no object
+    object_left:  2
+    object_mid:   3
+    object_right: 4
+
+  # Checkerboard geometry. `inner_corners` is the spec's `size` field
+  # under a longer-lived name; both refer to (cols, rows) of interior
+  # intersections in cv2's convention.
+  checkerboard:
+    inner_corners: [9, 6]
+    square_mm:     25.0
+
+  # Mat fiducials — measured once on the physical mat. Set these to your
+  # actual numbers before running calibration. The pipeline asserts
+  # they are floats at startup and refuses to run otherwise. The names
+  # map to the spec's L / D / r symbols.
+  mat:
+    line_length_mm:     300.0   # L: length of each white line
+    line_separation_mm: 160.0   # D: perpendicular distance between the two lines
+    circle_radius_mm:   50.0    # r: radius of the white circle
+    circle_samples:     64      # N, matched to the UI's ellipse sample count
+    # Black-mat extent in world coords. The world origin is the midpoint
+    # of the two lines; the circle centre sits at x = +L/2. The fiducial
+    # assembly extends from x = -L/2 (far line tips) to x = +L/2 + r
+    # (circle's +X edge). Lines sit at y = ±D/2.
+    #
+    # Margins (measured on the physical mat, edges measured from the
+    # nearest fiducial extent):
+    #   * 70 mm past the circle's +X edge   (robot-side margin)
+    #   * 140 mm past the far line tips     (back side)
+    #   * 140 mm past each line             (sides)
+    #
+    # Gives world bbox: x in [-L/2 - 140, L/2 + r + 70] = [-290, +270]
+    #                   y in [-D/2 - 140, D/2 + 140] = [-220, +220].
+    extent_xmin_mm:     -290.0
+    extent_xmax_mm:     +270.0
+    extent_ymin_mm:     -220.0
+    extent_ymax_mm:     +220.0
+
+  intrinsics:
+    n_frames_target:   5       # sample this many frames from the checkerboard episode
+    n_frames_min:      5       # minimum usable checkerboard views
+    rms_threshold_px:  1.0      # warn (not fail) above this
+    coverage_grid:    [6, 4]    # >=80% of cells must contain >=1 detected corner
+    # Distortion model. 5 -> Brown-Conrady (k1, k2, p1, p2, k3); 2 ->
+    # k1+k2 only with p1=p2=k3=0; 0 -> pinhole, no distortion. With
+    # <~20 views the higher-order coefficients are not well-constrained
+    # and inflate test-time error; 2 is the safe default for sparse fits.
+    distortion_model:  5
+    # Constrain the focal-length and principal-point parameterization
+    # when views are sparse / clustered. Forcing fy = fx removes a free
+    # parameter that the optimizer otherwise burns to overfit residuals
+    # along the cluster axis; fixing the principal point at the image
+    # center is a sensible prior for most cameras. Turn both on when
+    # you have <~20 views or all views land in the same image region.
+    fix_aspect_ratio:    false
+    fix_principal_point: false
+
+  extrinsics:
+    rms_threshold_px:  1.0
+    annotation_frame:  0        # frame of episode `empty` to annotate
+
+  # Pose-estimator runtime knobs.
+  object:
+    mesh_path:        "assets/RobotLearning_Rhombicuboctahedron_Object.3mf"
+    sam2_checkpoint:  "facebook/sam2-hiera-large"
+    n_yaw_inits:      4
+    silhouette:
+      chamfer_max_iter: 100
+    edges:
+      canny_low:        50
+      canny_high:       150
+      search_range_px:  25
+      max_iter:         50
+
+  # Paths read by the `import-lerobot --with-object-pose` stage.
+  mesh_path: "assets/RobotLearning_Rhombicuboctahedron_Object.3mf"
+  use_sam2:  true   # set false to force the color-heuristic segmenter
+  device:    "auto"  # "auto" | "cpu" | "cuda" | "mps"

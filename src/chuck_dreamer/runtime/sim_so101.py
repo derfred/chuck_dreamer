@@ -47,7 +47,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, ClassVar, Mapping, Protocol
 
 import numpy as np
 
@@ -945,6 +945,8 @@ class SimSO101Backend(FeetechBackend):
   Nothing is kept or written when the runtime's recording is disabled.
   """
 
+  physical: ClassVar[bool] = False   # the arm is simulated
+
   def __init__(
     self,
     *,
@@ -1074,12 +1076,13 @@ class SimSO101Backend(FeetechBackend):
         logger.warning("sim trace without Cartesian positions: %s", exc)
     return collect_trace(self.sim, rate_hz=rate_hz or self._trace_rate_hz, tracker=tracker, fk_rate_hz=fk_rate)
 
-  def write_trace(self, path, *, recording_id: str, t0: float, application_id: str = "chuck_dreamer"):
+  def write_trace(self, path, *, recording_id: str, t0: float, application_id: str = "chuck_dreamer",
+                  metadata: Mapping[str, str] | None = None):
     """Write the ground-truth trace to ``path`` (an ``.rrd``); returns the path."""
     from .sim_trace import write_trace_rrd
 
     return write_trace_rrd(self.collect_trace(), path, recording_id=recording_id, t0=t0,
-                           application_id=application_id)
+                           application_id=application_id, metadata=metadata)
 
   def trace_path(self, output: EpisodeOutput) -> Path:
     """Where this episode's trace goes: the episode's directory, named by
@@ -1106,7 +1109,7 @@ class SimSO101Backend(FeetechBackend):
       return
     path = self.trace_path(output)
     t0   = output.t0 if output.t0 is not None else self.sim.arm.t0
-    self.write_trace(path, recording_id=output.recording_id, t0=t0)
+    self.write_trace(path, recording_id=output.recording_id, t0=t0, metadata=output.metadata)
     logger.info("wrote simulated-arm ground truth to %s", path)
 
 

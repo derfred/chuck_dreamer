@@ -1,0 +1,4 @@
+# MuJoCo physics, with an optional 3D viewer (--viewer). Params, e.g.:
+#   params: { realtime: true }
+target: "chuck_dreamer.runtime.mujoco_backend:MujocoBackend"
+params: {}

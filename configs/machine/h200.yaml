@@ -1,9 +1,9 @@
 # Overlay for the 2× H200 remote box.
 #
 # Apply with:
-#   uv run python main.py -c configs/h200.yaml train --name <run-name> [more -o flags]
+#   uv run python main.py -g machine=h200 train --name <run-name> [more -o flags]
 #
-# Anything not set here inherits from configs/default.yaml.
+# Anything not set here inherits from configs/base/.
 
 hardware:
   device: "cuda"

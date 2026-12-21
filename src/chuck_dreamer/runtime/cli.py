@@ -7,9 +7,9 @@ import logging
 import click
 from omegaconf import OmegaConf
 
-from chuck_dreamer.config import load_config
+from chuck_dreamer.config import group_variants, load_composed
 
-from ..cli import override_option
+from ..cli import config_args, override_option
 from .registry import BACKEND_SHORTHANDS, POLICY_SHORTHANDS
 
 logger = logging.getLogger(__name__)
@@ -25,11 +25,24 @@ def _policy_target(policy: str | None) -> str | None:
   return None if policy is None else POLICY_SHORTHANDS.get(policy, policy)
 
 
+def _config_args_with_backend(ctx, backend: str | None) -> tuple[dict, str | None]:
+  """The config args for ``ctx``, with ``--backend`` applied: a ``backend`` group
+  variant becomes ``-g backend=...``; anything else is returned as a target."""
+  args = config_args(ctx)
+  if backend is None:
+    return args, None
+  if backend in group_variants("backend", args["config_dirs"]):
+    args["groups"] = [*args["groups"], f"backend={backend}"]
+    return args, None
+  return args, _backend_target(backend)
+
+
 @click.command("run")
 @click.option("--backend", default=None, type=str,
-              help="Backend: the shorthands 'fake' | 'mujoco' | 'feetech' | 'sim' "
-                   "(ideal simulated SO-101 behind the real Feetech backend), or any "
-                   "import path (alias for -o runtime.backend.target=...). Ignored with --remote.")
+              help="Backend: a variant of the `backend` config group -- 'fake' | 'mujoco' | "
+                   "'feetech' | 'sim' (ideal simulated SO-101 behind the real Feetech "
+                   "backend) -- (alias for -g backend=...), or any import path (alias for "
+                   "-o runtime.backend.target=...). Ignored with --remote.")
 @click.option("--policy", "policy", default=None, type=str,
               help="Policy to drive the arm: the shorthands 'go_to_pose' | "
                    "'sine_sweep' | 'manual' | 'poses' | 'figure_eight', or any import path (alias for "
@@ -70,12 +83,13 @@ def run_cmd(ctx, backend, policy, leader_port, remote, viewer, duration_s, log_d
   if leader_port is not None and policy is None:
     policy = "manual"
 
-  cfg = load_config(
-    ctx.obj["config_path"],
+  args, backend_target = _config_args_with_backend(ctx, backend)
+  composed = load_composed(
+    **args,
     overrides=overrides,
     aliases={
       "seed":                       seed,
-      "runtime.backend.target":     _backend_target(backend),
+      "runtime.backend.target":     backend_target,
       "runtime.policy.target":      _policy_target(policy),
       "runtime.leader.enabled":     leader_enabled,
       "runtime.leader.target":      leader_target,
@@ -86,6 +100,7 @@ def run_cmd(ctx, backend, policy, leader_port, remote, viewer, duration_s, log_d
       "runtime.logging.enabled":    log,
     },
   )
+  cfg = composed.cfg
 
   if remote is not None:
     # Client-server mode: the plant (backend, control loop, sensors, recording)
@@ -109,6 +124,9 @@ def run_cmd(ctx, backend, policy, leader_port, remote, viewer, duration_s, log_d
 
   click.echo("Runtime config:")
   click.echo(OmegaConf.to_yaml(cfg.runtime))
+  click.echo("Safety settings from:")
+  for path, sources in composed.explain("runtime.control_loop.safety"):
+    click.echo(f"  {path.removeprefix('runtime.control_loop.safety.')}: {sources[-1]}")
   Runtime(cfg).run()
 
 
@@ -116,8 +134,9 @@ def run_cmd(ctx, backend, policy, leader_port, remote, viewer, duration_s, log_d
 @click.option("--socket", "socket_path", default=None, type=str, metavar="PATH",
               help="Unix socket to listen on (alias for -o runtime.server.socket_path=...).")
 @click.option("--backend", default=None, type=str,
-              help="Backend: the shorthands 'fake' | 'mujoco' | 'feetech' | 'sim', or any "
-                   "import path (alias for -o runtime.backend.target=...).")
+              help="Backend: a variant of the `backend` config group -- 'fake' | 'mujoco' | "
+                   "'feetech' | 'sim' -- (alias for -g backend=...), or any import path "
+                   "(alias for -o runtime.backend.target=...).")
 @click.option("--viewer/--no-viewer", "viewer", default=None,
               help="Open the MuJoCo 3D viewer (MujocoBackend only). Off by default.")
 @click.option("--log-dir", "--rrd-dir", "log_dir", default=None, type=str,
@@ -132,17 +151,22 @@ def serve_cmd(ctx, socket_path, backend, viewer, log_dir, seed, overrides):
   the backend disconnected (and torque dropped)."""
   from chuck_dreamer.runtime.server import RuntimeServer
 
-  cfg = load_config(
-    ctx.obj["config_path"],
+  args, backend_target = _config_args_with_backend(ctx, backend)
+  composed = load_composed(
+    **args,
     overrides=overrides,
     aliases={
       "seed":                       seed,
-      "runtime.backend.target":     _backend_target(backend),
+      "runtime.backend.target":     backend_target,
       "runtime.viewer.enabled":     viewer,
       "runtime.logging.dir":        log_dir,
       "runtime.server.socket_path": socket_path,
     },
   )
+  cfg = composed.cfg
   click.echo("Runtime server config:")
   click.echo(OmegaConf.to_yaml(cfg.runtime))
+  click.echo("Safety settings from:")
+  for path, sources in composed.explain("runtime.control_loop.safety"):
+    click.echo(f"  {path.removeprefix('runtime.control_loop.safety.')}: {sources[-1]}")
   RuntimeServer(cfg).serve()

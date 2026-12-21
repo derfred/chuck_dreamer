@@ -1,0 +1,16 @@
+# Webcam proof-of-life: stream one real camera into the runtime's .rrd.
+#
+#   python main.py -p webcam_smoke run --duration 10
+#
+# Then open the recording (path is logged at startup, under runtime.logging.dir)
+# with `rerun <file>.rrd` and look for a moving image at camera/image.
+#
+# Pick the camera on the command line, e.g. for the Azure Kinect DK's color
+# camera (a plain UVC device; it has no 640x480 mode, its smallest is
+# 1280x720):
+#   -o runtime.sensors.front.params.device=/dev/v4l/by-id/<azure-kinect-color> \
+#   -o runtime.sensors.front.params.render_size=720x1280 \
+#   -o runtime.sensors.front.params.fourcc=MJPG
+defaults:
+  - backend: fake
+  - perception: webcam

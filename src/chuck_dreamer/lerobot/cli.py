@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 import click
 
+from chuck_dreamer.cli import config_args
 from chuck_dreamer.config import load_config
 from chuck_dreamer.lerobot.episode_spec import EpisodeSpec
 from .pipeline import Run
@@ -191,7 +192,7 @@ def import_lerobot_run_cmd(ctx, repo_id, output, fmt,
   for the importer).
   """
   spec   = EpisodeSpec.parse(repo_id, allow_frames=False, command="import-lerobot run")
-  cfg    = load_config(ctx.obj["config_path"])
+  cfg    = load_config(**config_args(ctx))
   params = dict(with_ee_pos=with_ee_pos, with_object_pose=with_object_pose, with_table_frame=with_table_frame, no_video=no_video)
   run    = Run(cfg, spec, params)
 
@@ -221,7 +222,7 @@ def import_lerobot_doctor_cmd(ctx, repo_id,
   from .doctor import doctor_run
 
   spec   = EpisodeSpec.parse(repo_id, allow_frames=False, command="import-lerobot doctor")
-  cfg    = load_config(ctx.obj["config_path"])
+  cfg    = load_config(**config_args(ctx))
   params = dict(with_ee_pos=with_ee_pos, with_object_pose=with_object_pose, with_table_frame=with_table_frame, no_video=no_video)
   run    = Run(cfg, spec, params)
 
@@ -264,7 +265,7 @@ def extract_table_to_arm_cmd(ctx, repo_id, variant, force):
       f"#EPISODES portion of {repo_id!r} (the touchpoint episodes are "
       "selected by the variant).")
 
-  cfg   = load_config(ctx.obj["config_path"])
+  cfg   = load_config(**config_args(ctx))
   run   = Run(cfg, spec, params={})
   store = run.ctx.store
   if store is None:
