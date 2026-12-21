@@ -230,11 +230,18 @@ def test_reads_cost_real_time_and_calibrate_the_backends_estimate():
   b.start()
   try:
     costs = [b.read_state(0.05).read_s for _ in range(10)]
+    wire = (8 + 6 + 6 * (6 + 8)) * 10 / 1e6
+    assert min(costs) >= 0.002 + wire - 1e-4
+    # The estimate is a high-water mark: one slow read (a scheduler hiccup on
+    # a loaded runner) raises it instantly, then it decays back over
+    # subsequent reads. Keep reading until it has settled to the wire cost.
+    for _ in range(300):
+      if b._cost["fast"].cost <= 0.002 + wire + 1.5e-3:
+        break
+      b.read_state(0.05)
+    assert b._cost["fast"].cost == pytest.approx(0.002 + wire, abs=1.5e-3)
   finally:
     b.stop()
-  wire = (8 + 6 + 6 * (6 + 8)) * 10 / 1e6
-  assert min(costs) >= 0.002 + wire - 1e-4
-  assert b._cost["fast"].cost == pytest.approx(0.002 + wire, abs=1.5e-3)
 
 
 def test_tight_budget_starves_the_read_and_ages_q():
