@@ -15,6 +15,7 @@ import pytest
 from chuck_dreamer.runtime.control_mode import (
   ControlMode,
   ControlModeMachine,
+  EstopLatch,
   InvalidTransition,
 )
 
@@ -66,7 +67,7 @@ def test_release_is_refused_mid_coast_down():
 def test_braked_outside_braking_is_ignored():
   """A late completion must not pull an e-stopped arm back to merely-braked."""
   m = ControlModeMachine()
-  m.request_estop()
+  m.latch_estop("test")
   assert m.braked() is ControlMode.ESTOP
   assert ControlModeMachine().braked() is ControlMode.NORMAL
 
@@ -83,19 +84,20 @@ def test_estop_from_every_mode():
   ):
     m = ControlModeMachine()
     setup(m)
-    assert m.request_estop() is ControlMode.ESTOP
+    assert m.latch_estop("test")
+    assert m.mode is ControlMode.ESTOP
 
 
 def test_estop_outranks_a_graceful_stop():
   """Downgrading to BRAKING would command motion on an e-stopped arm."""
   m = ControlModeMachine()
-  m.request_estop()
+  m.latch_estop("test")
   assert m.request_brake() is ControlMode.ESTOP
 
 
 def test_estop_release_returns_to_normal():
   m = ControlModeMachine()
-  m.request_estop()
+  m.latch_estop("test")
   assert m.release() is ControlMode.NORMAL
 
 
@@ -107,6 +109,46 @@ def test_illegal_direct_transition_raises():
   m = ControlModeMachine()
   with pytest.raises(InvalidTransition):
     m._to(ControlMode.BRAKED)      # NORMAL cannot jump the coast-down
+
+
+# -- the latch: why the machine is frozen ------------------------------------
+
+
+def test_the_latch_records_the_reason_and_payload():
+  m = ControlModeMachine()
+  assert m.latch_estop("operator pressed stop", payload={"button": 3})
+  mode, latch = m.snapshot()
+  assert mode is ControlMode.ESTOP
+  assert latch == EstopLatch("operator pressed stop", {"button": 3})
+
+
+def test_a_second_latch_is_refused_and_keeps_the_first():
+  """A latched stop is announced once, no matter how many threads request it."""
+  m = ControlModeMachine()
+  assert m.latch_estop("first", payload=1)
+  assert not m.latch_estop("second", payload=2)
+  assert m.snapshot()[1] == EstopLatch("first", 1)
+
+
+def test_the_latch_dies_on_the_edge_out_of_estop():
+  m = ControlModeMachine()
+  m.latch_estop("test", payload=1)
+  m.release()
+  assert m.snapshot() == (ControlMode.NORMAL, None)
+
+
+def test_update_latch_refreshes_the_payload():
+  m = ControlModeMachine()
+  m.latch_estop("test", payload={"ee_pos": (0.0, 0.0, 0.0)})
+  m.update_latch(lambda old: {"ee_pos": (1.0, 2.0, 3.0), "seen": old["ee_pos"]})
+  assert m.snapshot()[1].payload == {"ee_pos": (1.0, 2.0, 3.0), "seen": (0.0, 0.0, 0.0)}
+  assert m.snapshot()[1].reason == "test"          # the reason is kept
+
+
+def test_update_latch_is_a_no_op_when_not_latched():
+  m = ControlModeMachine()
+  m.update_latch(lambda old: 1)                     # must not create a latch
+  assert m.snapshot() == (ControlMode.NORMAL, None)
 
 
 # -- wait_for ----------------------------------------------------------------
@@ -168,7 +210,7 @@ def test_take_does_not_flag_an_idempotent_request():
 def test_take_edge_survives_until_read():
   """Transitions between reads still surface: the flag latches, it does not decay."""
   m = ControlModeMachine()
-  m.request_estop()
+  m.latch_estop("test")
   m.release()                                        # two transitions, no read
   assert m.take() == (ControlMode.NORMAL, True)
   assert m.take() == (ControlMode.NORMAL, False)
