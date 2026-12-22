@@ -8,8 +8,11 @@ across the actual process boundary (threads here, processes on the robot).
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -277,3 +280,21 @@ def test_unknown_session_options_are_rejected_before_start(server, tmp_path):
     assert server._session is None
   finally:
     ctl.close()
+
+
+def test_status_endpoint_is_served_for_the_life_of_the_plant(tmp_path, fake_rerun):
+  srv = RuntimeServer(_cfg(tmp_path, status_server={"enabled": True, "host": "127.0.0.1", "port": 0}))
+  assert srv.plant.status_server is not None
+  host, port = srv.plant.status_server.address
+  url = f"http://{host}:{port}/state"
+  srv.start()
+  try:
+    with urllib.request.urlopen(url, timeout=2.0) as resp:   # no session needed
+      assert json.load(resp)["arm"]["mode"] == "normal"
+    assert srv.plant.control_loop.request_estop()
+    with urllib.request.urlopen(url, timeout=2.0) as resp:
+      assert json.load(resp)["state"] == "stopped"
+  finally:
+    srv.shutdown()
+  with pytest.raises(urllib.error.URLError):
+    urllib.request.urlopen(url, timeout=2.0)

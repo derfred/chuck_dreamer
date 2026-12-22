@@ -586,6 +586,43 @@ def test_real_fk_folded_rest_pose_reaches_a_box_in_front_through_the_funnel():
     np.testing.assert_allclose(q, rest, atol=1e-6)
 
 
+# -- breach status ------------------------------------------------------------
+
+
+def test_status_reports_the_breach_behind_the_latch_and_clears_it_on_release():
+  backend, loop = _teleported_out(_limiter())
+  try:
+    assert _wait_for(lambda: loop.status().breach is not None)
+    status = loop.status()
+    assert status.mode is ControlMode.ESTOP
+    assert status.breach.outside_by_m == pytest.approx(0.5)
+    assert len(status.breach.ee_pos) == 3
+
+    # A release with the tip still outside re-latches: the breach stays shown.
+    loop.release(timeout=0.5)
+    assert _wait_for(lambda: loop.mode is ControlMode.ESTOP and loop.status().breach is not None)
+
+    backend.write_positions(_q(0.5, 0.5, 0.5))
+    assert loop.release(timeout=1.0)
+    assert _wait_for(lambda: loop.status().breach is None)
+    assert loop.status().mode is ControlMode.NORMAL
+  finally:
+    loop.stop()
+    backend.stop()
+
+
+def test_status_has_no_breach_for_an_operator_estop():
+  backend, loop = _running_loop(_q(0.5, 0.5, 0.5), _limiter())
+  try:
+    assert loop.request_estop()
+    status = loop.status()
+    assert status.mode is ControlMode.ESTOP
+    assert status.breach is None
+  finally:
+    loop.stop()
+    backend.stop()
+
+
 # -- the funnel is a corridor, not a hull --------------------------------------
 #
 # The bench of 2026-12-19: a box in front of the arm, the folded rest pose's

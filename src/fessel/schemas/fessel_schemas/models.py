@@ -489,12 +489,59 @@ class AnomalyLogEntry(BaseModel):
   payload: dict = Field(default_factory=dict)
 
 
+class ArmMode(str, Enum):
+  """The chuck_dreamer runtime's control-loop mode (ControlModeMachine).
+
+  NORMAL tracks the policy; BRAKING/BRAKED are a deliberate coast-to-rest (the
+  Jetson `state` reads `paused`); ESTOP is a latched freeze that needs an
+  explicit release (`state` reads `stopped`).
+  """
+
+  normal = "normal"
+  braking = "braking"
+  braked = "braked"
+  estop = "estop"
+
+
+class ArmBreach(BaseModel):
+  """The workspace breach that latched the current e-stop.
+
+  `ee_pos` is the latest measured end-effector tip outside the box (arm frame,
+  metres) and `outside_by_m` its distance outside; `tick`/`t_wall` are when the
+  breach was first detected. Present only while the breach holds the arm: it
+  clears once a release has returned the loop to `normal`.
+  """
+
+  ee_pos: list[float]
+  outside_by_m: float
+  tick: int | None = None
+  t_wall: float | None = None
+
+
+class ArmState(BaseModel):
+  """Read-only safety/control view of the arm: the `arm` block of the Jetson's
+  GET /state (chuck_dreamer `runtime.status_server`).
+
+  Not a field of StateResponse: `jetson` stays an opaque pass-through, and the
+  dashboard validates `jetson.arm` against this model on its own, so a Jetson
+  that sends no (or an off-contract) `arm` block degrades to "arm state
+  unknown" instead of failing the whole /state poll. `faults` are FaultFlags
+  names (e.g. OVER_TEMP, OVER_LOAD, UNDER_VOLT, STALE_Q).
+  """
+
+  mode: ArmMode
+  faults: list[str] = Field(default_factory=list)
+  breach: ArmBreach | None = None
+  ticks: int | None = None
+
+
 class StateResponse(BaseModel):
   """Body of supervisor GET /state and backend GET /api/state (S3.3).
 
   `jetson` is whatever the Jetson's GET /state returned (opaque to the
   backend and dashboard — supervisor caches it and passes it through);
-  `null` when the Jetson has not been reached yet.
+  `null` when the Jetson has not been reached yet. A chuck_dreamer runtime
+  adds an `arm` block there (see ArmState), validated by the dashboard only.
 
   Slice 4 adds `recording` (the retained recording-state topic, cached) and
   `upload_backlog` (the V4.8 gauges, cached) so the dashboard's recording

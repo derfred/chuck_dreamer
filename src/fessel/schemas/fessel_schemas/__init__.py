@@ -19,6 +19,9 @@ so every producer and consumer of the form agrees on it.
 
 from .models import (
     AnomalyLogEntry,
+    ArmBreach,
+    ArmMode,
+    ArmState,
     AnomalyRecordingEvent,
     AnomalyRecordingMetadata,
     AnomalyType,
@@ -61,6 +64,9 @@ from .version import fessel_version
 
 __all__ = [
     "AnomalyLogEntry",
+    "ArmBreach",
+    "ArmMode",
+    "ArmState",
     "AnomalyRecordingEvent",
     "AnomalyRecordingMetadata",
     "AnomalyType",

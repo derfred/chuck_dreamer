@@ -39,6 +39,7 @@ from ..policy import Action, Policy
 from .backend import RobotBackend, ViewableBackend
 from .control_channel import ControlChannel
 from .control_loop import ControlLoop, build_control_config
+from .status_server import StatusServer, build_status_server
 from .modalities import (
   RuntimeObservation,
   check_required,
@@ -184,6 +185,9 @@ class Plant:
     self.channel      = ControlChannel()
     self.telemetry    = TelemetryQueue(maxsize=int(rt_cfg.logging.queue_maxsize))
     self.control_loop = ControlLoop(build_control_config(rt_cfg, n_joints=self.backend.n_joints), self.backend, self.channel, self.telemetry)
+    # Read-only HTTP view of the loop's safety state (off by default). Bound
+    # here so a port clash fails before any thread starts.
+    self.status_server: StatusServer | None = build_status_server(rt_cfg.get("status_server"), self.control_loop.status)
     self.leader       = self._build_leader(rt_cfg)
 
     # Observation half (M3): sensors + perception pipeline, then compose the
@@ -200,6 +204,8 @@ class Plant:
     for s in self.sensors:   # after backend: SimCameraSensor renders its model/data
       s.start()
     self.control_loop.start()
+    if self.status_server is not None:
+      self.status_server.start()
     if self.leader is not None:
       self.leader.start()
 
@@ -208,6 +214,8 @@ class Plant:
     if not self.control_loop.stop_for_shutdown():
       logger.warning("control loop did not come to rest in time; tearing down anyway")
     self.control_loop.stop()
+    if self.status_server is not None:   # after the loop: it reports the brake/e-stop above
+      self.status_server.stop()
     for s in self.sensors:
       s.stop()
     if self.leader is not None:
@@ -367,6 +375,7 @@ class Runtime:
     self.channel       = self.plant.channel
     self.telemetry     = self.plant.telemetry
     self.control_loop  = self.plant.control_loop
+    self.status_server = self.plant.status_server
     self.leader        = self.plant.leader
     self.sensors       = self.plant.sensors
     self.perception    = self.plant.perception
@@ -417,6 +426,8 @@ class Runtime:
       s.start()
     self.sink.start(self.output.recording_id)
     self.control_loop.start()
+    if self.status_server is not None:
+      self.status_server.start()
     if self.leader is not None:
       self.leader.start()
     self.policy_loop.start()
@@ -457,6 +468,8 @@ class Runtime:
     if not self.control_loop.stop_for_shutdown():
       logger.warning("control loop did not come to rest in time; tearing down anyway")
     self.control_loop.stop()
+    if self.status_server is not None:   # last: it reports the brake/e-stop above
+      self.status_server.stop()
     self.backend.stop()
     self.sink.stop()  # drains both queues + flushes the .rrd (one per episode)
     self._end_episode()
