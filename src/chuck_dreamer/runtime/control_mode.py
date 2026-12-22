@@ -2,13 +2,16 @@
 
 The trajectory-era replacement for the old ``ControlKernel`` mode enum: a
 small, self-contained machine the control loop advances once per tick. It
-owns *what mode the loop is in* and nothing else — no trajectory, no backend,
-no clock — so the transition table is testable without threads.
+owns *what mode the loop is in* and, while latched in ESTOP, *why* — no
+trajectory, no backend, no clock — so the transition table is testable
+without threads.
 
 Two request paths lead out of NORMAL:
 
-* ``request_estop()`` — an immediate latched freeze. The loop stops commanding
-  motion at once; nothing leaves ESTOP until ``release()``.
+* ``latch_estop(reason, payload)`` — an immediate latched freeze, recording
+  why. The loop stops commanding motion at once; nothing leaves ESTOP until
+  ``release()``. Returns whether this call performed the latch, so the owner
+  can announce the transition exactly once.
 * ``request_brake()`` — a graceful stop. The loop plans a coast-to-stop
   segment (BRAKING) and reports BRAKED once that segment has played out.
 
@@ -17,12 +20,12 @@ has not noticed the request cannot drive the arm out of a stopped state.
 
 ::
 
-    NORMAL   --request_estop--> ESTOP    --release--> NORMAL
+    NORMAL   --latch_estop--> ESTOP    --release--> NORMAL
     NORMAL   --request_brake--> BRAKING  --braked---> BRAKED --release--> NORMAL
-    BRAKING  --request_estop--> ESTOP           (escalation always wins)
-    BRAKED   --request_estop--> ESTOP
+    BRAKING  --latch_estop--> ESTOP           (escalation always wins)
+    BRAKED   --latch_estop--> ESTOP
 
-Two observation paths come out of it, for the two kinds of caller:
+Three observation paths come out of it, for the kinds of caller:
 
 * ``wait_for`` blocks until the loop reaches a mode — it is how the loop's
   owner observes that a requested stop actually landed, rather than sleeping
@@ -30,6 +33,8 @@ Two observation paths come out of it, for the two kinds of caller:
 * ``take`` returns the mode *and* whether it just changed, for the control
   thread, which plans on the edge (entering BRAKING plans one coast-to-stop)
   but executes on every tick after it.
+* ``snapshot`` returns the mode and its latch under one lock, for observers
+  (the status endpoint) that want a consistent pair.
 
 ``mode`` is the passive peek: unlike ``take`` it leaves the edge unconsumed,
 so an observer can never swallow the transition the control thread plans on.
@@ -38,7 +43,9 @@ so an observer can never swallow the transition the control thread plans on.
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Callable
 
 
 class ControlMode(Enum):
@@ -67,20 +74,38 @@ class InvalidTransition(RuntimeError):
   """An illegal mode change was attempted (e.g. NORMAL straight to BRAKED)."""
 
 
+@dataclass(frozen=True, slots=True)
+class EstopLatch:
+  """Why the machine is latched in ESTOP: a reason, plus an opaque payload.
+
+  The payload is whatever the owner wants observers to see about the stop —
+  the control loop puts its ``BreachRecord`` there. The machine clears the
+  latch on the edge out of ESTOP, so it exists only while the machine is
+  latched; a machine that starts in ESTOP has no latch.
+  """
+  reason:  str
+  payload: Any = None
+
+
 class ControlModeMachine:
   """Thread-safe mode state for the control loop.
 
   Requests come from any thread; the transitions that *advance* the machine
   (``braked``) are driven by the control thread as its trajectory progresses.
   Every mutation is under one lock and notifies waiters, so ``wait_for`` never
-  misses an edge that happened between the check and the wait.
+  misses an edge that happened between the check and the wait. The ESTOP
+  latch lives under the same lock as the mode, so ``snapshot`` readers never
+  see a mode and a latch from different sides of a transition.
   """
 
   def __init__(self, mode: ControlMode = ControlMode.NORMAL) -> None:
     self._mode = mode
     # Whether _mode changed since the last take(); see that method.
     self._entered = False
-    self._cond = threading.Condition(threading.Lock())
+    # The ESTOP latch: why the machine is frozen, None when not latched.
+    self._latch: EstopLatch | None = None
+    # An RLock so latch_estop can check-and-transition inside one hold.
+    self._cond = threading.Condition(threading.RLock())
 
   @property
   def mode(self) -> ControlMode:
@@ -97,14 +122,39 @@ class ControlModeMachine:
       if target not in _TRANSITIONS[self._mode]:
         raise InvalidTransition(f"cannot go from {self._mode.value} to {target.value}")
       self._mode    = target
+      if target is not ControlMode.ESTOP:
+        self._latch = None        # the latch dies on the edge out of ESTOP
       self._entered = True
       self._cond.notify_all()
       return self._mode
 
-  def request_estop(self) -> ControlMode:
-    """Latch an immediate freeze. Legal from every mode; never refused —
-    escalating to a hard stop must not depend on what the loop was doing."""
-    return self._to(ControlMode.ESTOP)
+  def latch_estop(self, reason: str, payload: Any = None) -> bool:
+    """Latch an immediate freeze, recording why.
+
+    Legal from every mode; never refused — escalating to a hard stop must not
+    depend on what the loop was doing. Returns True when this call performed
+    the latch; False when the machine was already in ESTOP, in which case the
+    existing latch — its reason and payload — is left untouched, so a latched
+    stop is announced exactly once no matter how many threads request it.
+    """
+    with self._cond:
+      if self._mode is ControlMode.ESTOP:
+        return False
+      self._to(ControlMode.ESTOP)
+      self._latch = EstopLatch(reason, payload)
+      return True
+
+  def update_latch(self, fn: Callable[[Any], Any]) -> None:
+    """Refresh the latch's payload: replace it with ``fn(old)``, under the lock.
+
+    No-op when the machine is not latched. Lets the owner update measurement
+    fields of the payload — the loop refreshes the breach's latest tip
+    position while the stop holds — without a read-modify-write race against
+    ``snapshot`` readers.
+    """
+    with self._cond:
+      if self._latch is not None:
+        self._latch = EstopLatch(self._latch.reason, fn(self._latch.payload))
 
   def request_brake(self) -> ControlMode:
     """Ask for a graceful coast-to-stop.
@@ -143,6 +193,11 @@ class ControlModeMachine:
     return self._to(ControlMode.NORMAL)
 
   # -- observation ----------------------------------------------------------
+
+  def snapshot(self) -> tuple[ControlMode, EstopLatch | None]:
+    """The mode and its latch under one lock, for observers wanting both."""
+    with self._cond:
+      return self._mode, self._latch
 
   def take(self) -> tuple[ControlMode, bool]:
     """The current mode, plus whether this is the first read since it changed."""

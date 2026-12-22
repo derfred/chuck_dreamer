@@ -100,6 +100,31 @@ describe("status panel removed (moved to the navbar Pi-health indicator)", () =>
   });
 });
 
+describe("arm state panel", () => {
+  it("shows arm state unknown when the Jetson reports no arm block", async () => {
+    await renderReady();
+    expect(screen.getByText("Arm state unknown")).toBeTruthy();
+  });
+
+  it("shows the arm mode, faults and a workspace breach from the jetson state", async () => {
+    const jetson = STATE.jetson as Record<string, unknown>;
+    jetson.arm = {
+      mode: "estop",
+      faults: ["OVER_LOAD"],
+      breach: { ee_pos: [0, 0, 0.5], outside_by_m: 0.02, tick: 3, t_wall: 1 },
+      ticks: 4,
+    };
+    try {
+      await renderReady();
+      expect(screen.getByLabelText("arm mode").textContent).toBe("ESTOP");
+      expect(screen.getByText("Faults: OVER_LOAD")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toContain("outside by 20.0 mm");
+    } finally {
+      delete jetson.arm;
+    }
+  });
+});
+
 // Click a control button and flush the resulting async state update.
 async function clickAndFlush(label: string) {
   await act(async () => {

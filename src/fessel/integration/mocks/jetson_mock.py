@@ -14,7 +14,11 @@ Contract (mirrors J3.1 exactly, including the resume-when-not-paused 409):
   POST /control/pause   -> 200 {"state": "paused"}
   POST /control/stop    -> 200 {"state": "stopped"}
   POST /control/resume  -> 200 {"state": "active"}   | 409 if not currently paused
-  GET  /state           -> 200 {"state": <current>, "home": true}
+  GET  /state           -> 200 {"state": <current>, "home": true, "arm": {...}}
+
+The `arm` block mirrors chuck_dreamer's runtime.status_server (fessel_schemas
+ArmState): a healthy arm -- mode `normal`, no faults, no breach -- so the
+integration env exercises the dashboard's arm panel end-to-end.
 
 In-memory state; a single replica (the mock is stateful per the test run, like
 the real device). Listens on :8080 by default (JETSON_MOCK_LISTEN_PORT to
@@ -40,6 +44,9 @@ PORT = int(os.environ.get("JETSON_MOCK_LISTEN_PORT", "8080"))
 # begins).
 _state = {"value": "active"}
 
+# Static: the mock models the control API, not the arm's safety loop.
+_ARM = {"mode": "normal", "faults": [], "breach": None, "ticks": 0}
+
 
 class Handler(BaseHTTPRequestHandler):
   def _send(self, code: int, body: dict) -> None:
@@ -52,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
 
   def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler dispatch name
     if self.path == "/state":
-      self._send(200, {"state": _state["value"], "home": True})
+      self._send(200, {"state": _state["value"], "home": True, "arm": _ARM})
     elif self.path == "/healthz":
       self._send(200, {"status": "ok"})
     else:

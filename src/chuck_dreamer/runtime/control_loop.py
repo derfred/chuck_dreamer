@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,32 @@ from .workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BreachRecord:
+  """The workspace breach that latched the current e-stop."""
+  ee_pos:       tuple[float, float, float]  # latest measured tip outside the box, arm frame, m
+  outside_by_m: float                       # its distance outside the box, metres
+  tick:         int                         # tick the breach was first detected
+  t_wall:       float                       # time.time() when it was first detected
+
+
+@dataclass(frozen=True, slots=True)
+class LoopStatus:
+  """A snapshot of the loop's safety state, for observers.
+
+  ``mode`` and ``breach`` come from the mode machine under one lock, so they
+  cannot tear. ``breach`` is the breach behind the current latch: it is set
+  when a breach latches the e-stop and cleared on the edge back to NORMAL, so
+  it is ``None`` whenever the arm is not held by a breach. A release while the
+  tip is still outside re-latches on the next tick and records a fresh breach.
+  ``faults`` is the latest published measurement, read separately.
+  """
+  mode:   ControlMode
+  faults: FaultFlags
+  breach: BreachRecord | None
+  ticks:  int
 
 
 def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
@@ -104,6 +131,17 @@ class ControlLoop(PacedLoop):
     """What the loop is currently doing."""
     return self._modes.mode
 
+  def status(self) -> LoopStatus:
+    """Snapshot of mode, latest fault flags and the latching breach (any thread)."""
+    state = self._channel.state()
+    mode, latch = self._modes.snapshot()
+    return LoopStatus(
+      mode=mode,
+      faults=FaultFlags(state.faults) if state is not None else FaultFlags.NONE,
+      breach=latch.payload if latch is not None else None,
+      ticks=self._ticks,
+    )
+
   def request_estop(self, timeout: float | None = 1.0, *, reason: str = "requested") -> bool:
     """Latch an immediate freeze; block until the loop has stopped commanding.
 
@@ -115,11 +153,12 @@ class ControlLoop(PacedLoop):
     return self._await(ControlMode.ESTOP, timeout)
 
   def _latch_estop(self, reason: str) -> None:
-    """Latch the e-stop; emit an ``estop`` event only if it was not already latched."""
-    already = self._modes.mode is ControlMode.ESTOP
-    self._modes.request_estop()
-    if not already:
-      self._telemetry.emit_event("estop", tick=self._ticks, detail=f"{reason}; holding, release() required")
+    """Latch the e-stop; emit an ``estop`` event only on a fresh latch."""
+    if self._modes.latch_estop(reason):
+      self._emit_estop_event(reason)
+
+  def _emit_estop_event(self, reason: str) -> None:
+    self._telemetry.emit_event("estop", tick=self._ticks, detail=f"{reason}; holding, release() required")
 
   def stop_for_shutdown(self, timeout: float | None = 1.0) -> bool:
     """Bring the arm to rest for teardown; block until it is. Returns whether that happened within ``timeout``."""
@@ -218,14 +257,31 @@ class ControlLoop(PacedLoop):
     """Latch an e-stop for a workspace breach, announcing it once.
 
     Called from the control thread each tick the tip is measured outside the
-    box, so the event is emitted only on the transition: a latched e-stop that
-    re-announced itself at the control rate would bury the rest of the log.
+    box, so the events are emitted only on the transition: a latched e-stop
+    that re-announced itself at the control rate would bury the rest of the
+    log. The latch and its record live in the mode machine; while the stop
+    holds, this only refreshes the record's latest measured position.
     """
-    if self._modes.mode is ControlMode.ESTOP:
-      return
-    detail = f"ee={np.round(ws.ee_pos, 4).tolist()} outside_by={ws.breach_m:.4f}m"
-    self._telemetry.emit_event("workspace_breach", tick=self._ticks, detail=detail)
-    self._latch_estop("workspace breach")
+    x, y, z = (float(v) for v in np.asarray(ws.ee_pos, dtype=np.float64).reshape(3))
+    ee      = (x, y, z)
+    outside = float(ws.breach_m)
+    tick    = self._ticks
+    t_wall  = time.time()
+
+    def refresh(old: Any) -> BreachRecord:
+      # Keep the first detection's tick and t_wall; update where the tip is now.
+      first = old if isinstance(old, BreachRecord) else None
+      return BreachRecord(
+        ee_pos=ee, outside_by_m=outside,
+        tick=tick if first is None else first.tick,
+        t_wall=t_wall if first is None else first.t_wall)
+
+    if self._modes.latch_estop("workspace breach", refresh(None)):
+      detail = f"ee={np.round(ws.ee_pos, 4).tolist()} outside_by={ws.breach_m:.4f}m"
+      self._telemetry.emit_event("workspace_breach", tick=self._ticks, detail=detail)
+      self._emit_estop_event("workspace breach")
+    else:
+      self._modes.update_latch(refresh)
 
   def _check_stops(self, mode: ControlMode, entered: bool, trajectory: ControlTrajectory, state: ControlState) -> ControlTrajectory | None:
     """The trajectory that *replaces* the running one, or ``None`` to keep it.
