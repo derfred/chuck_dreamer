@@ -318,36 +318,37 @@ class RuntimeServer:
       )
       self._session = session
 
-    # Swap the idle drain sink for the session's recording sink.
-    if self._idle_sink is not None:
-      self._idle_sink.stop()
-      self._idle_sink = None
-    for c in self._episode_aware():
-      c.on_episode_start(output)
-    sink.start(output.recording_id)
+      # A concurrent stop must wait until the policy thread has started.
+      # Swap the idle drain sink for the session's recording sink.
+      if self._idle_sink is not None:
+        self._idle_sink.stop()
+        self._idle_sink = None
+      for c in self._episode_aware():
+        c.on_episode_start(output)
+      sink.start(output.recording_id)
 
-    # A session always starts from a released (or already normal) control loop;
-    # a latched ESTOP is only cleared by an explicit release RPC.
-    if self.plant.control_loop.mode is ControlMode.BRAKED:
-      if not self.plant.control_loop.release(timeout=2.0):
-        raise RuntimeError("control loop did not leave BRAKED; release it explicitly")
+      # A session always starts from a released (or already normal) control loop;
+      # a latched ESTOP is only cleared by an explicit release RPC.
+      if self.plant.control_loop.mode is ControlMode.BRAKED:
+        if not self.plant.control_loop.release(timeout=2.0):
+          raise RuntimeError("control loop did not leave BRAKED; release it explicitly")
 
-    session.loop.start()   # sends the reset frame to the client
-    self.plant.telemetry.emit_event(
-      "session_start", detail=f"policy={policy_name} recording={output.path}")
+      session.loop.start()   # sends the reset frame to the client
+      self.plant.telemetry.emit_event(
+        "session_start", detail=f"policy={policy_name} recording={output.path}")
 
-    if duration_s is not None:
-      threading.Thread(
-        target=self._duration_timer, args=(session, duration_s),
-        name="runtime-session-timer", daemon=True).start()
+      if duration_s is not None:
+        threading.Thread(
+          target=self._duration_timer, args=(session, duration_s),
+          name="runtime-session-timer", daemon=True).start()
 
-    return {
-      "session_id": self._session_seq,
-      "policy":     policy_name,
-      "recording":  str(output.path) if output.enabled else None,
-      "duration_s": duration_s,
-      "policy_rate_hz": rate_hz,
-    }
+      return {
+        "session_id": self._session_seq,
+        "policy":     policy_name,
+        "recording":  str(output.path) if output.enabled else None,
+        "duration_s": duration_s,
+        "policy_rate_hz": rate_hz,
+      }
 
   def _stop_session(self, params: dict[str, Any]) -> dict[str, Any]:
     with self._session_lock:
@@ -367,20 +368,20 @@ class RuntimeServer:
       if self._session is not session:
         return
       self._session = None
-    session.end_event.set()
-    session.policy.close()          # unblocks a pending act() immediately
-    session.loop.stop()
-    self.plant.control_loop.stop_for_shutdown(timeout=2.0)
-    for c in self._episode_aware():
-      try:
-        c.on_episode_end(session.output.with_t0(session.sink.t0))
-      except Exception:                                   # noqa: BLE001
-        logger.exception("%s failed to finish its episode output", type(c).__name__)
-    session.sink.stop()              # drains + flushes the episode's .rrd
-    if self._idle_sink is None:
-      self._idle_sink = DiscardSink(self.plant.telemetry)
-      self._idle_sink.start()
-    self.plant.telemetry.emit_event("session_end", detail=f"reason={reason}")
+      session.end_event.set()
+      session.policy.close()          # unblocks a pending act() immediately
+      session.loop.stop()
+      self.plant.control_loop.stop_for_shutdown(timeout=2.0)
+      for c in self._episode_aware():
+        try:
+          c.on_episode_end(session.output.with_t0(session.sink.t0))
+        except Exception:                                   # noqa: BLE001
+          logger.exception("%s failed to finish its episode output", type(c).__name__)
+      session.sink.stop()              # drains + flushes the episode's .rrd
+      if self._idle_sink is None:
+        self._idle_sink = DiscardSink(self.plant.telemetry)
+        self._idle_sink.start()
+      self.plant.telemetry.emit_event("session_end", detail=f"reason={reason}")
     _safe_send(session.conn, {"kind": "session_end", "reason": reason})
     logger.info("session ended (%s); control mode=%s (arm holds, torque on)",
                 reason, self.plant.control_loop.mode.value)

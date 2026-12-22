@@ -16,6 +16,7 @@ import pytest
 
 from chuck_dreamer.config import load_config
 from chuck_dreamer.runtime import transport
+from chuck_dreamer.runtime.harness import PolicyLoop
 from chuck_dreamer.runtime.remote import run_policy_client
 from chuck_dreamer.runtime.server import RuntimeServer
 
@@ -171,6 +172,42 @@ def test_concurrent_second_session_is_rejected(server, tmp_path):
   finally:
     ctl.close()
   t.join(timeout=10)
+
+
+def test_stop_during_startup_cannot_leave_a_policy_thread_running(server, tmp_path, monkeypatch):
+  starting = threading.Event()
+  resume = threading.Event()
+  start = PolicyLoop.start
+
+  def delayed_start(loop):
+    starting.set()
+    assert resume.wait(5)
+    start(loop)
+
+  monkeypatch.setattr(PolicyLoop, "start", delayed_start)
+  sock = str(tmp_path / "runtime.sock")
+  ctl = RawClient(sock)
+  client, result = _run_client(sock, _cfg(tmp_path), {})
+  assert starting.wait(5)
+  loop = server._session.loop
+  stopped = threading.Event()
+
+  def stop():
+    ctl.rpc("session.stop")
+    stopped.set()
+
+  stopper = threading.Thread(target=stop, daemon=True)
+  stopper.start()
+  try:
+    assert not stopped.wait(0.1)
+  finally:
+    resume.set()
+    stopper.join(timeout=5)
+    client.join(timeout=5)
+    ctl.close()
+  assert stopped.is_set()
+  assert result["summary"]["end_reason"] == "session.stop"
+  assert not loop.running
 
 
 def test_client_disconnect_ends_session_and_holds(server, tmp_path):
