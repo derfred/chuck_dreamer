@@ -71,20 +71,6 @@ class PacedLoop(ManagedThread):
   def period(self) -> float:
     return self._period
 
-  @property
-  def rate_hz(self) -> float:
-    return 1.0 / self._period
-
-  def set_rate_hz(self, rate_hz: float) -> None:
-    """Change the pacing rate live; the next deadline uses the new period.
-
-    ``paced`` reads ``self._period`` every iteration, so this takes effect on
-    the next tick without restarting the thread.
-    """
-    if rate_hz <= 0:
-      raise ValueError("rate_hz must be positive")
-    self._period = 1.0 / float(rate_hz)
-
   def paced(self) -> Iterator[int]:
     """Yield once per period until stopped, pacing the caller between yields."""
     next_deadline = time.monotonic()

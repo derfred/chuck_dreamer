@@ -194,10 +194,10 @@ Each `run --remote` is one *session*: the server runs a policy loop on the
 connection, records one episode per session (naming fields `{policy}` etc. work
 as usual), and on session end — duration, `session.stop`, or client
 disconnect — brakes and **holds** the arm (torque stays on; only server
-shutdown disconnects the backend). The socket speaks a tiny framed-pickle RPC
-(`status`, `estop`, `brake`, `release`, `set`, `config`, `session.start/stop`);
-any process can open it, e.g. to e-stop or change live config mid-session:
-`set` accepts the whitelisted `control_loop` keys (`read.budget_s`,
-`safety.max_velocity`, `safety.workspace`, ...) and `policy_rate_hz` during a
-session; joint limits, backend and sensors stay boot-fixed. `run` without
-`--remote` is unchanged (in-process policy, one-shot).
+shutdown disconnects the backend).
+
+A second client can use the same socket to check `status`, read the startup
+`config`, or send `estop`, `brake`, `release` and `session.stop` requests.
+The socket uses framed pickle messages. Only allow trusted clients to connect.
+
+`run` without `--remote` still runs the policy in-process for one episode.
