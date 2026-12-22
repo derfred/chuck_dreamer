@@ -1,4 +1,5 @@
 import math
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -227,6 +228,17 @@ class ControlTrajectory:
     if q is None:
       q, _, _ = self.eval()
     return ControlTrajectory.hold(q, self.cfg)
+
+  def with_cfg(self, cfg: ControlTrajectoryConfig) -> "ControlTrajectory":
+    """The same planned segment under a new config (e.g. a live safety change).
+
+    The coefficients were planned under the old limits and are not re-planned;
+    the new config governs everything planned from here on (``update`` /
+    ``brake`` / ``stop`` all read ``self.cfg``) and the rest threshold.
+    """
+    updated = copy(self)  # Keep the segment's current time as well as its coefficients.
+    updated.cfg = cfg
+    return updated
 
   def brake(self) -> "ControlTrajectory":
     """Smooth coast-to-stop from where the reference is *now*."""

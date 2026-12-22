@@ -3,10 +3,13 @@ from __future__ import annotations
 import logging
 import math
 import time
+from concurrent.futures import Future
+from copy import deepcopy
+from queue import Empty, SimpleQueue
 from typing import Any
 
 import numpy as np
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from .backend import RobotBackend
 from .control_channel import ControlChannel
@@ -20,6 +23,18 @@ from .workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+LIVE_CONFIG_KEYS = frozenset({
+  "read.budget_s",
+  "read.stale_hold_s",
+  "safety.max_velocity",
+  "safety.max_acceleration",
+  "safety.coast_to_stop_time",
+  "safety.workspace",
+  "safety.workspace_margin_m",
+  "safety.workspace_funnel_m",
+})
 
 
 def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
@@ -61,6 +76,8 @@ class ControlLoop(PacedLoop):
     # limiter refuses to extend motion past this bound (see _safety_limit).
     self._stale_hold_s                    = float(read_cfg.get("stale_hold_s", 0.100))
     self._traj_cfg                        = ControlTrajectoryConfig.build(cfg, n_joints=backend.n_joints)
+    self._pending_cfg: SimpleQueue[tuple[dict[str, Any], Future[None]]] = SimpleQueue()
+    self._workspace_injected = workspace is not None
     self._ee: EeTracker | None
     self._workspace: WorkspaceLimiter | None
     if workspace is not None:
@@ -70,7 +87,86 @@ class ControlLoop(PacedLoop):
       self._ee        = self._build_ee_tracker(cfg)
       self._workspace = build_workspace_limiter(cfg, tracker=self._ee, home_qpos=backend.home_qpos)
     if self._workspace is not None:
-      self._check_home_inside_workspace(backend)
+      self._check_home_inside_workspace(self._workspace)
+
+  def request_config(self, updates: dict[str, Any], timeout: float = 2.0) -> tuple[bool, str]:
+    """Apply a batch at a tick boundary, or immediately before the loop starts."""
+    unknown = sorted(updates.keys() - LIVE_CONFIG_KEYS)
+    if unknown:
+      return False, f"not live-settable (boot-fixed or unknown): {unknown}"
+    try:
+      if self.running:
+        ack: Future[None] = Future()
+        self._pending_cfg.put((dict(updates), ack))
+        try:
+          ack.result(timeout)
+        except TimeoutError:
+          if ack.cancel():
+            return False, "control loop did not apply the change in time"
+          # The tick already took this request. Return its actual outcome.
+          ack.result()
+      else:
+        self._apply_config_update(updates)
+    except Exception as exc:
+      return False, str(exc)
+    return True, ""
+
+  def _take_config_update(self, trajectory: ControlTrajectory) -> ControlTrajectory:
+    """Bound the work per tick to one request, even with multiple clients."""
+    try:
+      updates, ack = self._pending_cfg.get_nowait()
+    except Empty:
+      return trajectory
+    if not ack.set_running_or_notify_cancel():
+      return trajectory
+    try:
+      self._apply_config_update(updates)
+    except Exception as exc:
+      ack.set_exception(exc)
+      return trajectory
+    if trajectory.cfg is not self._traj_cfg:
+      trajectory = trajectory.with_cfg(self._traj_cfg)
+    ack.set_result(None)
+    return trajectory
+
+  def _apply_config_update(self, updates: dict[str, Any]) -> None:
+    """Validate a private candidate before replacing any active settings."""
+    cfg = deepcopy(self._cfg)
+    for key, value in updates.items():
+      OmegaConf.update(cfg.control_loop, key, value, merge=False)
+
+    read = cfg.control_loop.get("read", {}) or {}
+    budget = parse_read_budget(read)
+    stale_hold = float(read.get("stale_hold_s", 0.100))
+    if math.isnan(budget) or not math.isfinite(stale_hold) or stale_hold <= 0:
+      raise ValueError("invalid read budget or stale hold time")
+
+    traj_cfg = self._traj_cfg
+    if updates.keys() & {"safety.max_velocity", "safety.max_acceleration", "safety.coast_to_stop_time"}:
+      traj_cfg = ControlTrajectoryConfig.build(cfg, n_joints=self._backend.n_joints)
+      for limit in (traj_cfg.v_max, traj_cfg.a_max, traj_cfg.t_brake):
+        if not np.all(np.isfinite(limit)) or not np.all(limit > 0):
+          raise ValueError("motion limits and coast time must be finite and positive")
+
+    workspace = self._workspace
+    if any(key.startswith("safety.workspace") for key in updates):
+      if self._workspace_injected:
+        raise ValueError("cannot reconfigure an injected workspace limiter")
+      for key in ("workspace", "workspace_margin_m", "workspace_funnel_m"):
+        value = cfg.control_loop.safety.get(key)
+        if value is not None and not np.isfinite(np.asarray(value, dtype=float)).all():
+          raise ValueError(f"{key} must be finite")
+      workspace = build_workspace_limiter(cfg, tracker=self._ee, home_qpos=self._backend.home_qpos)
+      if workspace is not None:
+        self._check_home_inside_workspace(workspace)
+      elif self._workspace is not None:
+        raise ValueError("cannot disable the workspace while running")
+
+    self._cfg          = cfg
+    self._budget_s     = budget
+    self._stale_hold_s = stale_hold
+    self._traj_cfg     = traj_cfg
+    self._workspace    = workspace
 
   @staticmethod
   def _build_ee_tracker(cfg: DictConfig) -> EeTracker | None:
@@ -81,12 +177,11 @@ class ControlLoop(PacedLoop):
       logger.warning("no FK tip telemetry: %s", exc)
       return None
 
-  def _check_home_inside_workspace(self, backend: RobotBackend) -> None:
+  def _check_home_inside_workspace(self, workspace: WorkspaceLimiter) -> None:
     """Refuse an envelope that does not contain the arm's rest pose."""
-    assert self._workspace is not None
-    ee  = self._workspace.ee_pos(backend.home_qpos)
-    box = self._workspace.box
-    if not self._workspace.region.contains(ee):
+    ee  = workspace.ee_pos(self._backend.home_qpos)
+    box = workspace.box
+    if not workspace.region.contains(ee):
       raise ValueError(
         f"the workspace box does not contain the arm's home pose: home tip is at "
         f"{np.round(ee, 4).tolist()} m (arm frame), box is "
@@ -254,6 +349,7 @@ class ControlLoop(PacedLoop):
     for _ in self.paced():
       metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._ticks)
 
+      trajectory = self._take_config_update(trajectory)
       with metrics.timed("read_state_s"):
         state = self._backend.read_state(self._budget_s).at_tick(self._ticks)
       self._channel.publish_state(state)

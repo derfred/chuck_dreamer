@@ -7,6 +7,8 @@ segment, which is easy to get wrong and expensive on real hardware.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from omegaconf import OmegaConf
@@ -203,3 +205,14 @@ def test_v_eps_scales_with_the_velocity_limit(cfg):
   np.testing.assert_allclose(cfg.v_eps, cfg.v_eps_frac * cfg.v_max)
   # Far below a servo's resolution, far above float round-off.
   assert 1e-12 < np.max(cfg.v_eps) < 1e-3
+
+
+def test_changing_limits_preserves_progress_on_the_current_segment(cfg):
+  traj = _moving(cfg)
+  for _ in range(20):
+    traj.tick(0.02)
+
+  updated = traj.with_cfg(replace(cfg, t_brake=0.25))
+  np.testing.assert_allclose(updated.eval(), traj.eval())
+  np.testing.assert_allclose(updated.tick(0.02), traj.tick(0.02))
+  assert updated.brake().T == pytest.approx(0.25)

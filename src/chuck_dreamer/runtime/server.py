@@ -14,7 +14,8 @@ backend and drops torque.
 
 RPCs (any connection): ``session.start`` / ``session.stop``, ``status``,
 ``estop`` / ``brake`` / ``release`` (mapped onto the control loop's existing
-thread-safe mode API), and ``config`` (read-only startup configuration).
+thread-safe mode API), ``set`` (live config, whitelisted — see
+:data:`chuck_dreamer.runtime.control_loop.LIVE_CONFIG_KEYS`), ``config``.
 
 One session at a time: two policies publishing setpoints to one arm must be
 impossible by construction, and the latest-wins channel alone cannot guarantee
@@ -252,6 +253,8 @@ class RuntimeServer:
       elif method == "release":
         ok = self.plant.control_loop.release(float(params.get("timeout", 2.0)))
         result = {"acknowledged": ok, "mode": self.plant.control_loop.mode.value}
+      elif method == "set":
+        result = self._set_live(dict(params))
       elif method == "config":
         result = {"runtime_yaml": OmegaConf.to_yaml(self.cfg.runtime, resolve=True)}
       else:
@@ -272,7 +275,7 @@ class RuntimeServer:
       if not self.plant.control_loop.running:
         raise RuntimeError("control loop is not running; server not started?")
 
-      unknown = params.keys() - {"policy", "duration_s", "policy_rate_hz", "logging"}
+      unknown = params.keys() - {"policy", "duration_s", "policy_rate_hz", "logging", "live_config"}
       if unknown:
         raise ValueError(f"unsupported session parameters: {sorted(unknown)}")
 
@@ -281,6 +284,7 @@ class RuntimeServer:
       duration_s  = None if duration_s is None else float(duration_s)
       rate_hz     = float(params.get("policy_rate_hz") or self.cfg.runtime.policy_rate_hz)
       logging_ov  = dict(params.get("logging") or {})
+      live_config = dict(params.get("live_config") or {})
 
       session_cfg = cast(DictConfig, OmegaConf.merge(
         self.cfg, OmegaConf.create({"runtime": {"logging": logging_ov}})))
@@ -300,7 +304,6 @@ class RuntimeServer:
       else:
         sink = DiscardSink(self.plant.telemetry)
 
-      self._session_seq += 1
       policy = RemotePolicy(
         conn.send,
         action_timeout_s=self._action_timeout_s,
@@ -316,6 +319,12 @@ class RuntimeServer:
         conn=conn, policy_name=policy_name, params=params, output=output, sink=sink,
         policy=policy, loop=loop, duration_s=duration_s,
       )
+      # Apply all settings together before the policy can issue its first action.
+      if live_config:
+        ok, detail = self.plant.control_loop.request_config(live_config, timeout=5.0)
+        if not ok:
+          raise ValueError(f"live_config rejected: {detail}")
+      self._session_seq += 1
       self._session = session
 
       # A concurrent stop must wait until the policy thread has started.
@@ -389,7 +398,7 @@ class RuntimeServer:
   def _episode_aware(self) -> list[EpisodeAware]:
     return [c for c in (self.plant.backend,) if isinstance(c, EpisodeAware)]
 
-  # -- status ----------------------------------------------------------------
+  # -- status / live config ---------------------------------------------------------
 
   def _status(self) -> dict[str, Any]:
     cl = self.plant.control_loop
@@ -415,6 +424,26 @@ class RuntimeServer:
         "policy_steps": session.loop.steps,
       },
     }
+
+  def _set_live(self, params: dict[str, Any]) -> dict[str, Any]:
+    """``set`` RPC: change a whitelisted live-config key; validated server-side."""
+    key = str(params.get("key", ""))
+    if key.startswith("control_loop."):
+      key = key[len("control_loop."):]
+    if key == "policy_rate_hz":
+      with self._session_lock:
+        session = self._session
+      if session is None:
+        raise ValueError("no active session; policy_rate_hz is session-scoped")
+      session.loop.set_rate_hz(float(params["value"]))
+      return {"key": key, "rate_hz": session.loop.rate_hz}
+    if "value" not in params:
+      raise ValueError("set needs {key, value}")
+    ok, detail = self.plant.control_loop.request_config(
+      {key: params["value"]}, timeout=float(params.get("timeout", 5.0)))
+    if not ok:
+      raise ValueError(detail or "rejected")
+    return {"key": key, "applied": True}
 
 
 def _safe_send(conn: transport.Connection, msg: dict) -> bool:

@@ -201,3 +201,19 @@ A second client can use the same socket to check `status`, read the startup
 The socket uses framed pickle messages. Only allow trusted clients to connect.
 
 `run` without `--remote` still runs the policy in-process for one episode.
+
+#### Live configuration
+
+The `set` RPC takes a `key` and a `value`. For example,
+`{"key": "read.budget_s", "value": 0.005}` changes the read budget to 5 ms.
+The server applies control changes at a tick boundary and keeps them across
+sessions. The `config` RPC still reports startup settings.
+
+- Control settings include `read.budget_s`, `read.stale_hold_s`,
+  `safety.max_velocity`, `safety.max_acceleration`, `safety.coast_to_stop_time`,
+  `safety.workspace`, `safety.workspace_margin_m` and `safety.workspace_funnel_m`.
+  New motion limits apply to future plans. An active segment keeps its progress.
+- `session.start` accepts a `live_config` map of these keys. The server
+  validates the whole map before applying any of it.
+- `policy_rate_hz` changes the active session's pacing only. The control rate,
+  joint limits, backend and sensors stay fixed until restart.

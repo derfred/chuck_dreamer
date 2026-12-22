@@ -277,3 +277,87 @@ def test_unknown_session_options_are_rejected_before_start(server, tmp_path):
     assert server._session is None
   finally:
     ctl.close()
+
+
+def test_set_rpc_live_config_and_boot_fixed_keys_rejected(server, tmp_path):
+  sock = str(tmp_path / "runtime.sock")
+  ctl = RawClient(sock)
+  try:
+    r = ctl.rpc("set", {"key": "read.budget_s", "value": 0.005})
+    assert r["ok"], r
+    assert server.plant.control_loop.budget_s == 0.005
+
+    r = ctl.rpc("set", {"key": "safety.max_velocity", "value": 0.7})
+    assert r["ok"], r
+    assert server.plant.control_loop._traj_cfg.v_max.max() == 0.7
+    assert server.cfg.runtime.control_loop.safety.max_velocity != 0.7
+
+    r = ctl.rpc("set", {"key": "safety.max_velocity", "value": -1})
+    assert not r["ok"]
+    assert server.plant.control_loop._traj_cfg.v_max.max() == 0.7
+
+    # boot-fixed / unknown keys are refused
+    r = ctl.rpc("set", {"key": "control_loop.joint_limits.lower", "value": [0.0] * 6})
+    assert not r["ok"]
+    r = ctl.rpc("set", {"key": "read.budget_s", "value": -1.0})
+    assert not r["ok"]
+    r = ctl.rpc("set", {"key": "nonsense.key", "value": 1})
+    assert not r["ok"]
+  finally:
+    ctl.close()
+
+
+def test_invalid_workspace_update_preserves_the_active_box(server):
+  loop = server.plant.control_loop
+  ok, detail = loop.request_config({"safety.workspace": [[-1] * 3, [1] * 3]})
+  assert ok, detail
+  original = loop._workspace
+  assert original is not None
+  for box in (None, [[2] * 3, [3] * 3]):
+    ok, _ = loop.request_config({"safety.workspace": box})
+    assert not ok
+    assert loop._workspace is original
+
+
+def test_set_policy_rate_during_session(server, tmp_path):
+  cfg = _cfg(tmp_path)
+  sock = str(tmp_path / "runtime.sock")
+  t, res = _run_client(sock, cfg, {"policy": "sine_sweep", "duration_s": 1.5})
+  assert _wait_for(lambda: server._session is not None)
+  ctl = RawClient(sock)
+  try:
+    r = ctl.rpc("set", {"key": "policy_rate_hz", "value": 25.0})
+    assert r["ok"] and r["result"]["rate_hz"] == 25.0
+    assert _wait_for(lambda: abs(server._session.loop.rate_hz - 25.0) < 1e-9)
+    # without a session the key is meaningless
+    r = ctl.rpc("session.stop")
+    assert r["ok"]
+    assert _wait_for(lambda: server._session is None)
+    r = ctl.rpc("set", {"key": "policy_rate_hz", "value": 10.0})
+    assert not r["ok"]
+  finally:
+    ctl.close()
+  t.join(timeout=10)
+
+
+def test_live_config_in_session_start_params(server, tmp_path):
+  cfg = _cfg(tmp_path)
+  sock = str(tmp_path / "runtime.sock")
+  t, res = _run_client(sock, cfg, {
+    "policy": "sine_sweep", "duration_s": 0.3,
+    "live_config": {"read.budget_s": 0.003},
+  })
+  t.join(timeout=10)
+  assert "error" not in res, f"client failed: {res.get('error')}"
+  assert server.plant.control_loop.budget_s == 0.003
+  # a rejected live_config aborts the session start
+  ctl = RawClient(sock)
+  try:
+    r = ctl.rpc("session.start", {"policy": "x", "live_config": {
+      "read.budget_s": 0.007, "read.stale_hold_s": -1,
+    }})
+    assert not r["ok"]
+    assert server._session is None
+    assert server.plant.control_loop.budget_s == 0.003
+  finally:
+    ctl.close()
