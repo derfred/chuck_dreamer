@@ -90,6 +90,9 @@ line_length = 160
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "e2e: runs the whole runtime against the simulated SO-101 on the wall clock (tests/e2e)",
+]
 
 [tool.mypy]
 python_version = "3.12"
