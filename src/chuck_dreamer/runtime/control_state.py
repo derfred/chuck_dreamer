@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from enum import IntFlag
+from typing import Any
 
 import numpy as np
 
@@ -40,10 +41,6 @@ class ControlState:
 
   tick:     int = -1
 
-  def at_tick(self, tick: int) -> ControlState:
-    """Copy stamped with the control loop's tick number."""
-    return replace(self, tick=tick)
-
   @property
   def stale(self) -> bool:
     """Whether the safety layer should treat ``q`` as untrustworthy."""
@@ -56,6 +53,11 @@ class ControlState:
   def with_faults(self, extra: FaultFlags) -> ControlState:
     """Copy with ``extra`` flags OR-ed in (the safety layer annotates states)."""
     return replace(self, faults=self.faults | extra)
+
+
+def state_from_native(fields: dict[str, Any]) -> ControlState:
+  """The state behind the keyword arguments ``chuck_rt`` hands over."""
+  return ControlState(**{**fields, "faults": FaultFlags(fields["faults"])})
 
 
 def parse_read_budget(read_cfg) -> float:

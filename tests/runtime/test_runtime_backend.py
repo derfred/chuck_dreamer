@@ -244,13 +244,24 @@ class _StubFollower:
     return action
 
 
+class _Followers(list):
+  """The followers built so far; ``preset`` alters the next one before it is used."""
+
+  prepare = staticmethod(lambda f: None)
+
+  def preset(self, prepare):
+    self.prepare = prepare
+    return lambda: self[-1]
+
+
 @pytest.fixture
 def stub_follower(monkeypatch):
   """Install a fake ``lerobot.robots.so_follower`` for the lazy import in start()."""
-  created: list[_StubFollower] = []
+  created = _Followers()
 
   def _factory(config):
     f = _StubFollower(config)
+    created.prepare(f)
     created.append(f)
     return f
 
@@ -451,7 +462,7 @@ def test_feetech_from_config_pulls_safety_envelope(stub_follower):
   lo, hi = b.joint_limits()
   np.testing.assert_allclose(lo, np.asarray(limits.lower, dtype=float))
   np.testing.assert_allclose(hi, np.asarray(limits.upper, dtype=float))
-  assert b._slow_decimation == 2
+  assert b._schedule["slow_decimation"] == 2
   assert b._port == "/dev/null"
 
 
@@ -607,24 +618,6 @@ def test_read_state_starved_budget_returns_cache_and_flags_it(stub_follower):
   b.stop()
 
 
-def test_read_state_first_read_ignores_the_budget(stub_follower):
-  # With no cache there is nothing to fall back on, so a zero budget must not
-  # leave the very first tick without a position.
-  b = _backend()
-  b.start()
-  with b._lock:                        # simulate a backend that never primed
-    b._cached = None
-    b._fast_t = None
-  bus = stub_follower[0].bus
-  bus.block_reads.clear()
-
-  st = b.read_state(0.0)
-
-  assert bus.block_reads == [(_FAST_ADDR, _FAST_LEN)]
-  assert st.q.shape == (6,)
-  b.stop()
-
-
 def test_read_state_marks_q_stale_once_it_ages_out(stub_follower):
   b = _backend(stale_after_s=0.001)
   b.start()
@@ -633,24 +626,6 @@ def test_read_state_marks_q_stale_once_it_ages_out(stub_follower):
   st = b.read_state(0.0)               # starved: q keeps ageing
   assert st.q_age > 0.001
   assert st.faults & FaultFlags.STALE_Q
-  b.stop()
-
-
-def test_read_state_defers_the_slow_block_when_the_budget_is_tight(stub_follower):
-  b = _backend(slow_decimation=1)      # due on every tick
-  b.start()
-  bus = stub_follower[0].bus
-  bus.block_reads.clear()
-  # Pin the cost estimates rather than relying on what the stub happens to
-  # measure, so the budget below is unambiguously "enough for one, not two".
-  b._cost["fast"].cost = 0.004
-  b._cost["slow"].cost = 0.003
-
-  st = b.read_state(0.005)             # covers fast (4 ms), not fast + slow (7 ms)
-
-  assert bus.block_reads == [(_FAST_ADDR, _FAST_LEN)]
-  assert st.faults & FaultFlags.SLOW_DEFERRED
-  assert st.curr is None               # never measured, so absent rather than faked
   b.stop()
 
 
@@ -677,23 +652,6 @@ def test_read_state_decimates_the_slow_block(stub_follower):
     b.read_state(math.inf)
   slow = [r for r in bus.block_reads if r[0] == _SLOW_ADDR]
   assert len(slow) == 2                # 8 ticks / decimation 4
-  b.stop()
-
-
-def test_read_state_forces_a_starved_slow_block_through_eventually(stub_follower):
-  # A persistently tight budget must not starve thermal monitoring forever: one
-  # late tick is a better outcome than never noticing an over-current.
-  b = _backend(slow_decimation=1, slow_max_skips=3)
-  b.start()
-  bus = stub_follower[0].bus
-  bus.block_reads.clear()
-  b._cost["fast"].cost = 0.004
-  b._cost["slow"].cost = 0.003
-  for _ in range(3):                   # three denials
-    b.read_state(0.005)
-  assert [r for r in bus.block_reads if r[0] == _SLOW_ADDR] == []
-  b.read_state(0.005)                  # the fourth is forced through
-  assert [r for r in bus.block_reads if r[0] == _SLOW_ADDR] == [(_SLOW_ADDR, _SLOW_LEN)]
   b.stop()
 
 
@@ -780,7 +738,7 @@ def test_read_state_flags_a_refused_block_read(stub_follower):
 
   np.testing.assert_array_equal(st.q, good)     # cache reused
   assert st.faults & FaultFlags.BUS_ERROR
-  assert b._blocks_ok                           # a refusal is not permanent
+  assert b.native_driver().status()[2]          # a refusal is not permanent
   b.stop()
 
 
@@ -788,32 +746,30 @@ def test_read_state_refuses_a_block_layout_the_servo_does_not_have(stub_follower
   # A servo whose control table puts a register elsewhere would decode the
   # span into garbage: the block path is latched off and positions come from
   # get_observation instead.
+  f = stub_follower.preset(lambda f: setattr(
+    f.bus, "_definitions", {i: _Definition(moved={"present_load": 61}) for i in f.bus._definitions}))
   b = _backend()
   b.start()
-  f = stub_follower[0]
-  f.bus._definitions = {i: _Definition(moved={"present_load": 61}) for i in f.bus._definitions}
-  b._decoders.clear()                  # as on a fresh start against this bus
-  before = f.reads
+  before = f().reads
 
   st = b.read_state(math.inf)
 
-  assert b._blocks_ok is False
+  assert not b.native_driver().status()[2]
   assert st.qd is None and st.load is None
-  assert f.reads == before + 1
+  assert f().reads == before + 1
   b.stop()
 
 
 def test_read_state_drops_only_current_when_its_block_is_unsupported(stub_follower):
+  stub_follower.preset(lambda f: setattr(
+    f.bus, "_definitions", {i: _Definition(moved={"present_current": 70}) for i in f.bus._definitions}))
   b = _backend(slow_decimation=1)
   b.start()
-  bus = stub_follower[0].bus
-  bus._definitions = {i: _Definition(moved={"present_current": 70}) for i in bus._definitions}
-  b._decoders.clear()
 
   states = [b.read_state(math.inf) for _ in range(3)]
 
   assert all(not st.faults & FaultFlags.BUS_ERROR for st in states)
-  assert b._blocks_ok and not b._slow_ok
+  assert b.native_driver().status()[2:] == (True, False)
   assert states[-1].qd is not None and states[-1].curr is None
   b.stop()
 
@@ -845,25 +801,13 @@ def test_read_state_degrades_to_position_only_without_block_support(stub_followe
   assert st.q.shape == (6,)
   assert st.qd is None                 # no block, so no free diagnostics
   assert f.reads == before + 1         # fell back to get_observation
-  assert b._blocks_ok is False         # latched off, not retried every tick
+  assert not b.native_driver().status()[2]   # latched off, not retried every tick
   b.stop()
 
 
 def test_read_state_before_start_raises():
   with pytest.raises(RuntimeError, match="before start"):
     _backend().read_state(math.inf)
-
-
-def test_read_state_block_cost_tracks_the_wire(stub_follower):
-  # The scheduler budgets on a measured cost, so a slow transaction must raise
-  # the estimate immediately (and a fast one must not drop it instantly).
-  import chuck_dreamer.runtime.feetech_backend as fb
-
-  c = fb._BlockCost(0.001, decay=0.02)
-  c.observe(0.010)
-  assert c.cost == 0.010               # rises straight to the new maximum
-  c.observe(0.001)
-  assert c.cost > 0.009                # but decays only slowly
 
 
 def test_read_state_block_and_fallback_paths_agree(stub_follower):
@@ -878,7 +822,7 @@ def test_read_state_block_and_fallback_paths_agree(stub_follower):
   b.write_positions(target)
 
   via_block = b.read_state(math.inf).q
-  b._blocks_ok = False                 # force the get_observation path
+  del f.bus._connected_bus             # force the get_observation path
   via_fallback = b.read_state(math.inf).q
 
   np.testing.assert_allclose(via_block, via_fallback, atol=2e-3)

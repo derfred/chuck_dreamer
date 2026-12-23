@@ -1,0 +1,23 @@
+[package]
+name = "chuck-rt-py"
+description = "Python binding of chuck-rt-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "chuck_rt"
+crate-type = ["cdylib"]
+# Nothing to unit-test here: the tests under tests/runtime cover it.
+test = false
+doctest = false
+
+[dependencies]
+chuck-rt-core = { path = "../core" }
+nalgebra = "0.35"
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+
+[lints]
+workspace = true

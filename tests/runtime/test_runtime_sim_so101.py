@@ -236,10 +236,10 @@ def test_reads_cost_real_time_and_calibrate_the_backends_estimate():
     # a loaded runner) raises it instantly, then it decays back over
     # subsequent reads. Keep reading until it has settled to the wire cost.
     for _ in range(300):
-      if b._cost["fast"].cost <= 0.002 + wire + 1.5e-3:
+      if b.native_driver().status()[0] <= 0.002 + wire + 1.5e-3:
         break
       b.read_state(0.05)
-    assert b._cost["fast"].cost == pytest.approx(0.002 + wire, abs=1.5e-3)
+    assert b.native_driver().status()[0] == pytest.approx(0.002 + wire, abs=1.5e-3)
   finally:
     b.stop()
 

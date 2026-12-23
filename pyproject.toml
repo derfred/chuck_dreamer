@@ -67,6 +67,8 @@ dependencies = [
     "lerobot[dataset,feetech,placo-dep]>=0.6.1",
     "pynput>=1.8.2",
     "sam-2",
+    # The Rust control core (rust/), built from source: needs a Rust toolchain.
+    "chuck-rt",
 ]
 
 [build-system]
@@ -114,6 +116,7 @@ environments = [
 
 [tool.uv.sources]
 sam-2 = { git = "https://github.com/facebookresearch/sam2.git" }
+chuck-rt = { path = "rust/py" }
 torch = [
   { index = "jetson", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
@@ -133,6 +136,16 @@ torchcodec = [
 # the build env, whose x86_64 hashes are not in the lock.
 [tool.uv.extra-build-dependencies]
 sam-2 = [{ requirement = "torch", match-runtime = true }]
+
+# sam-2's setup.py declares its dependencies dynamically, and match-runtime above
+# needs them before the build. Copied from its setup.py; keep in step with it.
+[[tool.uv.dependency-metadata]]
+name = "sam-2"
+version = "1.0"
+requires-dist = [
+  "torch>=2.5.1", "torchvision>=0.20.1", "numpy>=1.24.4", "tqdm>=4.66.1",
+  "hydra-core>=1.3.2", "iopath>=0.1.10", "pillow>=9.4.0",
+]
 
 [[tool.uv.index]]
 name = "jetson"

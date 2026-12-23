@@ -1,0 +1,508 @@
+//! One planned quintic joint-space segment, and the planning that chains them.
+
+use thiserror::Error;
+
+use crate::all_finite;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum TrajectoryError {
+    #[error("{name} has {got} joints, expected {want}")]
+    JointCount {
+        name: &'static str,
+        got: usize,
+        want: usize,
+    },
+    #[error("{0} contains a non-finite value")]
+    NonFinite(&'static str),
+    #[error("invalid trajectory config: {0}")]
+    Config(&'static str),
+}
+
+/// Limits and tuning of the planner. Velocities in rad/s, times in seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrajectoryConfig {
+    pub v_max: Vec<f64>,
+    pub a_max: Vec<f64>,
+    /// Initial policy-period estimate.
+    pub p_nominal: f64,
+    /// Terminal-velocity damping; 0.0 disables the terminal velocity.
+    pub beta: f64,
+    /// Nominal horizon `T = kappa_inv * P`.
+    pub kappa_inv: f64,
+    /// Clamp on a single measured policy interval.
+    pub p_min: f64,
+    pub p_max: f64,
+    /// EMA weight of the smoothed period estimate.
+    pub p_alpha: f64,
+    /// Coast-to-stop duration.
+    pub t_brake: f64,
+    /// "At rest" threshold, as a fraction of `v_max`.
+    pub v_eps_frac: f64,
+    /// Clamp on one control tick.
+    pub dt_max: f64,
+    /// Limit-driven horizon refinement passes.
+    pub horizon_iters: usize,
+    /// Sample count of the limit check.
+    pub horizon_samples: usize,
+}
+
+impl TrajectoryConfig {
+    /// The default tuning for the given per-joint limits.
+    pub fn new(v_max: Vec<f64>, a_max: Vec<f64>, p_nominal: f64) -> Self {
+        Self {
+            v_max,
+            a_max,
+            p_nominal,
+            beta: 0.5,
+            kappa_inv: 2.0,
+            p_min: 0.020,
+            p_max: 0.300,
+            p_alpha: 0.1,
+            t_brake: 0.080,
+            v_eps_frac: 1e-6,
+            dt_max: 0.050,
+            horizon_iters: 4,
+            horizon_samples: 17,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TrajectoryError> {
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        let check = |ok: bool, msg: &'static str| {
+            if ok {
+                Ok(())
+            } else {
+                Err(TrajectoryError::Config(msg))
+            }
+        };
+        check(!self.v_max.is_empty(), "no joints")?;
+        check(
+            self.v_max.len() == self.a_max.len(),
+            "v_max and a_max differ in length",
+        )?;
+        check(
+            self.v_max.iter().chain(&self.a_max).all(|&x| positive(x)),
+            "v_max and a_max must be positive and finite",
+        )?;
+        check(positive(self.p_nominal), "p_nominal must be positive")?;
+        check(positive(self.kappa_inv), "kappa_inv must be positive")?;
+        check(positive(self.t_brake), "t_brake must be positive")?;
+        check(positive(self.dt_max), "dt_max must be positive")?;
+        check(
+            positive(self.p_min) && self.p_max.is_finite() && self.p_min <= self.p_max,
+            "need 0 < p_min <= p_max",
+        )?;
+        check(
+            (0.0..=1.0).contains(&self.p_alpha),
+            "p_alpha must be in [0, 1]",
+        )?;
+        check(self.beta.is_finite(), "beta must be finite")?;
+        check(
+            self.v_eps_frac.is_finite() && self.v_eps_frac >= 0.0,
+            "v_eps_frac must be >= 0",
+        )?;
+        check(self.horizon_samples >= 2, "horizon_samples must be >= 2")
+    }
+
+    pub fn n_joints(&self) -> usize {
+        self.v_max.len()
+    }
+}
+
+/// The reference at one instant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reference {
+    pub q: Vec<f64>,
+    pub qd: Vec<f64>,
+    pub qdd: Vec<f64>,
+}
+
+/// Coefficients of one joint's quintic over normalised time `s = t/T`.
+type Coeffs = [f64; 6];
+
+/// Position, velocity and acceleration at one end of a segment, per joint.
+type Boundary = (f64, f64, f64);
+
+/// Boundary conditions: `(q0, v0, a0)` at `s=0` and `(q1, v1, 0)` at `s=1`.
+///
+/// Terminal acceleration is always zero: there is no sensible estimator for
+/// it, and zero makes the hand-off into a braking segment continuous.
+fn coeffs((q0, v0, a0): Boundary, q1: f64, v1: f64, t: f64) -> Coeffs {
+    let (w0, w1, z0, d) = (v0 * t, v1 * t, a0 * t * t, q1 - q0);
+    [
+        q0,
+        w0,
+        0.5 * z0,
+        10.0 * d - 6.0 * w0 - 4.0 * w1 - 1.5 * z0,
+        -15.0 * d + 8.0 * w0 + 7.0 * w1 + 1.5 * z0,
+        6.0 * d - 3.0 * w0 - 3.0 * w1 - 0.5 * z0,
+    ]
+}
+
+/// `(q, dq/ds, d2q/ds2)` at normalised time `s`.
+fn eval_normalised(c: &Coeffs, s: f64) -> Boundary {
+    let (s2, s3, s4, s5) = (s * s, s.powi(3), s.powi(4), s.powi(5));
+    (
+        c[0] + c[1] * s + c[2] * s2 + c[3] * s3 + c[4] * s4 + c[5] * s5,
+        c[1] + 2.0 * c[2] * s + 3.0 * c[3] * s2 + 4.0 * c[4] * s3 + 5.0 * c[5] * s4,
+        2.0 * c[2] + 6.0 * c[3] * s + 12.0 * c[4] * s2 + 20.0 * c[5] * s3,
+    )
+}
+
+/// How much `t` must grow to satisfy the limits; `<= 1.0` if it already does.
+///
+/// Velocity scales as `1/T` and acceleration as `1/T^2`, hence the sqrt. The
+/// coefficients themselves depend on `T`, so the caller iterates.
+fn violation_scale(cs: &[Coeffs], t: f64, cfg: &TrajectoryConfig) -> f64 {
+    let step = 1.0 / (cfg.horizon_samples - 1) as f64;
+    let (mut rv, mut ra) = (0.0_f64, 0.0_f64);
+    for (c, (&v_max, &a_max)) in cs.iter().zip(cfg.v_max.iter().zip(&cfg.a_max)) {
+        for i in 0..cfg.horizon_samples {
+            let (_, v, a) = eval_normalised(c, (i as f64 * step).min(1.0));
+            rv = rv.max((v / t).abs() / v_max);
+            ra = ra.max((a / (t * t)).abs() / a_max);
+        }
+    }
+    rv.max(ra.sqrt())
+}
+
+fn plan(start: &[Boundary], q1: &[f64], v1: &[f64], t: f64) -> Vec<Coeffs> {
+    start
+        .iter()
+        .zip(q1.iter().zip(v1))
+        .map(|(&b, (&q1, &v1))| coeffs(b, q1, v1, t))
+        .collect()
+}
+
+/// Nominal horizon, extended (never shortened) to respect the joint limits.
+///
+/// Without the floor at `kappa_inv * p_est` a small motion produces a segment
+/// that finishes long before the next action arrives, and the arm stutters to
+/// a halt on every policy cycle.
+fn select_horizon(
+    start: &[Boundary],
+    q1: &[f64],
+    v1: &[f64],
+    cfg: &TrajectoryConfig,
+    p_est: f64,
+) -> f64 {
+    let floor = cfg.kappa_inv * p_est;
+    let mut t = floor;
+    for _ in 0..cfg.horizon_iters {
+        let scale = violation_scale(&plan(start, q1, v1, t), t, cfg);
+        if scale <= 1.0 {
+            break;
+        }
+        t *= scale.min(2.0);
+    }
+    t.max(floor)
+}
+
+/// Whether `a` and `b` have strictly opposite signs.
+fn reverses(a: f64, b: f64) -> bool {
+    (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0)
+}
+
+/// One planned segment.
+///
+/// Only [`tick`](Self::tick) mutates it, by advancing along the segment;
+/// `update`, `stop` and `brake` return new segments. The config is passed to
+/// every call that needs it rather than stored, and must be the same one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trajectory {
+    c: Vec<Coeffs>,
+    /// Segment duration; infinite for a hold.
+    duration: f64,
+    s: f64,
+    q_end: Vec<f64>,
+    /// The previous segment's `q_end`, for detecting a direction reversal.
+    q_prev_end: Option<Vec<f64>>,
+    /// `obs.t` of the action this segment answers; `None` after a hold/brake.
+    t_target: Option<f64>,
+    p_est: f64,
+}
+
+impl Trajectory {
+    /// Hold still at `q`.
+    pub fn hold(q: &[f64], cfg: &TrajectoryConfig) -> Result<Self, TrajectoryError> {
+        check_joints("q", q, cfg)?;
+        Ok(Self::hold_unchecked(q.to_vec(), cfg))
+    }
+
+    fn hold_unchecked(q: Vec<f64>, cfg: &TrajectoryConfig) -> Self {
+        Self {
+            c: q.iter().map(|&q| [q, 0.0, 0.0, 0.0, 0.0, 0.0]).collect(),
+            duration: f64::INFINITY,
+            s: 0.0,
+            q_end: q,
+            q_prev_end: None,
+            t_target: None,
+            p_est: cfg.p_nominal,
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+
+    /// Progress along the segment, in normalised time.
+    pub fn s(&self) -> f64 {
+        self.s
+    }
+
+    pub fn q_end(&self) -> &[f64] {
+        &self.q_end
+    }
+
+    /// Smoothed policy-period estimate, seconds.
+    pub fn p_est(&self) -> f64 {
+        self.p_est
+    }
+
+    pub fn expired(&self) -> bool {
+        self.s >= 1.0
+    }
+
+    fn boundary(&self) -> Vec<Boundary> {
+        let (s, t) = (self.s.clamp(0.0, 1.0), self.duration);
+        self.c
+            .iter()
+            .map(|c| {
+                let (q, v, a) = eval_normalised(c, s);
+                (q, v / t, a / (t * t))
+            })
+            .collect()
+    }
+
+    /// The reference right now.
+    pub fn eval(&self) -> Reference {
+        let b = self.boundary();
+        Reference {
+            q: b.iter().map(|b| b.0).collect(),
+            qd: b.iter().map(|b| b.1).collect(),
+            qdd: b.iter().map(|b| b.2).collect(),
+        }
+    }
+
+    /// Whether the reference has stopped moving: true throughout a hold, and
+    /// for a coast-down once it has played out.
+    pub fn stationary(&self, cfg: &TrajectoryConfig) -> bool {
+        self.boundary()
+            .iter()
+            .zip(&cfg.v_max)
+            .all(|(b, v_max)| b.1.abs() <= cfg.v_eps_frac * v_max)
+    }
+
+    /// Advance by `dt` seconds; `None` once the segment has run out.
+    pub fn tick(&mut self, dt: f64, cfg: &TrajectoryConfig) -> Option<Reference> {
+        self.s += dt.min(cfg.dt_max) / self.duration;
+        if self.expired() {
+            None
+        } else {
+            Some(self.eval())
+        }
+    }
+
+    /// Plan a new segment toward `q_target`, an action computed at `t_obs`.
+    ///
+    /// `q_meas` seeds the plan after a hold or brake. `q_ref_actual` is the
+    /// command actually issued last tick, which differs from this segment's
+    /// own reference whenever a safety limiter clipped it.
+    pub fn update(
+        &self,
+        q_target: &[f64],
+        t_obs: f64,
+        q_meas: &[f64],
+        q_ref_actual: Option<&[f64]>,
+        cfg: &TrajectoryConfig,
+    ) -> Result<Self, TrajectoryError> {
+        check_joints("q_target", q_target, cfg)?;
+        check_joints("q_meas", q_meas, cfg)?;
+        if let Some(q) = q_ref_actual {
+            check_joints("q_ref_actual", q, cfg)?;
+        }
+        if !t_obs.is_finite() {
+            return Err(TrajectoryError::NonFinite("t_obs"));
+        }
+
+        let (start, v1, p_est) = match self.t_target {
+            // First action after a reset: no velocity history to build on.
+            None => (
+                q_meas.iter().map(|&q| (q, 0.0, 0.0)).collect(),
+                vec![0.0; q_target.len()],
+                cfg.p_nominal,
+            ),
+            Some(t_target) => {
+                let mut start = self.boundary();
+                if let Some(q) = q_ref_actual {
+                    start.iter_mut().zip(q).for_each(|(b, &q)| b.0 = q);
+                }
+                // The instantaneous interval drives the finite difference, the
+                // smoothed one the horizon, so that one slow inference does not
+                // stretch the next segment.
+                let dt = (t_obs - t_target).clamp(cfg.p_min, cfg.p_max);
+                let p_est = (1.0 - cfg.p_alpha) * self.p_est + cfg.p_alpha * dt;
+                (start, self.terminal_velocity(q_target, dt, cfg), p_est)
+            }
+        };
+
+        let duration = select_horizon(&start, q_target, &v1, cfg, p_est);
+        Ok(Self {
+            c: plan(&start, q_target, &v1, duration),
+            duration,
+            s: 0.0,
+            q_end: q_target.to_vec(),
+            q_prev_end: Some(self.q_end.clone()),
+            t_target: Some(t_obs),
+            p_est,
+        })
+    }
+
+    fn terminal_velocity(&self, q_target: &[f64], dt: f64, cfg: &TrajectoryConfig) -> Vec<f64> {
+        (0..q_target.len())
+            .map(|i| {
+                let dq = q_target[i] - self.q_end[i];
+                // Carrying velocity through a reversal makes the arm ring under
+                // an oscillating policy.
+                match &self.q_prev_end {
+                    Some(prev) if reverses(dq, self.q_end[i] - prev[i]) => 0.0,
+                    _ => (cfg.beta * dq / dt).clamp(-cfg.v_max[i], cfg.v_max[i]),
+                }
+            })
+            .collect()
+    }
+
+    /// Hold at the reference as it is right now.
+    pub fn stop(&self, cfg: &TrajectoryConfig) -> Self {
+        Self::hold_unchecked(self.eval().q, cfg)
+    }
+
+    /// Coast smoothly to a stop from where the reference is now.
+    pub fn brake(&self, cfg: &TrajectoryConfig) -> Self {
+        let start = self.boundary();
+        if start.iter().all(|b| b.1 == 0.0) {
+            return self.stop(cfg);
+        }
+        let t = cfg.t_brake;
+        let q1: Vec<f64> = start.iter().map(|b| b.0 + b.1 * t / 2.0).collect();
+        Self {
+            c: plan(&start, &q1, &vec![0.0; q1.len()], t),
+            duration: t,
+            s: 0.0,
+            q_end: q1,
+            q_prev_end: None,
+            t_target: None,
+            p_est: self.p_est,
+        }
+    }
+}
+
+fn check_joints(
+    name: &'static str,
+    q: &[f64],
+    cfg: &TrajectoryConfig,
+) -> Result<(), TrajectoryError> {
+    if q.len() != cfg.n_joints() {
+        return Err(TrajectoryError::JointCount {
+            name,
+            got: q.len(),
+            want: cfg.n_joints(),
+        });
+    }
+    if !all_finite(q) {
+        return Err(TrajectoryError::NonFinite(name));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> TrajectoryConfig {
+        TrajectoryConfig::new(vec![1.5; 2], vec![3.0; 2], 0.1)
+    }
+
+    #[test]
+    fn hold_never_expires() {
+        let cfg = cfg();
+        let mut t = Trajectory::hold(&[0.1, -0.2], &cfg).unwrap();
+        for _ in 0..1000 {
+            assert_eq!(t.tick(0.02, &cfg).unwrap().q, [0.1, -0.2]);
+        }
+        assert!(t.stationary(&cfg) && !t.expired());
+    }
+
+    #[test]
+    fn segment_reaches_its_target_and_runs_out() {
+        let cfg = cfg();
+        let hold = Trajectory::hold(&[0.0; 2], &cfg).unwrap();
+        let mut t = hold
+            .update(&[0.5, -0.5], 0.0, &[0.0; 2], None, &cfg)
+            .unwrap();
+        let ticks = (0..10_000)
+            .take_while(|_| t.tick(0.01, &cfg).is_some())
+            .count();
+        assert!(ticks > 10);
+        let end = t.eval();
+        assert!((end.q[0] - 0.5).abs() < 1e-12 && (end.q[1] + 0.5).abs() < 1e-12);
+    }
+
+    /// `ticks` of 20 ms into a segment from 0 to 1 rad, which takes over a second.
+    fn moving(ticks: u32, cfg: &TrajectoryConfig) -> Trajectory {
+        let hold = Trajectory::hold(&[0.0; 2], cfg).unwrap();
+        let mut t = hold.update(&[1.0; 2], 0.0, &[0.0; 2], None, cfg).unwrap();
+        for _ in 0..ticks {
+            t.tick(0.02, cfg);
+        }
+        t
+    }
+
+    #[test]
+    fn stop_holds_the_live_reference_not_the_end_of_the_segment() {
+        let cfg = cfg();
+        for ticks in [1, 5, 30] {
+            let t = moving(ticks, &cfg);
+            let s = t.stop(&cfg);
+            assert_eq!(s.q_end(), t.eval().q);
+            assert!(s.q_end()[0] < 0.9 && s.stationary(&cfg));
+        }
+    }
+
+    #[test]
+    fn brake_coasts_a_short_way_from_the_live_reference_to_rest() {
+        let cfg = cfg();
+        let t = moving(20, &cfg);
+        let before = t.eval();
+        let mut b = t.brake(&cfg);
+        assert!((b.eval().q[0] - before.q[0]).abs() < 1e-12);
+        assert!((b.eval().qd[0] - before.qd[0]).abs() < 1e-12);
+        assert!(!b.stationary(&cfg));
+        let travel = b.q_end()[0] - before.q[0];
+        assert!(travel > 0.0 && travel < 0.2, "{travel}");
+        // At rest on the very tick that completes the coast.
+        while b.tick(0.02, &cfg).is_some() {}
+        assert!(b.stationary(&cfg));
+    }
+
+    #[test]
+    fn braking_at_rest_stays_in_place() {
+        let cfg = cfg();
+        let b = Trajectory::hold(&[0.3; 2], &cfg).unwrap().brake(&cfg);
+        assert!(b.stationary(&cfg) && b.q_end() == [0.3; 2]);
+    }
+
+    #[test]
+    fn bad_input_is_refused() {
+        let cfg = cfg();
+        let hold = Trajectory::hold(&[0.0; 2], &cfg).unwrap();
+        let nan = hold.update(&[f64::NAN, 0.0], 0.0, &[0.0; 2], None, &cfg);
+        assert_eq!(nan, Err(TrajectoryError::NonFinite("q_target")));
+        assert!(hold.update(&[0.0; 3], 0.0, &[0.0; 2], None, &cfg).is_err());
+        assert!(
+            TrajectoryConfig::new(vec![0.0], vec![1.0], 0.1)
+                .validate()
+                .is_err()
+        );
+    }
+}

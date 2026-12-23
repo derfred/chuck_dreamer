@@ -4,6 +4,11 @@
 # to start without a workspace box (runtime.control_loop.safety).
 # More params:
 #   use_degrees: true
+#   # Who carries the bytes. lerobot: every bus transaction is a call into
+#   # Python, so the control loop waits for the GIL. native: Rust takes over
+#   # the serial port after lerobot has configured the arm (needs use_degrees,
+#   # no max_relative_target).
+#   transport: lerobot
 #   # read_state scheduling: ticks between attempts at the tier-2 (current)
 #   # block, how many budget-denied attempts may pass before one is forced
 #   # through, and the age at which a cached position is reported stale.

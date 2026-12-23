@@ -22,6 +22,9 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+# Rust
+target/
+
 # Virtual environments
 .env
 .venv
@@ -48,6 +51,7 @@ venv.bak/
 *.pkl
 *.pickle
 *.npz
+!tests/runtime/golden/*.npz
 *.npy
 checkpoints/
 logs/

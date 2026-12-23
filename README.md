@@ -2,7 +2,7 @@
 
 ## Installation
 
-Requires Python 3.12+. Uses [uv](https://github.com/astral-sh/uv) for package management.
+Requires Python 3.12+. Uses [uv](https://github.com/astral-sh/uv) for package management. The control loop is in Rust (`rust/`): `uv sync` builds it, which needs a [Rust toolchain](https://rustup.rs) (1.89 or later).
 
 ```bash
 uv sync

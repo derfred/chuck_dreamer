@@ -2,16 +2,15 @@
 
 The record shape (spec §3.11) is intentionally flat — one row per control
 tick, plus sparse "event" rows (overrun, e-stop, mode change).
-The control loop emits :class:`TelemetryRecord`s onto a :class:`TelemetryQueue`;
-a sink thread drains and writes them.
+The control loop (in Rust) and the policy loop put their rows onto one
+:class:`TelemetryQueue`; a sink thread drains them as :class:`TelemetryRecord`s
+and writes them.
 """
 
 from __future__ import annotations
 
 import csv
 import logging
-import queue
-import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+import chuck_rt
 import numpy as np
 
 from .threads import ManagedThread
@@ -26,10 +26,12 @@ from .threads import ManagedThread
 logger = logging.getLogger(__name__)
 
 # Severity per event name; unlisted events are INFO. Events at ERROR are also
-# logged when emitted, so the operator sees a stop as it happens.
+# logged, so the operator sees a stop as it happens.
 EVENT_LEVELS = {
   "estop":            logging.ERROR,
   "workspace_breach": logging.ERROR,
+  "control_failed":   logging.ERROR,
+  "bad_setpoint":     logging.ERROR,
   "read_degraded":    logging.WARNING,
   "control_overrun":  logging.WARNING,
 }
@@ -208,19 +210,18 @@ def record_to_row(rec: TelemetryRecord, n_joints: int) -> dict[str, Any]:
 
 
 class TelemetryQueue:
-  """Bounded queue with a non-blocking emit that drops + counts on overflow."""
+  """Bounded queue with a non-blocking emit that drops + counts on overflow.
+
+  The queue itself is in Rust (``native``): the control thread puts its rows
+  there without needing the GIL, in one order with the records emitted here.
+  Its e-stop and failure events are never dropped.
+  """
 
   def __init__(self, maxsize: int = 10000) -> None:
-    self._q: queue.Queue[TelemetryRecord] = queue.Queue(maxsize=maxsize)
-    self._dropped = 0
-    self._dropped_lock = threading.Lock()
+    self.native = chuck_rt.Telemetry(maxsize)
 
   def emit(self, rec: TelemetryRecord) -> None:
-    try:
-      self._q.put_nowait(rec)
-    except queue.Full:
-      with self._dropped_lock:
-        self._dropped += 1
+    self.native.emit(rec)
 
   def emit_event(self, name: str, *, tick: int = -1, detail: str = "") -> None:
     """Emit a sparse event row stamped with the current wall/mono clocks.
@@ -228,32 +229,39 @@ class TelemetryQueue:
     ERROR-level events (see ``EVENT_LEVELS``) are logged too; warnings are
     not, since they can recur every tick.
     """
-    if EVENT_LEVELS.get(name, logging.INFO) >= logging.ERROR:
-      logger.error("%s at tick %d: %s", name, tick, detail)
-    self.emit(TelemetryRecord(
-      t_wall=time.time(), t_mono=time.monotonic(),
-      tick=tick, event=name, detail=detail,
-    ))
+    rec = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=tick, event=name, detail=detail)
+    _log_error_event(rec)
+    self.emit(rec)
 
   def get(self, timeout: float) -> TelemetryRecord | None:
-    try:
-      return self._q.get(timeout=timeout)
-    except queue.Empty:
-      return None
+    item = self.native.get(timeout)
+    return None if item is None else self._record(item)
 
   def drain(self) -> list[TelemetryRecord]:
-    out: list[TelemetryRecord] = []
-    while True:
-      try:
-        out.append(self._q.get_nowait())
-      except queue.Empty:
-        break
-    return out
+    return [self._record(item) for item in self.native.drain()]
 
   @property
   def dropped(self) -> int:
-    with self._dropped_lock:
-      return self._dropped
+    return self.native.dropped
+
+  @staticmethod
+  def _record(item: TelemetryRecord | dict[str, Any]) -> TelemetryRecord:
+    """An item as a record; the control thread's own rows arrive as fields.
+
+    Its ERROR events are logged here, on the sink's thread: logging from the
+    control thread would make it wait for the GIL.
+    """
+    if isinstance(item, TelemetryRecord):
+      return item
+    rec = TelemetryRecord(**item)
+    if rec.event:
+      _log_error_event(rec)
+    return rec
+
+
+def _log_error_event(rec: TelemetryRecord) -> None:
+  if EVENT_LEVELS.get(rec.event, logging.INFO) >= logging.ERROR:
+    logger.error("%s at tick %d: %s", rec.event, rec.tick, rec.detail)
 
 
 class CsvSink(ManagedThread):

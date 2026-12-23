@@ -1,0 +1,23 @@
+[project]
+name = "chuck-rt"
+description = "Rust control-path core of the chuck_dreamer runtime"
+requires-python = ">=3.12"
+dynamic = ["version"]
+dependencies = ["numpy>=1.24.0"]
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.uv]
+# Rebuild on `uv sync` when the Rust sources change, not only this file.
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "chuck_rt.pyi" },
+  { file = "src/**/*.rs" },
+  { file = "../Cargo.toml" },
+  { file = "../Cargo.lock" },
+  { file = "../core/Cargo.toml" },
+  { file = "../core/src/**/*.rs" },
+]

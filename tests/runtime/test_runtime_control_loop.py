@@ -110,66 +110,76 @@ def test_loop_runs_at_approximately_the_configured_rate():
 # -- staleness reaches the safety limiter ------------------------------------
 
 
-def _state(q, *, q_age=0.0, faults=FaultFlags.NONE):
-  return ControlState(now=time.monotonic(), q=np.asarray(q, float),
-                      q_age=q_age, faults=faults)
+def test_a_stale_measurement_bounds_how_far_the_command_may_run():
+  """A starved read must not let the trajectory run on against an old position."""
+
+  class _Starved(FakeBackend):
+    def read_state(self, budget_s=math.inf):
+      return ControlState(now=time.monotonic(), q=np.zeros(_N), q_age=10.0, faults=FaultFlags.STALE_Q)
+
+  b       = _Starved(_N, lower=_LOWER, upper=_UPPER)
+  channel = ControlChannel()
+  telem   = TelemetryQueue()
+  loop    = ControlLoop(_cfg(), b, channel, telem)
+  loop.start()
+  channel.publish(Action(_Obs(), q=np.full(_N, 1.5)))
+  time.sleep(0.8)
+  loop.stop()
+
+  # max_velocity * stale_hold_s, however old the measurement is.
+  np.testing.assert_allclose(b.last_positions(), np.full(_N, 1.5 * 0.1))
+  assert all(r.stale for r in telem.drain() if r.kind == "control" and not r.event)
 
 
-def _limiter_loop():
-  return _loop(FakeBackend(_N, lower=_LOWER, upper=_UPPER))
+# -- the backend or a policy misbehaves --------------------------------------
 
 
-def test_safety_limit_clamps_to_the_joint_envelope():
-  loop = _limiter_loop()
-  q_cmd, limits = loop._safety_limit(
-    _state(np.zeros(_N)), np.full(_N, 9.0), np.zeros(_N), np.zeros(_N))
-  np.testing.assert_array_equal(q_cmd, _UPPER)
-  assert limits["clamped"] is True
+@pytest.mark.parametrize("method", ["read_state", "write_positions"])
+def test_a_raising_backend_ends_in_a_latched_estop_that_says_why(method, caplog):
+  """The thread used to die with the mode still reading NORMAL."""
+  b    = FakeBackend(_N, lower=_LOWER, upper=_UPPER)
+  loop = _running(b)
+
+  def broken(*_):
+    raise OSError("cable pulled")
+
+  setattr(b, method, broken)
+  assert _wait_for(lambda: not loop.running)
+  assert loop.mode is ControlMode.ESTOP
+  with pytest.raises(RuntimeError, match="cable pulled"):
+    loop.release()
+  assert any(r.exc_info and "cable pulled" in str(r.exc_info[1]) for r in caplog.records)
+  events = {r.event: r.detail for r in loop._telemetry.drain() if r.event}
+  assert "cable pulled" in events["control_failed"]
+  loop.stop()
 
 
-def test_safety_limit_passes_a_fresh_in_range_reference_through():
-  loop = _limiter_loop()
-  ref = np.full(_N, 0.5)
-  q_cmd, limits = loop._safety_limit(
-    _state(np.zeros(_N)), ref, np.zeros(_N), np.zeros(_N))
-  np.testing.assert_array_equal(q_cmd, ref)
-  assert limits["clamped"] is False
-  assert limits["stale"] is False
+def test_a_nan_measurement_is_a_failure_not_a_position():
+  b    = FakeBackend(_N, lower=_LOWER, upper=_UPPER)
+  loop = _running(b)
+  b.read_state = lambda budget_s: ControlState(now=time.monotonic(), q=np.full(_N, np.nan))
+  assert _wait_for(lambda: not loop.running)
+  assert loop.mode is ControlMode.ESTOP
+  assert np.all(np.isfinite(b.last_positions()))
+  loop.stop()
 
 
-def test_safety_limit_bounds_the_command_when_the_measurement_is_stale():
-  # This is the payoff of tracking q_age: a starved read must not let the
-  # trajectory keep extending a motion against an old position.
-  loop = _limiter_loop()
-  st = _state(np.zeros(_N), q_age=0.010, faults=FaultFlags.READ_STARVED)
-  q_cmd, limits = loop._safety_limit(
-    st, np.full(_N, 1.0), np.zeros(_N), np.zeros(_N))
-
-  reach = 1.5 * 0.010                  # v_max * age
-  np.testing.assert_allclose(q_cmd, np.full(_N, reach))
-  assert limits["stale"] is True
-  assert limits["stale_reach"] == pytest.approx(reach)
+@pytest.mark.parametrize("q", [np.full(_N, np.nan), np.zeros(_N - 1)])
+def test_a_bad_action_is_refused_where_the_policy_publishes_it(q):
+  b       = FakeBackend(_N, lower=_LOWER, upper=_UPPER)
+  channel = ControlChannel()
+  ControlLoop(_cfg(), b, channel, TelemetryQueue())
+  with pytest.raises(ValueError):
+    channel.publish(Action(_Obs(), q=q))
 
 
-def test_safety_limit_stale_envelope_is_capped_by_stale_hold():
-  # Past the hold bound the envelope stops growing, so an indefinitely starved
-  # loop converges to holding position rather than drifting.
-  loop = _limiter_loop()
-  st = _state(np.zeros(_N), q_age=10.0, faults=FaultFlags.STALE_Q)
-  q_cmd, _ = loop._safety_limit(st, np.full(_N, 2.0), np.zeros(_N), np.zeros(_N))
-  np.testing.assert_allclose(q_cmd, np.full(_N, 1.5 * 0.1))
-
-
-def test_safety_limit_ignores_health_faults_that_are_not_about_staleness():
-  # An over-temperature servo must not silently shrink the motion envelope --
-  # that is a separate concern from whether the position is trustworthy.
-  loop = _limiter_loop()
-  st = _state(np.zeros(_N), faults=FaultFlags.OVER_TEMP)
-  ref = np.full(_N, 1.0)
-  q_cmd, limits = loop._safety_limit(st, ref, np.zeros(_N), np.zeros(_N))
-  np.testing.assert_array_equal(q_cmd, ref)
-  assert limits["stale"] is False
-  assert limits["faults"] == int(FaultFlags.OVER_TEMP)
+def test_the_loop_cannot_be_started_twice():
+  loop = _running()
+  try:
+    with pytest.raises(RuntimeError):
+      loop.start()
+  finally:
+    loop.stop()
 
 
 def test_loop_rejects_a_nonpositive_rate():
@@ -180,7 +190,7 @@ def test_loop_rejects_a_nonpositive_rate():
 
 # -- mode wrappers -----------------------------------------------------------
 #
-# The transition table itself is covered in test_runtime_control_mode.py; these
+# The transition table itself is covered in rust/core/src/mode.rs; these
 # pin what the *loop* adds -- that a request is actually carried out by the
 # running control thread, and resolves only once it has been.
 
@@ -481,7 +491,7 @@ def test_stop_for_shutdown_waits_out_a_brake_already_in_flight():
     assert _wait_for(lambda: backend.last_positions()[0] > 0.05), "arm never got moving"
 
     # Enter BRAKING without waiting, so the coast-down is genuinely in flight.
-    loop._modes.request_brake()
+    loop._native.request_brake()
     assert loop.mode is ControlMode.BRAKING
 
     assert loop.stop_for_shutdown(timeout=2.0)

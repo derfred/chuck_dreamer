@@ -1,48 +1,33 @@
 """The real SO-101 follower behind the backend protocol, with a budgeted read.
 
-The interesting part of this module is :meth:`FeetechBackend.read_state` and
-the block layout it rests on. The STS3215 control table puts position and four
-diagnostics in one *contiguous* span:
+lerobot connects, calibrates and configures the arm. From then on a servo
+driver in ``chuck_rt`` (``rust/core/src/feetech.rs``) schedules the bus:
+position, velocity, load, voltage and temperature in one transaction every
+tick, the motor current now and then, both within the tick's budget. The
+control loop talks to that driver directly (:meth:`FeetechBackend.native_driver`).
 
-===== ==== ==== ==== ==== ====
-addr    56   58   60   62   63
-reg    Pos  Vel Load Volt Temp
-len      2    2    2    1    1
-===== ==== ==== ==== ==== ====
+What carries the bytes is the ``transport``:
 
-A sync-read's cost is dominated by round-trips, not payload: every register
-read separately pays a fresh instruction packet plus the USB-serial adapter's
-turnaround latency, while widening one read from 2 to 8 bytes adds only a few
-dozen microseconds of wire time. So position, velocity, load, voltage and
-temperature together cost *one* transaction — barely more than position alone
-— and only ``Present_Current`` (addr 69, outside the span) needs a second.
+``"lerobot"``
+  Every transaction is a call into lerobot's bus, which needs the GIL: the
+  control thread still waits for the other Python threads.
 
-That collapses the prioritisation problem to scheduling two blocks:
-
-``_BLOCK_FAST``
-  Position + tier-1 diagnostics. Attempted every tick; there is never a reason
-  to read position by itself.
-
-``_BLOCK_SLOW``
-  Current. Decimated hard — and skipped entirely when the tick's budget will
-  not cover it, since it is the one read the loop can genuinely do without.
-
-Both blocks measure their own cost on the wire and keep a high-water estimate,
-so the schedule self-calibrates to whatever adapter and baud rate is actually
-plugged in rather than trusting hardcoded milliseconds.
+``"native"``
+  The driver takes over the serial port once lerobot has configured the arm,
+  and no transaction involves Python. lerobot closes the port without
+  switching the torque off, so the arm holds its pose during the handover.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import threading
-import time
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
+import chuck_rt
 import numpy as np
 
-from .control_state import ControlState, FaultFlags
+from .control_state import ControlState, state_from_native
 from .teleop import (
   _FOLLOWER_JOINTS,
   _LEADER_MOTORS,
@@ -52,143 +37,81 @@ from .teleop import (
 
 logger = logging.getLogger(__name__)
 
-_N_JOINTS = len(_LEADER_MOTORS)
+_N_JOINTS   = len(_LEADER_MOTORS)
+_TRANSPORTS = ("lerobot", "native")
 
 
-class _Block:
-  """One contiguous span of the control table, fetched in a single sync-read.
+class _LerobotBus:
+  """lerobot's follower as the servo driver's bus: one method per transaction.
 
-  ``fields`` maps each register name carried by the block to its offset and
-  width *within* the span, which is what lets one raw sync-read decode into
-  several registers: rustypot's ``sync_read_raw_with_error`` returns the span's
-  bytes per motor, and each register is a slice of them.
-
-  The layout is a shared, immutable description of the span. Its measured
-  *cost* is deliberately not stored here: two backends on different serial
-  adapters have genuinely different transaction costs, so a shared estimate
-  would let one bus mis-size the other's budget. Costs live per-instance in
-  :class:`_BlockCost`.
+  Called on whichever thread runs the driver, one call at a time.
   """
 
-  __slots__ = ("addr", "fields", "length", "name", "seed_cost")
+  def __init__(self, follower: Any, *, jaw_lower: float, jaw_upper: float) -> None:
+    self._follower = follower
+    self._jaw      = {"jaw_lower": jaw_lower, "jaw_upper": jaw_upper}
+    self._ids      = [follower.bus.motors[m].id for m in _LEADER_MOTORS]
+    self._checked: set[int] = set()       # blocks whose layout has been checked
 
-  def __init__(self, name, addr, fields, *, seed_cost: float):
-    self.name      = name
-    self.addr      = addr
-    self.fields    = fields                   # {register: (offset, width)}
-    self.length    = max(off + width for off, width in fields.values())
-    self.seed_cost = seed_cost
+  def read_block(self, addr: int, length: int) -> list[bytes]:
+    """Every motor's bytes for one span of the control table.
+
+    An alarm bit in a status (overload, overheat) is not a refusal: the data
+    is valid, and the health flags judge the values themselves.
+    """
+    bus = self._follower.bus
+    try:
+      read_raw    = bus._connected_bus.sync_read_raw_with_error
+      definitions = [bus._definitions[i] for i in self._ids]
+    except (AttributeError, KeyError) as e:
+      raise chuck_rt.BlockUnsupported(f"bus has no rustypot raw sync-read: {e!r}") from e
+    if addr not in self._checked:
+      _check_layout(definitions, addr)
+      self._checked.add(addr)
+
+    answers = read_raw(self._ids, addr, length)
+    refused = [f"ID {i} (status 0x{status:02x})"
+               for i, d, (_, status) in zip(self._ids, definitions, answers, strict=True) if d.refuses(status)]
+    if refused:
+      raise RuntimeError(f"block read @{addr}+{length} refused by motor {', '.join(refused)}")
+    return [bytes(data) for data, _ in answers]
+
+  def to_radians(self, counts: list[int]) -> np.ndarray:
+    """Position counts by lerobot's calibration, as ``get_observation`` has them."""
+    norm = self._follower.bus._normalize(dict(zip(self._ids, counts, strict=True)))
+    return leader_action_to_follower_qpos(
+      {f"{m}.pos": float(norm[i]) for m, i in zip(_LEADER_MOTORS, self._ids, strict=True)}, **self._jaw)
+
+  def read_positions(self) -> np.ndarray:
+    obs = self._follower.get_observation()
+    return leader_action_to_follower_qpos({k: v for k, v in obs.items() if k.endswith(".pos")}, **self._jaw)
+
+  def write_positions(self, q: np.ndarray) -> None:
+    self._follower.send_action(follower_qpos_to_action(q, **self._jaw))
+
+  def disable_torque(self) -> None:
+    self._follower.bus.disable_torque()
 
 
-class _BlockUnsupported(Exception):
-  """The bus cannot serve a block read: a permanent property, not a glitch."""
+def _check_layout(definitions: list[Any], block: int) -> None:
+  """Refuse a block whose registers sit elsewhere on the servos on this bus.
 
-
-class _RegDecoder:
-  """How to turn one register's slice of a block's raw bytes into a value."""
-
-  __slots__ = ("byteorder", "encoding", "name", "offset", "sign_bit", "width")
-
-  def __init__(
-    self, name: str, offset: int, width: int, *,
-    encoding: str, sign_bit: int | None, byteorder: Literal["little", "big"],
-  ) -> None:
-    self.name      = name
-    self.offset    = offset
-    self.width     = width
-    self.encoding  = encoding
-    self.sign_bit  = sign_bit
-    self.byteorder = byteorder
-
-  def decode(self, data: list[int]) -> int:
-    raw = int.from_bytes(bytes(data[self.offset:self.offset + self.width]), self.byteorder)
-    if self.encoding == "sign_magnitude" and self.sign_bit is not None:
-      magnitude = raw & ((1 << self.sign_bit) - 1)
-      return -magnitude if (raw >> self.sign_bit) & 1 else magnitude
-    if self.encoding == "twos_complement":
-      bits = 8 * self.width
-      return raw - (1 << bits) if raw & (1 << (bits - 1)) else raw
-    return raw
-
-
-def _block_decoders(definitions, block: _Block) -> list[_RegDecoder]:
-  """Resolve ``block``'s layout against every motor's servo definition.
-
-  The block layout is hardcoded for the STS3215; the definition is rustypot's
-  register table for the servo actually on the bus. A register that is
-  missing, moved, or resized there means the span would decode into garbage,
-  so it is refused outright (:class:`_BlockUnsupported`) rather than decoded.
-  The sign encoding comes from the definition too, so it is not duplicated
-  here: ``Present_Load`` is sign-magnitude on bit 10, ``Present_Velocity`` on
-  bit 15.
+  The driver decodes the STS3215's layout; on another servo the span would
+  decode into garbage.
   """
-  out: list[_RegDecoder] = []
-  for reg, (offset, width) in block.fields.items():
-    found = [(d.register(reg.lower()), d.word_order) for d in definitions]
-    infos = {(i.addr, i.size, i.encoding, i.sign_bit, order) for i, order in found if i is not None}
-    if len(infos) != 1 or len(found) != sum(i is not None for i, _ in found):
-      raise _BlockUnsupported(f"register {reg} is not served alike by every motor: {infos}")
-    ((addr, size, encoding, sign_bit, byteorder),) = infos
-    if (addr, size) != (block.addr + offset, width):
-      raise _BlockUnsupported(
-        f"register {reg} is at {addr}+{size} on this servo, not {block.addr + offset}+{width}")
-    out.append(_RegDecoder(reg, offset, width, encoding=encoding, sign_bit=sign_bit, byteorder=byteorder))
-  return out
-
-
-class _BlockCost:
-  """Per-backend estimate of one block's transaction cost.
-
-  A high-water estimate in the spirit of a p95: it jumps straight to any new
-  maximum and decays slowly, so a single slow transaction immediately makes
-  the scheduler cautious while a run of fast ones only gradually restores
-  optimism. Budgeting on the mean would overrun on roughly half of all ticks.
-  """
-
-  __slots__ = ("_decay", "cost")
-
-  def __init__(self, seed: float, decay: float = 0.02):
-    self.cost   = seed
-    self._decay = decay
-
-  def observe(self, elapsed: float) -> None:
-    if elapsed > self.cost:
-      self.cost = elapsed                     # rise instantly
-    else:
-      self.cost += self._decay * (elapsed - self.cost)   # decay slowly
-
-
-def _block(name, addr, regs, *, seed_cost):
-  """Build a :class:`_Block` from ``(register, addr, width)`` triples."""
-  return _Block(
-    name, addr, {r: (a - addr, w) for r, a, w in regs}, seed_cost=seed_cost)
-
-
-# Position + everything that shares its span (addresses from the STS3215
-# control table; checked against rustypot's servo definition on first use).
-_BLOCK_FAST = _block("fast", 56, (
-  ("Present_Position",    56, 2),
-  ("Present_Velocity",    58, 2),
-  ("Present_Load",        60, 2),
-  ("Present_Voltage",     62, 1),
-  ("Present_Temperature", 63, 1),
-), seed_cost=0.004)
-
-# Current sits outside the span, so it costs its own transaction.
-_BLOCK_SLOW = _block("slow", 69, (
-  ("Present_Current", 69, 2),
-), seed_cost=0.003)
-
-# Raw-unit conversions (the STS3215 register units).
-_STEPS_PER_REV   = 4096.0                     # sts3215 resolution
-_VEL_RAD_PER_CNT = 2.0 * math.pi / _STEPS_PER_REV   # counts/s -> rad/s
-_LOAD_FULL_SCALE = 1000.0                     # sign-magnitude counts -> [-1, 1]
-_VOLT_PER_CNT    = 0.1                        # decivolts -> volts
-_CURR_PER_CNT    = 0.0065                     # 6.5 mA per count -> amps
+  for block_addr, name, addr, size, sign_bit in chuck_rt.FEETECH_REGISTERS:
+    if block_addr != block:
+      continue
+    want = (addr, size, "unsigned" if sign_bit is None else "sign_magnitude", sign_bit, "little")
+    for d in definitions:
+      r   = d.register(name)
+      got = None if r is None else (r.addr, r.size, r.encoding, r.sign_bit, d.word_order)
+      if got != want:
+        raise chuck_rt.BlockUnsupported(f"register {name} is {got} on this servo, not {want}")
 
 
 class FeetechBackend:
-  """Real SO-101 follower over lerobot, behind the backend protocol.
+  """Real SO-101 follower, behind the backend protocol.
 
   ``lower`` / ``upper`` are the configured per-joint position bounds (radians,
   follower order) reported verbatim by :meth:`joint_limits`; their last entry is
@@ -199,6 +122,9 @@ class FeetechBackend:
   pose of a physical arm is a deliberate choice about where it should sit —
   there is no default that is right by accident. It must lie within the
   envelope.
+
+  ``transport`` is ``"lerobot"`` or ``"native"`` (see the module docstring).
+  The native one needs ``use_degrees`` and has no ``max_relative_target``.
   """
 
   # Drives a real arm: the runtime refuses it without a workspace box
@@ -226,6 +152,7 @@ class FeetechBackend:
     position_p_coefficient: int | None = None,
     position_i_coefficient: int | None = None,
     position_d_coefficient: int | None = None,
+    transport: str = "lerobot",
   ) -> None:
     lo = np.asarray(lower, dtype=np.float64)
     hi = np.asarray(upper, dtype=np.float64)
@@ -249,6 +176,14 @@ class FeetechBackend:
       raise ValueError("slow_max_skips must be >= 1")
     if float(stale_after_s) <= 0:
       raise ValueError("stale_after_s must be positive")
+    if transport not in _TRANSPORTS:
+      raise ValueError(f"transport must be one of {_TRANSPORTS}; got {transport!r}")
+    if transport == "native" and not use_degrees:
+      raise ValueError("transport 'native' needs use_degrees=True")
+    if transport == "native" and max_relative_target is not None:
+      # lerobot reads the position once more before every write for it. The
+      # loop's velocity limit bounds the step already.
+      raise ValueError("transport 'native' does not support max_relative_target; use transport 'lerobot'")
 
     self._port                            = port
     self._lower                           = lo.copy()
@@ -258,12 +193,15 @@ class FeetechBackend:
     self._jaw_upper                       = float(hi[-1])
     self._calibration_id                  = calibration_id
     self._use_degrees                     = bool(use_degrees)
-    self._slow_decimation                 = int(slow_decimation)
-    self._slow_max_skips                  = int(slow_max_skips)
-    self._stale_after_s                   = float(stale_after_s)
-    self._temp_limit_c                    = float(temp_limit_c)
-    self._load_limit                      = float(load_limit)
-    self._volt_min                        = float(volt_min)
+    self._schedule                        = {
+      "slow_decimation": int(slow_decimation),
+      "slow_max_skips":  int(slow_max_skips),
+      "stale_after_s":   float(stale_after_s),
+      "temp_limit_c":    float(temp_limit_c),
+      "load_limit":      float(load_limit),
+      "volt_min":        float(volt_min),
+    }
+    self._transport                       = transport
     self._calibrate                       = bool(calibrate)
     self._max_relative_target             = max_relative_target
     self._disable_torque_on_disconnect    = bool(disable_torque_on_disconnect)
@@ -278,35 +216,9 @@ class FeetechBackend:
       ) if v is not None
     }
 
-    # Bus state. The control thread owns the bus (read_state /
-    # write_positions); other threads observe via last_positions (cache only).
-    # _lock is held across every bus transaction so that even a misbehaving
-    # extra caller cannot interleave packets on the half-duplex bus — two
-    # concurrent sync-reads corrupt each other's status packets.
-    self._lock                            = threading.Lock()
-    self._cached: np.ndarray | None       = None
     self._follower: Any = None  # lerobot SO101Follower (untyped), built in start()
-
-    # read_state scheduling. _fast_t / _slow_t are the monotonic stamps of the
-    # last successful block read, and are what the state's ages are measured
-    # from; _slow_skips counts consecutive budget-denied slow reads so a
-    # persistently tight budget cannot starve thermal monitoring forever.
-    self._fast_t: float | None            = None
-    self._slow_t: float | None            = None
-    self._slow_count                      = 0
-    self._slow_skips                      = 0
-    self._blocks_ok                       = True   # cleared if block reads are unsupported
-    self._slow_ok                         = True   # cleared if only the current block is unsupported
-    self._decoders: dict[str, list[_RegDecoder]] = {}   # per block, resolved on first read
-    # Transaction costs are per-instance: two backends on different adapters
-    # measure genuinely different timings, and a shared estimate would let one
-    # bus mis-size the other's budget.
-    self._cost                            = {
-      _BLOCK_FAST.name: _BlockCost(_BLOCK_FAST.seed_cost),
-      _BLOCK_SLOW.name: _BlockCost(_BLOCK_SLOW.seed_cost),
-    }
-    self._tier1: dict[str, np.ndarray]    = {}
-    self._tier2: dict[str, np.ndarray]    = {}
+    # Serialises every bus transaction and caches the last measurement.
+    self._driver: chuck_rt.FeetechDriver | None = None
 
   @classmethod
   def from_config(
@@ -378,7 +290,7 @@ class FeetechBackend:
     to whatever this returns through lerobot's follower/bus surface.
     :class:`~chuck_dreamer.runtime.sim_so101.SimSO101Backend` overrides it to
     hand back a simulated arm, so the scheduling, decoding and fault handling
-    below run unchanged against the simulation.
+    run unchanged against the simulation.
     """
     # Lazy import: keeps module import hardware-free (no serial libs loaded
     # unless a real follower is actually constructed). Mirrors the leader reader.
@@ -398,299 +310,107 @@ class FeetechBackend:
     return SO101Follower(cfg)
 
   def start(self) -> None:
-    self._follower = self._make_follower()
-    self._follower.connect(calibrate=self._calibrate)
-    # Prime the cache with one bus read on the (single) starting thread:
-    # last_positions() is then always answerable without touching the bus,
-    # regardless of which loop thread runs first.
-    with self._lock:
-      self._cached     = None
-      self._fast_t     = None
-      self._slow_t     = None
-      self._slow_count = 0
-      self._slow_skips = 0
-      self._tier1      = {}
-      self._tier2      = {}
-      # Prime through the *block* path so the cache, the tier-1/tier-2 stores
-      # and the freshness stamps are all populated before the control thread
-      # starts: read_state must never see a half-initialised backend. Falls
-      # back to the plain position read if the block path is unavailable (an
-      # bus without rustypot's raw sync-read, or a servo whose control table
-      # does not match the block layout).
-      self._blocks_ok = True
-      self._slow_ok   = True
-      self._decoders  = {}
-      self._fast_read_locked(time.monotonic())
-      if self._cached is None:
-        self._bus_read_locked()
-        self._fast_t = time.monotonic()
+    follower = self._make_follower()
+    follower.connect(calibrate=self._calibrate)
+    try:
+      if self._transport == "native":
+        driver = self._take_over_port(follower)
+      else:
+        driver = chuck_rt.FeetechDriver.over_python(
+          _LerobotBus(follower, jaw_lower=self._jaw_lower, jaw_upper=self._jaw_upper), self._schedule)
+      self._follower, self._driver = follower, driver
+      # Measure once before any loop runs: last_positions() then always has an
+      # answer, and an arm that cannot be read fails here.
+      self.read_state(math.inf)
+    except BaseException:
+      if self._driver is None:
+        self._follower = follower
+      self.stop()
+      raise
+
+  def _take_over_port(self, follower: Any) -> chuck_rt.FeetechDriver:
+    """Move the bus from lerobot to the native driver, torque staying on."""
+    bus    = follower.bus
+    servos = []
+    for m in _LEADER_MOTORS:
+      c = bus.calibration[m]
+      servos.append((bus.motors[m].id, c.range_min, c.range_max, bool(c.drive_mode)))
+    bus.disconnect(disable_torque=False)
+    return chuck_rt.FeetechDriver.open_serial(
+      self._port, bus.default_baudrate, bus.default_timeout / 1000.0,
+      servos, (self._jaw_lower, self._jaw_upper), self._schedule)
 
   def stop(self) -> None:
     # Safe to call during shutdown even if never started; never raise.
-    follower = self._follower
-    self._follower = None
-    if follower is not None:
+    follower, driver = self._follower, self._driver
+    self._follower   = self._driver = None
+    try:
+      if driver is not None:
+        try:
+          if self._transport == "native" and self._disable_torque_on_disconnect:
+            driver.disable_torque()
+        finally:
+          driver.close()
+      elif self._transport == "native" and follower is not None and not follower.bus.is_connected:
+        # The handover failed half way: nobody holds the port, and the torque
+        # is still on. lerobot takes the port back to end as it would have.
+        follower.bus.connect(handshake=False)
+    except Exception:
+      logger.exception("releasing the servo bus failed; the arm may still be under torque")
+    if follower is not None and (self._transport == "lerobot" or follower.bus.is_connected):
       try:
         follower.disconnect()
       except Exception:
         logger.exception("follower disconnect failed")
 
-  def _bus_read_locked(self) -> np.ndarray:
-    """One sync-read transaction; caller must hold ``self._lock``."""
-    obs = self._follower.get_observation()
-    q = leader_action_to_follower_qpos(
-      {k: v for k, v in obs.items() if k.endswith(".pos")},
-      jaw_lower=self._jaw_lower, jaw_upper=self._jaw_upper)
-    self._cached = q
-    return q.copy()
+  # -- I/O --------------------------------------------------------------------
 
-  # -- budgeted read_state --------------------------------------------------
+  def native_driver(self) -> chuck_rt.FeetechDriver:
+    """What the control loop drives instead of calling this object per tick."""
+    return self._started("native_driver")
 
-  def _block_read_locked(self, block: _Block) -> dict[str, np.ndarray]:
-    """Fetch one contiguous span and decode every register it carries.
-
-    One ``sync_read_raw_with_error(ids, addr, length)`` on lerobot's rustypot
-    bus returns the whole span's bytes per motor, so N registers cost one
-    transaction; each register is then decoded from its slice, with the sign
-    encoding taken from rustypot's servo definition (see
-    :func:`_block_decoders`).
-
-    Raises :class:`_BlockUnsupported` if the bus or servo cannot serve the
-    block (permanent), rustypot's ``RuntimeError`` / ``OSError`` if the bus
-    does not answer, and ``RuntimeError`` if a motor refuses the read. An alarm
-    bit in a status (overload, overheat) is not a refusal: the data is valid,
-    and the health flags judge the values themselves.
-
-    Caller must hold ``self._lock``. Timing is measured around the transaction
-    only, so the cost estimate tracks the bus and not the decode.
-    """
-    bus = self._follower.bus
-    ids = [bus.motors[m].id for m in _LEADER_MOTORS]
-    try:
-      raw_bus     = bus._connected_bus
-      definitions = [bus._definitions[i] for i in ids]
-      read_raw    = raw_bus.sync_read_raw_with_error
-    except (AttributeError, KeyError) as e:
-      raise _BlockUnsupported(f"bus has no rustypot raw sync-read: {e!r}") from e
-    decoders = self._decoders.get(block.name)
-    if decoders is None:
-      decoders = self._decoders[block.name] = _block_decoders(definitions, block)
-
-    t0      = time.perf_counter()
-    answers = read_raw(ids, block.addr, block.length)
-    self._cost[block.name].observe(time.perf_counter() - t0)
-
-    refused = [f"ID {i} (status 0x{status:02x})"
-               for i, d, (_, status) in zip(ids, definitions, answers, strict=True) if d.refuses(status)]
-    if refused:
-      raise RuntimeError(f"block read @{block.addr}+{block.length} refused by motor {', '.join(refused)}")
-
-    return {dec.name: np.asarray([float(dec.decode(data)) for data, _ in answers], dtype=np.float64)
-            for dec in decoders}
-
-  def _positions_from_block(self, counts: np.ndarray) -> np.ndarray:
-    """Raw ``Present_Position`` counts -> follower-ordered radians.
-
-    Routed through the same normalisation lerobot's ``sync_read`` would apply
-    (calibration ranges, drive mode, per-motor norm mode) and then the same
-    degrees/percentage mapping :func:`leader_action_to_follower_qpos` uses, so
-    the block path and the ``get_observation`` path cannot drift apart: joints
-    0..4 are degrees, joint 5 is a 0..100 jaw percentage.
-    """
-    bus  = self._follower.bus
-    ids  = [bus.motors[m].id for m in _LEADER_MOTORS]
-    norm = bus._normalize({i: int(c) for i, c in zip(ids, counts)})
-    return leader_action_to_follower_qpos(
-      {f"{m}.pos": float(norm[i]) for m, i in zip(_LEADER_MOTORS, ids)},
-      jaw_lower=self._jaw_lower, jaw_upper=self._jaw_upper)
-
-  def _health_flags(self) -> FaultFlags:
-    """Threshold the latest diagnostics into health flags.
-
-    Only fields actually measured are checked — an absent tier-2 block means
-    no thermal verdict, not a healthy one.
-    """
-    flags = FaultFlags.NONE
-    temp  = self._tier2.get("temp")
-    load  = self._tier1.get("load")
-    volt  = self._tier2.get("volt")
-    if temp is not None and np.any(temp > self._temp_limit_c):
-      flags |= FaultFlags.OVER_TEMP
-    if load is not None and np.any(np.abs(load) > self._load_limit):
-      flags |= FaultFlags.OVER_LOAD
-    if volt is not None and np.any(volt < self._volt_min):
-      flags |= FaultFlags.UNDER_VOLT
-    return flags
-
-  def _fast_read_locked(self, now: float) -> FaultFlags:
-    """Read the position block, refreshing q and the tier-1 diagnostics.
-
-    On a bus error the cached values are kept and ``BUS_ERROR`` is raised as a
-    flag rather than an exception: one corrupt status packet must not kill the
-    control thread, and the caller still gets a usable (if ageing) state.
-    """
-    if not self._blocks_ok:
-      # No block support on this SDK/bus: fall back to the plain position
-      # sync-read. Positions stay correct; the tier-1 diagnostics are simply
-      # absent, which the optional ControlState fields already express.
-      try:
-        self._bus_read_locked()
-      except Exception:
-        logger.warning("position read failed; reusing cache", exc_info=True)
-        return FaultFlags.BUS_ERROR
-      # Drop any diagnostics captured before the latch: this path cannot
-      # refresh them, and a stale value reported as current is worse than an
-      # absent one — the whole point of the optional fields.
-      self._tier1.clear()
-      self._tier2.pop("volt", None)
-      self._tier2.pop("temp", None)
-      self._fast_t = now
-      if self._slow_t is None:
-        self._slow_t = now
-      return FaultFlags.NONE
-
-    try:
-      raw = self._block_read_locked(_BLOCK_FAST)
-    except _BlockUnsupported:
-      # The bus cannot serve block reads at all. That is a permanent property
-      # of the bus, not a transient failure, so latch it off and retry as a
-      # position read rather than failing every tick.
-      logger.warning(
-        "block read unsupported; read_state degrades to position-only",
-        exc_info=True)
-      self._blocks_ok = False
-      return self._fast_read_locked(now)
-    except Exception:
-      logger.warning("fast block read failed; reusing cache", exc_info=True)
-      return FaultFlags.BUS_ERROR
-
-    self._cached = self._positions_from_block(raw["Present_Position"])
-    self._tier1  = {
-      "qd":   raw["Present_Velocity"] * _VEL_RAD_PER_CNT,
-      "load": raw["Present_Load"] / _LOAD_FULL_SCALE,
-    }
-    # Voltage and temperature ride the fast block for free, so they land in
-    # tier 2 (the "slow diagnostics" the state exposes) despite being fresh.
-    self._tier2.update({
-      "volt": raw["Present_Voltage"] * _VOLT_PER_CNT,
-      "temp": raw["Present_Temperature"],
-    })
-    self._fast_t = now
-    if self._slow_t is None:
-      self._slow_t = now
-    return FaultFlags.NONE
-
-  def _slow_read_locked(self, now: float) -> FaultFlags:
-    """Read the tier-2 (current) block."""
-    if not (self._blocks_ok and self._slow_ok):
-      return FaultFlags.NONE
-    try:
-      raw = self._block_read_locked(_BLOCK_SLOW)
-    except _BlockUnsupported:
-      # Permanent, as for the fast block: stop asking rather than flag a bus
-      # error on every decimated tick. Current is simply absent from then on.
-      logger.warning("current block unsupported; reading without current", exc_info=True)
-      self._slow_ok = False
-      return FaultFlags.NONE
-    except Exception:
-      logger.warning("slow block read failed; reusing cache", exc_info=True)
-      return FaultFlags.BUS_ERROR
-
-    self._tier2["curr"] = raw["Present_Current"] * _CURR_PER_CNT
-    self._slow_t        = now
-    self._slow_skips    = 0
-    return FaultFlags.NONE
+  def _started(self, what: str) -> chuck_rt.FeetechDriver:
+    if self._driver is None:
+      raise RuntimeError(f"FeetechBackend.{what} before start()")
+    return self._driver
 
   def read_state(self, budget_s: float = math.inf) -> ControlState:
     """Measure the arm within ``budget_s``, joint positions first.
 
     The schedule, in priority order:
 
-    1. The fast block (position + velocity + load + voltage + temperature) is
-       read whenever its estimated cost fits the budget. There is no
-       position-only path — the diagnostics in that span are free.
+    1. Position, velocity, load, voltage and temperature share a transaction,
+       made whenever its estimated cost fits the budget.
     2. If the budget will not cover even that, the cached position is returned
-       with a truthful ``q_age`` and ``READ_STARVED``. The tick still runs; it
-       just knows it is flying on old data.
-    3. The tier-2 block (current) is read only when its decimation counter is
-       due *and* the slack left after the fast block covers it. Deferrals are
-       counted, and after ``slow_max_skips`` consecutive denials one is forced
-       through regardless — a missed thermal fault is a worse outcome than a
-       single late tick.
+       with a truthful ``q_age`` and ``READ_STARVED``.
+    3. The current is read every ``slow_decimation`` ticks if the slack left
+       covers it. After ``slow_max_skips`` denials one read is forced through.
 
-    Never raises on a bus error (it becomes a flag), and never blocks.
+    A bus error becomes a flag on the cached position. Raises only when there
+    has never been a position to return.
     """
-    if self._follower is None:
-      raise RuntimeError("FeetechBackend.read_state before start()")
-
-    now    = time.monotonic()
-    t0     = time.perf_counter()
-    budget = float(budget_s)
-    flags  = FaultFlags.NONE
-
-    with self._lock:
-      # -- tier 1 ------------------------------------------------------------
-      if budget >= self._cost[_BLOCK_FAST.name].cost or self._cached is None:
-        # `self._cached is None` forces the very first read through regardless
-        # of budget: there is no cache to fall back on, so a starved first tick
-        # would have no position at all.
-        flags |= self._fast_read_locked(now)
-      else:
-        flags |= FaultFlags.READ_STARVED
-
-      if self._cached is None:
-        raise RuntimeError("FeetechBackend.read_state could not obtain any position")
-
-      q_age = 0.0 if self._fast_t is None else max(now - self._fast_t, 0.0)
-      if q_age > self._stale_after_s:
-        flags |= FaultFlags.STALE_Q
-
-      # -- tier 2 ------------------------------------------------------------
-      self._slow_count += 1
-      if self._slow_count >= self._slow_decimation:
-        # Charge the fast block at its *estimate*, not at what it happened to
-        # cost this time: the decision is about whether both blocks fit a
-        # typical tick, and one unusually quick transaction should not talk the
-        # scheduler into work the next tick cannot afford.
-        reserved = self._cost[_BLOCK_FAST.name].cost
-        forced   = self._slow_skips >= self._slow_max_skips
-        if forced or budget - reserved >= self._cost[_BLOCK_SLOW.name].cost:
-          self._slow_count = 0
-          flags |= self._slow_read_locked(now)
-        else:
-          self._slow_skips += 1
-          flags |= FaultFlags.SLOW_DEFERRED
-
-      q        = self._cached.copy()
-      tier1    = dict(self._tier1)
-      tier2    = dict(self._tier2)
-      slow_age = math.inf if self._slow_t is None else max(now - self._slow_t, 0.0)
-      flags   |= self._health_flags()
-
-    return ControlState(
-      now=now, q=q, q_age=q_age,
-      qd=tier1.get("qd"), load=tier1.get("load"),
-      volt=tier2.get("volt"), temp=tier2.get("temp"), curr=tier2.get("curr"),
-      slow_age=slow_age, read_s=time.perf_counter() - t0, faults=flags)
+    fields, note = self._started("read_state").read_state(float(budget_s))
+    if note:
+      logger.warning("%s", note)
+    return state_from_native(fields)
 
   def last_positions(self) -> np.ndarray:
     """Freshest cached reading, no bus I/O — the observer (policy-loop) path.
 
     ``start()`` primes the cache, so this is always answerable after start.
     """
-    if self._follower is None:
-      raise RuntimeError("FeetechBackend.last_positions before start()")
-    with self._lock:
-      assert self._cached is not None, "start() must prime the cache"
-      return self._cached.copy()
+    q = self._started("last_positions").last_positions()
+    assert q is not None, "start() must prime the cache"
+    return q
 
   def write_positions(self, q: np.ndarray) -> None:
     """Command joint setpoints (follower-ordered radians) to the servos."""
-    if self._follower is None:
-      raise RuntimeError("FeetechBackend.write_positions before start()")
-    q = np.asarray(q, dtype=np.float64)
+    driver = self._started("write_positions")
+    q      = np.asarray(q, dtype=np.float64)
     if q.shape != (_N_JOINTS,):
       raise ValueError(f"write_positions expects ({_N_JOINTS},); got {q.shape}")
-    action = follower_qpos_to_action(q, jaw_lower=self._jaw_lower, jaw_upper=self._jaw_upper)
-    with self._lock:
-      self._follower.send_action(action)
+    driver.write_positions(q)
+
+  def disable_torque(self) -> None:
+    """Let the arm go limp, to be moved by hand."""
+    self._started("disable_torque").disable_torque()

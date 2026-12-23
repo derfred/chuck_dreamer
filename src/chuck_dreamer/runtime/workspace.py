@@ -1,6 +1,6 @@
 """Cartesian workspace envelope: a box the end-effector may not leave.
 
-The control loop's other safety layer (``ControlLoop._safety_limit``) is
+The control loop's other safety layer (``rust/core/src/safety.rs``) is
 joint-space: it clamps each joint into its own range. That says nothing about
 where the *tip* ends up, and a joint-legal pose can still put the gripper
 through the mat, off the table edge, or into the camera rig. This module adds
@@ -30,18 +30,23 @@ Only the outward component of a step is limited. A command that moves *away*
 from a near wall is never slowed, so the arm can always retreat from (and be
 released out of) a boundary it is pressed against.
 
-The tip position comes from the same Pinocchio FK the offline pipeline uses
-(:mod:`chuck_dreamer.common.fk`), so "where the arm is" means the same thing
-online and in the recorded trajectories. FK covers the five positioning
-joints; the jaw does not move the tip and is passed through untouched.
+This module describes the envelope and builds it from config; the arithmetic
+runs in ``chuck_rt`` (``rust/core/src/workspace.rs``), on the control thread.
+
+The tip position comes from the same URDF and zero offsets as the offline
+pipeline's Pinocchio FK (:mod:`chuck_dreamer.common.fk`); a test holds the two
+to each other, so "where the arm is" means the same thing online and in the
+recorded trajectories. FK covers the five positioning joints; the jaw does not
+move the tip and is passed through untouched.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol
 
+import chuck_rt
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 
@@ -84,14 +89,6 @@ class ConvexPiece:
   def outside_by(self, p: np.ndarray) -> float:
     """Largest wall violation (metres); ``0.0`` when inside."""
     return float(max(np.max(self.A @ np.asarray(p, dtype=np.float64) - self.b), 0.0))
-
-  def excess(self, p: np.ndarray, inset: float) -> float:
-    """Signed violation of the piece shrunk by ``inset`` on its closed walls.
-
-    Negative inside (the depth to the nearest inset wall), positive outside.
-    Open walls are not inset: an interface has no clearance to keep.
-    """
-    return float(np.max(self.A @ np.asarray(p, dtype=np.float64) - self.b + inset * ~self.open))
 
 
 @dataclass(frozen=True)
@@ -287,26 +284,25 @@ class WorkspaceFunnel:
 
 
 class EeTracker:
-  """Evaluates the tip position for a joint vector, via Pinocchio FK.
+  """The tip position for a joint vector, via the arm model in ``chuck_rt``.
 
-  Not thread-safe -- :class:`~chuck_dreamer.common.fk.FK` holds mutable Pinocchio ``Data``
+  Immutable, so any number of threads may share one.
   """
 
-  def __init__(self, fk: Any, *, dq: np.ndarray | None = None) -> None:
-    self._fk = fk
-    self._dq = None if dq is None else np.asarray(dq, dtype=np.float64).reshape(N_POSITIONING_JOINTS)
+  def __init__(self, fk: chuck_rt.ArmFk) -> None:
+    self.native = fk
 
   def __call__(self, q: np.ndarray) -> np.ndarray:
     """Tip position (arm frame, metres) for a full joint vector."""
-    return np.asarray(self._fk(self.positioning(q), self._dq), dtype=np.float64).reshape(3)
+    return self.native(self.positioning(q))
 
   def jacobian(self, q: np.ndarray) -> np.ndarray:
     """Positional Jacobian at ``q``, for the five positioning joints."""
-    return np.asarray(self._fk.jacobian(self.positioning(q), self._dq), dtype=np.float64)
+    return self.native.jacobian(self.positioning(q))
 
   def chain(self, q: np.ndarray) -> np.ndarray:
     """``(6, 3)`` positions of the five joint frames and the tip, arm frame, metres."""
-    return np.asarray(self._fk.fk_chain(self.positioning(q), self._dq), dtype=np.float64)
+    return self.native.chain(self.positioning(q))
 
   def positioning(self, q: np.ndarray) -> np.ndarray:
     """The five FK joints of ``q``, zero-padded if the arm reports fewer."""
@@ -325,15 +321,11 @@ class WorkspaceLimit:
   scale: float          # 1.0 = untouched, 0.0 = fully held
   breach_m: float       # how far the *measured* tip is outside the envelope
   ee_pos: np.ndarray    # (3,) measured tip, arm frame, metres
-  tol_m: float = 0.0    # how far outside still counts as on the wall
+  breached: bool        # whether breach_m is beyond the tolerance
 
   @property
   def limited(self) -> bool:
     return self.scale < 1.0
-
-  @property
-  def breached(self) -> bool:
-    return self.breach_m > self.tol_m
 
 
 class WorkspaceLimiter:
@@ -342,192 +334,56 @@ class WorkspaceLimiter:
   The envelope is a :class:`WorkspaceBox` or, with a home funnel, a
   :class:`WorkspaceFunnel`; the limiter only sees its convex pieces.
 
+  ``margin_m``: width of the slowdown ramp inside each wall.
   ``inset_m``: the taper stops that far inside each closed wall.
   ``breach_tol_m``: how far outside the measured tip may be before it is a breach.
 
-  One instance per control loop; ``limit`` is called on the control thread
-  every tick and must stay cheap (it is two Pinocchio calls plus arithmetic).
-  Not thread-safe -- :class:`~chuck_dreamer.common.fk.FK` holds mutable
-  Pinocchio ``Data``, and only the control thread touches this.
+  The arithmetic is ``rust/core/src/workspace.rs``. The control loop runs
+  ``native`` on its own thread; :meth:`limit` is the same step for everyone else.
   """
 
   def __init__(
     self,
-    fk: Any,
+    tracker: EeTracker,
     region: WorkspaceRegion,
     *,
     margin_m: float = 0.05,
     inset_m: float = 0.0,
     breach_tol_m: float = 0.0,
-    dq: np.ndarray | None = None,
-    verify_iters: int = 8,
   ) -> None:
-    if margin_m <= 0.0:
-      raise ValueError(f"workspace margin_m must be positive; got {margin_m}")
-    if inset_m < 0.0:
-      raise ValueError(f"workspace inset_m must be >= 0; got {inset_m}")
-    if breach_tol_m < 0.0:
-      raise ValueError(f"workspace breach_tol_m must be >= 0; got {breach_tol_m}")
-    # Accept either a raw FK or an already-built tracker, so the control loop
-    # can hand over the one it logs from and the tick's FK is shared.
-    self._tracker  = fk if isinstance(fk, EeTracker) else EeTracker(fk, dq=dq)
-    self._region   = region
-    self._margin   = float(margin_m)
-    self._inset    = float(inset_m)
-    self._tol      = float(breach_tol_m)
-    self._verify_iters = int(verify_iters)
-
-  @property
-  def region(self) -> WorkspaceRegion:
-    """The envelope actually enforced: the box, or the box plus its funnel."""
-    return self._region
+    self.tracker      = tracker        # the FK behind the envelope
+    self.region       = region         # the envelope enforced: the box, or the box plus its funnel
+    self.margin_m     = float(margin_m)
+    self.inset_m      = float(inset_m)
+    self.breach_tol_m = float(breach_tol_m)
+    self.native       = chuck_rt.WorkspaceLimiter(
+      tracker.native, [(p.A, p.b, p.open.tolist()) for p in region.pieces],
+      margin_m=self.margin_m, inset_m=self.inset_m, breach_tol_m=self.breach_tol_m)
 
   @property
   def box(self) -> WorkspaceBox:
     """The configured box (without any funnel)."""
-    region = self._region
+    region = self.region
     return region.box if isinstance(region, WorkspaceFunnel) else region  # type: ignore[return-value]
-
-  @property
-  def margin_m(self) -> float:
-    """Width of the slowdown ramp inside each wall, metres."""
-    return self._margin
-
-  @property
-  def inset_m(self) -> float:
-    """How far inside each wall the taper brings the tip to rest, metres."""
-    return self._inset
-
-  @property
-  def breach_tol_m(self) -> float:
-    """How far outside the envelope the measured tip may be before it is a breach, metres."""
-    return self._tol
-
-  @property
-  def tracker(self) -> EeTracker:
-    """The FK evaluator behind the envelope (shared with the control loop)."""
-    return self._tracker
 
   def ee_pos(self, q: np.ndarray) -> np.ndarray:
     """Tip position (arm frame, metres) for a full joint vector."""
-    return self._tracker(q)
-
-  def _positioning(self, q: np.ndarray) -> np.ndarray:
-    """The five FK joints of ``q``, zero-padded if the arm reports fewer."""
-    return self._tracker.positioning(q)
+    return self.tracker(q)
 
   def limit(self, q_meas: np.ndarray, q_cmd: np.ndarray) -> tuple[np.ndarray, WorkspaceLimit]:
     """Constrain ``q_cmd`` against the envelope, given where the arm actually is.
 
     Returns the (possibly scaled-back) command and a :class:`WorkspaceLimit`
-    describing the tick. The measured pose is the anchor: the step is
-    ``q_cmd - q_meas``, its Cartesian effect is read off the Jacobian *at the
-    measurement*, and the scale that keeps that effect inside the envelope is
-    applied to the whole step. Scaling the step (rather than editing the
-    endpoint) is what makes the constraint velocity-shaped -- the closer the
-    tip is to a wall, the smaller the step it is allowed to take, so the
-    commanded speed tapers to zero just inside the boundary.
+    describing the tick. The whole step ``q_cmd - q_meas`` is scaled, so the
+    path keeps its direction and the commanded speed tapers to zero just
+    inside the boundary.
 
     A breach is reported, never "fixed": the returned command holds position,
     because the only correct response to being outside the envelope is to stop
     and let a human decide.
     """
-    q_meas = np.asarray(q_meas, dtype=np.float64)
-    q_cmd  = np.asarray(q_cmd,  dtype=np.float64)
-
-    p        = self.ee_pos(q_meas)
-    breach_m = self._region.outside_by(p)
-    if breach_m > self._tol:
-      return q_meas.copy(), WorkspaceLimit(scale=0.0, breach_m=breach_m, ee_pos=p, tol_m=self._tol)
-
-    step = q_cmd - q_meas
-    if not np.any(step):
-      return q_cmd, WorkspaceLimit(scale=1.0, breach_m=breach_m, ee_pos=p, tol_m=self._tol)
-
-    # First-order Cartesian step. Where pieces join, the most permissive wins.
-    dp     = self._tracker.jacobian(q_meas) @ self._positioning(step)
-    pieces = [pc for pc in self._region.pieces if pc.outside_by(p) <= self._tol]
-    scale  = max(self._scale_for(pc, p, dp) for pc in pieces)
-    scale  = self._verified(q_meas, step, scale, self._excess(p))
-    q_out  = self._pulled_in(q_meas + scale * step)
-    return q_out, WorkspaceLimit(scale=scale, breach_m=breach_m, ee_pos=p, tol_m=self._tol)
-
-  def _excess(self, p: np.ndarray) -> float:
-    """How far ``p`` is outside the inset envelope (negative: inside), metres."""
-    return min(pc.excess(p, self._inset) for pc in self._region.pieces)
-
-  def _pulled_in(self, q: np.ndarray, iters: int = 3) -> np.ndarray:
-    """``q``, moved inward onto the inset envelope if its tip lies past it.
-
-    Holding at the measured pose would let sag or encoder noise ratchet the
-    arm outward tick by tick; commanding the inset line is a fixed point.
-    A pseudo-inverse step along the most-violated wall's normal, kept only if
-    real FK confirms it helps.
-    """
-    best   = q
-    e_best = self._excess(self.ee_pos(q))
-    cur    = q
-    for _ in range(iters):
-      p = self.ee_pos(cur)
-      e = self._excess(p)
-      if e <= 1e-9:
-        return cur
-      piece = min(self._region.pieces, key=lambda pc: pc.excess(p, self._inset))
-      viol  = piece.A @ p - piece.b + self._inset * ~piece.open
-      n     = piece.A[int(np.argmax(viol))]
-      J     = self._tracker.jacobian(cur)
-      dq    = np.linalg.pinv(J) @ (-(e + 1e-6) * n)
-      cur   = np.asarray(cur, dtype=np.float64).copy()
-      k     = min(cur.size, N_POSITIONING_JOINTS)
-      cur[:k] += dq[:k]
-      e_cur = self._excess(self.ee_pos(cur))
-      if e_cur < e_best:
-        best, e_best = cur, e_cur
-    return best
-
-  def _verified(self, q_meas: np.ndarray, step: np.ndarray, scale: float, excess_now: float) -> float:
-    """``scale``, backed off until the scaled command's *actual* FK is acceptable.
-
-    :meth:`_scale_for` works off the Jacobian, which is exact only in the
-    limit: over a large joint step the tip's true path curves away from the
-    linear prediction and can end up outside the envelope. Steps across open
-    walls are only checked here.
-
-    Acceptable: inside the inset envelope, or no further out than the tip is
-    now. Halved until it holds; ``scale = 0`` always does, so the worst case
-    is a hold.
-    """
-    bound = max(excess_now, 0.0) + 1e-12
-    for _ in range(self._verify_iters):
-      if scale <= 0.0 or self._excess(self.ee_pos(q_meas + scale * step)) <= bound:
-        return scale
-      scale *= 0.5
-    return 0.0
-
-  def _scale_for(self, piece: ConvexPiece, p: np.ndarray, dp: np.ndarray) -> float:
-    """Largest ``s`` in [0, 1] with ``p + s*dp`` inside ``piece``'s ramped envelope.
-
-    Per closed wall: the outward part of the step may cover at most the
-    remaining distance to the inset line, damped by ``d / margin`` once inside
-    the margin. The damping is what makes the limit a *velocity* constraint
-    rather than a position clip -- at ``d = margin`` the step passes
-    untouched, and it tapers linearly to zero as ``d -> 0``, so the tip
-    converges on the inset line without crossing it. The binding wall wins,
-    and the single scalar is applied to every joint so the path keeps its
-    direction. Open walls (interfaces to another piece) are not ramped.
-    """
-    A, b = piece.A, piece.b
-    # Distance to each inset wall (clamped: a point already past it has no
-    # travel left toward it) and the step's outward component against it.
-    d     = np.maximum(b - A @ p - self._inset, 0.0)
-    move  = A @ dp
-    out   = (move > 0.0) & ~piece.open
-    if not np.any(out):
-      return 1.0
-    # Allowed outward travel: the full step until the margin, then damped.
-    budget = d[out] * np.minimum(d[out] / self._margin, 1.0)
-    scale  = float(np.min(np.minimum(budget / move[out], 1.0)))
-    return max(0.0, min(1.0, scale))
+    q, scale, breach_m, breached, ee = self.native.limit(q_meas, q_cmd)
+    return q, WorkspaceLimit(scale=scale, breach_m=breach_m, ee_pos=ee, breached=breached)
 
 
 # -- construction from config -------------------------------------------------
@@ -552,14 +408,14 @@ def build_ee_tracker(cfg: DictConfig) -> EeTracker:
   control loop logs the tip from this on every tick.
   """
   from chuck_dreamer.common import FK_MODEL_PATH
-  from chuck_dreamer.common.fk import FK, load_fk_dq
+  from chuck_dreamer.common.fk import load_fk_dq
 
   fk_cfg = OmegaConf.select(cfg, "fk") or {}
   dq_dir = fk_cfg.get("dq_dir")
-  return EeTracker(
-    FK(fk_cfg.get("model") or FK_MODEL_PATH),
-    dq=None if dq_dir is None else load_fk_dq(str(dq_dir)),
-  )
+  return EeTracker(chuck_rt.ArmFk(
+    fk_cfg.get("model") or FK_MODEL_PATH,
+    None if dq_dir is None else load_fk_dq(str(dq_dir)),
+  ))
 
 
 def build_workspace_limiter(
@@ -568,7 +424,7 @@ def build_workspace_limiter(
   """Build the limiter from ``runtime.control_loop.safety.workspace``, or ``None``.
 
   ``tracker`` lets the caller hand over the FK evaluator it already built, so
-  the envelope and the tip telemetry share one Pinocchio ``Data``.
+  the envelope and the tip telemetry share one arm model.
 
   No box means no Cartesian envelope, which is the default: the box is rig
   geometry and there is no safe value to guess. Stating one turns the envelope

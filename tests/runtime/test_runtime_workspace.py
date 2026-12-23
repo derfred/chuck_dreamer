@@ -6,18 +6,22 @@ cross it, and the *control loop* latches an e-stop the moment the measured tip
 is outside — one that an explicit ``release()`` only clears once the arm is
 back inside.
 
-Most of these run against a hand-written planar FK stub rather than the real
-URDF: the property under test is the limiter's arithmetic, and a stub makes
-the geometry legible (``ee = q[:3]``, identity Jacobian) instead of requiring
-the reader to hold a five-link chain in their head. The tests that do exercise
-the real Pinocchio model are marked, and skip when the URDF is absent.
+Most of these run on a three-axis gantry rather than the real arm: the
+property under test is the limiter's arithmetic, and a gantry makes the
+geometry legible (``ee = q[:3]``, identity Jacobian) instead of requiring the
+reader to hold a five-link chain in their head. The tests on the real arm's
+model are marked, and skip when the URDF is absent.
 """
 
 from __future__ import annotations
 
 import logging
+import tempfile
+import threading
 import time
+from pathlib import Path
 
+import chuck_rt
 import numpy as np
 import pytest
 from omegaconf import OmegaConf
@@ -27,7 +31,6 @@ from chuck_dreamer.policy import Action
 from chuck_dreamer.runtime.backend import FakeBackend
 from chuck_dreamer.runtime.control_loop import ControlLoop
 from chuck_dreamer.runtime.control_mode import ControlMode
-from chuck_dreamer.runtime.control_state import ControlState, FaultFlags
 from chuck_dreamer.runtime.control_channel import ControlChannel
 from chuck_dreamer.runtime.telemetry import TelemetryQueue
 from chuck_dreamer.runtime.workspace import (
@@ -41,35 +44,42 @@ from chuck_dreamer.runtime.workspace import (
 _N = 6
 
 
-class _PlanarFK:
-  """FK stub: the tip *is* the first three joints, so the Jacobian is I.
+def _gantry_urdf() -> str:
+  """An arm whose tip *is* the first three joints, so the Jacobian is I.
 
-  Keeps the limiter's geometry readable — a box in "joint space" is the same
-  box in "tip space", so an assertion about the tip is an assertion about the
-  command.
+  Keeps the limiter's geometry readable: a box in "joint space" is the same
+  box in "tip space", so an assertion about the tip is one about the command.
   """
+  joints = [("shoulder_pan", "prismatic", "1 0 0"), ("shoulder_lift", "prismatic", "0 1 0"),
+            ("elbow_flex", "prismatic", "0 0 1"), ("wrist_flex", "revolute", "1 0 0"),
+            ("wrist_roll", "revolute", "0 0 1"), ("tip", "fixed", "0 0 1")]
+  links  = [f"l{i}" for i in range(len(joints))] + ["gripper_frame_link"]
+  xml    = "".join(f'<link name="{name}"/>' for name in links)
+  for (name, kind, axis), parent, child in zip(joints, links, links[1:], strict=False):
+    xml += (f'<joint name="{name}" type="{kind}"><parent link="{parent}"/><child link="{child}"/>'
+            f'<axis xyz="{axis}"/></joint>')
+  return f'<robot name="gantry">{xml}</robot>'
 
-  def __call__(self, q, dq=None):
-    q = np.asarray(q, dtype=np.float64)
-    if dq is not None:
-      q = q + np.asarray(dq, dtype=np.float64)
-    return q[:3].copy()
 
-  def jacobian(self, q, dq=None):
-    J = np.zeros((3, 5))
-    J[:3, :3] = np.eye(3)
-    return J
+def _gantry() -> EeTracker:
+  with tempfile.TemporaryDirectory() as d:
+    path = Path(d) / "gantry.urdf"
+    path.write_text(_gantry_urdf())
+    return EeTracker(chuck_rt.ArmFk(path))
+
+
+_GANTRY = _gantry()
 
 
 def _q(x=0.0, y=0.0, z=0.0):
-  """A full follower-ordered joint vector whose stub-FK tip is ``(x, y, z)``."""
+  """A full follower-ordered joint vector whose gantry tip is ``(x, y, z)``."""
   return np.array([x, y, z, 0.0, 0.0, 0.0])
 
 
 def _limiter(**kw):
   box = kw.pop("box", WorkspaceBox(lower=np.zeros(3), upper=np.ones(3)))
   kw.setdefault("margin_m", 0.1)
-  return WorkspaceLimiter(_PlanarFK(), box, **kw)
+  return WorkspaceLimiter(_GANTRY, box, **kw)
 
 
 def _ws_cfg(workspace=None, **safety):
@@ -212,13 +222,11 @@ def test_real_fk_never_lets_the_tip_leave_the_box():
   # The Jacobian is a first-order estimate, so a big enough step can predict an
   # in-box endpoint that the true kinematics put outside; the limiter verifies
   # against real FK for exactly this reason. Steps here are 5x a control tick's.
-  from chuck_dreamer.common.fk import FK
-
-  fk  = FK(FK_MODEL_PATH)
+  ee  = EeTracker(chuck_rt.ArmFk(FK_MODEL_PATH))
   rng = np.random.default_rng(0)
-  p0  = fk(np.zeros(5))
+  p0  = ee(np.zeros(6))
   box = WorkspaceBox(lower=p0 - 0.08, upper=p0 + 0.08)
-  lim = WorkspaceLimiter(fk, box, margin_m=0.03)
+  lim = WorkspaceLimiter(ee, box, margin_m=0.03)
 
   q = np.zeros(6)
   assert box.contains(lim.ee_pos(q))
@@ -300,8 +308,26 @@ def _teleported_out(limiter, *, to=None):
   """
   backend, loop = _running_loop(_q(0.5, 0.5, 0.5), limiter)
   assert _wait_for(lambda: loop.ticks > 2)
-  backend.write_positions(to if to is not None else _q(0.5, 0.5, 1.5))
+  _shove(backend, to if to is not None else _q(0.5, 0.5, 1.5))
   return backend, loop
+
+
+def _shove(backend, q):
+  """Move the arm just before the loop's next read.
+
+  Written from here instead, the move could land between a read and the write
+  that follows it, which would undo it unseen.
+  """
+  read, done = backend.read_state, threading.Event()
+
+  def shoved(budget_s):
+    backend.read_state = read
+    backend.write_positions(q)
+    done.set()
+    return read(budget_s)
+
+  backend.read_state = shoved
+  assert done.wait(2.0)
 
 
 def _wait_for(predicate, timeout=2.0):
@@ -322,25 +348,33 @@ def test_the_loop_estops_when_the_measured_tip_is_outside_the_box():
     backend.stop()
 
 
-def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
+def _breached_run():
+  """A run whose arm is shoved outside: every command written, and its records."""
+  writes  = []
   telem   = TelemetryQueue()
   backend = FakeBackend(_N, lower=np.full(_N, -2.0), upper=np.full(_N, 2.0), q_init=_q(0.5, 0.5, 0.5))
   backend.start()
   loop    = ControlLoop(_loop_cfg(), backend, ControlChannel(), telem, workspace=_limiter())
-  try:
-    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.telemetry"):
-      st = ControlState(now=time.monotonic(), q=_q(0.5, 0.5, 1.4), q_age=0.0, faults=FaultFlags.NONE)
-      for _ in range(3):   # the breach persists: it must not re-announce every tick
-        loop._safety_limit(st, _q(0.5, 0.5, 1.5), np.zeros(_N), np.zeros(_N))
-  finally:
-    backend.stop()
+  loop.start()
+  assert _wait_for(lambda: loop.ticks > 2)
+  write = backend.write_positions
+  backend.write_positions = lambda q: (writes.append(np.array(q)), write(q))[1]
+  _shove(backend, _q(0.5, 0.5, 1.4))
+  assert _wait_for(lambda: loop.mode is ControlMode.ESTOP)
+  time.sleep(0.05)       # the breach persists: it must not re-announce every tick
+  loop.stop()
+  backend.stop()
+  return writes, telem.drain()
 
-  assert loop.mode is ControlMode.ESTOP
+
+def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
+  with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.telemetry"):
+    _, records = _breached_run()
   logged = [r.message for r in caplog.records]
   assert len(logged) == 2
   assert logged[0].startswith("workspace_breach") and "outside_by=0.4000m" in logged[0]
   assert logged[1].startswith("estop") and "workspace breach" in logged[1]
-  events = [r.event for r in telem.drain() if r.event]
+  events = [r.event for r in records if r.event]
   assert events.count("workspace_breach") == 1
   assert events.count("estop") == 1
 
@@ -348,29 +382,18 @@ def test_a_breach_estop_is_logged_once_with_where_the_tip_was(caplog):
 def test_a_breach_aborts_the_write_on_the_tick_it_is_detected():
   """A breached tick writes nothing at all, and says why.
 
-  The breach is found in ``_safety_limit``, which runs *after* the mode was
-  taken for this tick -- so the ESTOP it latches only governs the *next* one.
-  Returning ``None`` is what stops the loop spending one further tick of
-  planned motion on an arm already outside the box.
-
-  Asserted here rather than through a running loop because the limiter hands
-  back the measured pose on a breach, so against an echo backend that stray
-  write is indistinguishable from no write at all. It only displaces the arm
-  when an earlier stage has already altered the command -- a stale-measurement
-  clamp, say -- which is exactly when it is least affordable.
+  The breach is found after the mode was taken for this tick, so the ESTOP it
+  latches only governs the next one. Without the abort, the loop would spend
+  one further tick of planned motion on an arm already outside the box.
   """
-  backend, loop = _running_loop(_q(0.5, 0.5, 0.5), _limiter())
-  loop.stop()
-  try:
-    st = ControlState(now=time.monotonic(), q=_q(0.5, 0.5, 1.4), q_age=0.0,
-                      faults=FaultFlags.NONE)
-    q_cmd, limits = loop._safety_limit(st, _q(0.5, 0.5, 1.5), np.zeros(_N), np.zeros(_N))
-
-    assert q_cmd is None                      # nothing is written this tick
-    assert limits["ws_breach_m"] == pytest.approx(0.4)
-    assert loop.mode is ControlMode.ESTOP     # and the freeze is latched
-  finally:
-    backend.stop()
+  writes, records = _breached_run()
+  rows  = [r for r in records if r.kind == "control" and not r.event]
+  first = next(i for i, r in enumerate(rows) if r.ws_breach_m > 0.0)
+  assert rows[first].ws_breach_m == pytest.approx(0.4)
+  assert rows[first].q_cmd is None
+  # Nor is anything written while it stays out: the shove is the last write.
+  assert all(r.q_cmd is None for r in rows[first:])
+  np.testing.assert_array_equal(writes[-1], _q(0.5, 0.5, 1.4))
 
 
 def test_the_breach_estop_is_latched_against_release_until_the_arm_is_back_inside():
@@ -397,7 +420,7 @@ def test_the_loop_holds_the_tip_inside_the_box_while_a_policy_drives_it_out():
   # An unconstrained command straight through the +z wall; the envelope must
   # hold the arm inside without ever tripping the breach e-stop.
   box     = WorkspaceBox(lower=np.zeros(3), upper=np.ones(3))
-  limiter = WorkspaceLimiter(_PlanarFK(), box, margin_m=0.1)
+  limiter = WorkspaceLimiter(_GANTRY, box, margin_m=0.1)
   backend, loop = _running_loop(_q(0.5, 0.5, 0.5), limiter)
   try:
     loop._channel.publish(Action(_Obs(0.0), q=_q(0.5, 0.5, 1.9)))
@@ -525,12 +548,12 @@ def test_the_box_is_still_the_configured_box_under_a_funnel():
 def test_a_funnel_needs_the_home_pose():
   cfg = _ws_cfg([[0.1, -0.2, 0.0], [0.4, 0.2, 0.3]], workspace_funnel_m=0.03)
   with pytest.raises(ValueError, match="needs the arm's home pose"):
-    build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()))
+    build_workspace_limiter(cfg, tracker=_GANTRY)
 
 
 def test_the_funnel_is_built_from_config_around_the_home_tip():
   cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_funnel_m=0.05)
-  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()), home_qpos=_q(*_HOME))
+  lim = build_workspace_limiter(cfg, tracker=_GANTRY, home_qpos=_q(*_HOME))
 
   assert lim is not None
   assert isinstance(lim.region, WorkspaceFunnel)
@@ -566,10 +589,7 @@ def test_the_loop_starts_at_a_home_outside_the_box_when_a_funnel_is_set():
 def test_real_fk_folded_rest_pose_reaches_a_box_in_front_through_the_funnel():
   # A folded rest pose, its tip ~6 cm short of a box set in front of the arm,
   # and joint-space moves out to poses inside the box and back again.
-  from chuck_dreamer.common.fk import FK
-
-  fk     = FK(FK_MODEL_PATH)
-  ee     = EeTracker(fk)
+  ee     = EeTracker(chuck_rt.ArmFk(FK_MODEL_PATH))
   rest   = np.array([0.0, -1.75, 1.6, 1.2, 0.0, 0.0])
   box    = WorkspaceBox.from_corners([0.22, -0.15, 0.0], [0.40, 0.15, 0.20])
   assert not box.contains(ee(rest))
@@ -702,7 +722,7 @@ def test_a_home_inside_the_box_needs_no_corridor():
 
 def test_the_funnel_face_comes_from_config():
   cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_funnel_m=0.05, workspace_funnel_face="z-")
-  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()), home_qpos=_q(-0.5, 0.5, -0.5))
+  lim = build_workspace_limiter(cfg, tracker=_GANTRY, home_qpos=_q(-0.5, 0.5, -0.5))
   assert lim.region.face == "z-"
 
 
@@ -782,7 +802,7 @@ def test_holding_against_a_wall_with_encoder_noise_never_latches():
 
 def test_inset_and_tolerance_come_from_config():
   cfg = _ws_cfg([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], workspace_inset_m=0.004, workspace_breach_tol_m=0.006)
-  lim = build_workspace_limiter(cfg, tracker=EeTracker(_PlanarFK()))
+  lim = build_workspace_limiter(cfg, tracker=_GANTRY)
   assert (lim.inset_m, lim.breach_tol_m) == (0.004, 0.006)
 
 
@@ -792,9 +812,7 @@ def test_real_fk_bench_rest_pose_reaches_the_box_through_the_back_face():
   # box and back. The rest->goal arc crosses x = 0.17 a few cm above the base
   # origin, so it needs a floor near z = 0 (where the table actually is); the
   # 0.046 floor probed off the base plate stops it at the face's lower edge.
-  from chuck_dreamer.common.fk import FK
-
-  ee   = EeTracker(FK(FK_MODEL_PATH))
+  ee   = EeTracker(chuck_rt.ArmFk(FK_MODEL_PATH))
   rest = np.array([-0.083, -1.801, 1.7, 1.303, -0.196, -0.171])
   box  = WorkspaceBox.from_corners([0.173, -0.243, 0.0], [0.429, 0.174, 0.451])
   f    = WorkspaceFunnel(box, home=ee(rest), radius_m=0.03)

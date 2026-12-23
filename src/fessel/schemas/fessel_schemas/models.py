@@ -490,7 +490,7 @@ class AnomalyLogEntry(BaseModel):
 
 
 class ArmMode(str, Enum):
-  """The chuck_dreamer runtime's control-loop mode (ControlModeMachine).
+  """The chuck_dreamer runtime's control-loop mode (ControlMode).
 
   NORMAL tracks the policy; BRAKING/BRAKED are a deliberate coast-to-rest (the
   Jetson `state` reads `paused`); ESTOP is a latched freeze that needs an

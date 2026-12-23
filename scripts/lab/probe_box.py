@@ -103,9 +103,8 @@ def _build(args):
 
 
 def _go_limp(backend) -> None:
-  bus = getattr(getattr(backend, "_follower", None), "bus", None)
-  if bus is not None and hasattr(bus, "disable_torque"):
-    bus.disable_torque()
+  if getattr(backend, "physical", False):
+    backend.disable_torque()
     print("torque OFF -- the arm is limp, move it by hand.")
   else:
     print("[sim] no torque to disable; the simulated arm stays where it is.")
