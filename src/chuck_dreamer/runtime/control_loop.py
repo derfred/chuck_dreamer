@@ -318,7 +318,7 @@ class ControlLoop(PacedLoop):
       last_time = state.now
 
       if state.faults:
-        self._telemetry.emit_event("read_degraded", tick=self._ticks, detail=f"{FaultFlags(state.faults)!s} q_age={state.q_age:.4f}")
+        self._telemetry.emit_event("read_degraded", tick=self._ticks, detail=f"{FaultFlags(state.faults).name} q_age={state.q_age:.4f}")
 
       mode, entered = self._modes.take()
       if entered:
