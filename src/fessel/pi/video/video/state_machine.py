@@ -15,12 +15,16 @@ Transition table (architecture §2.3):
 | off      | activate            | starting | attach WHIP branch; force IDR; arm timeout |
 | starting | session established | running  | publish state                              |
 | starting | connect fail/tmo    | off      | detach branch; log; await next activate    |
-| starting | deactivate          | stopping | cancel pending start; detach branch        |
+| starting | deactivate          | stopping | cancel pending start/retry; detach branch |
 | running  | deactivate          | stopping | detach branch; teardown session            |
 | running  | session dropped     | starting | re-attach with backoff                     |
 | running  | activate            | running  | idempotent ack; no-op                      |
 | stopping | exit                | off      | publish state                              |
 | stopping | activate            | off->starting | queue; transition after exit          |
+| stopping | deactivate          | stopping | drop a queued activate                     |
+
+formal/LiveStream.lean proves that `off` stays off until the next activate;
+tests/test_state_machine_model.py holds this class to that model.
 """
 
 from __future__ import annotations
@@ -182,11 +186,14 @@ class LiveStateMachine:
 
   def _on_starting(self, ev: _Event) -> None:
     if ev.kind is _EventKind.CONNECTED:
+      if self._pipeline is None:
+        return  # late, from a branch already torn down; the retry is still due
       self._connect_deadline = None
       self._backoff = self._backoff_base
       self._set_state(LiveStateValue.running)
     elif ev.kind is _EventKind.CONNECT_FAILED:
       self._connect_deadline = None
+      self._reconnect_at = None
       self._teardown()
       self._set_state(LiveStateValue.off)
     elif ev.kind is _EventKind.DEACTIVATE:
@@ -219,6 +226,8 @@ class LiveStateMachine:
     elif ev.kind is _EventKind.ACTIVATE:
       # Queue; transition after current teardown completes.
       self._queued_activate = True
+    elif ev.kind is _EventKind.DEACTIVATE:
+      self._queued_activate = False  # the last request wins
 
   # --- helpers ---
 
@@ -239,6 +248,7 @@ class LiveStateMachine:
 
   def _begin_teardown(self) -> None:
     self._connect_deadline = None
+    self._reconnect_at = None  # else the retry re-attaches after `off`
     self._set_state(LiveStateValue.stopping)
     if self._pipeline is not None:
       self._pipeline.stop()  # graceful; emits EXITED

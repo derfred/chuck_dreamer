@@ -1,0 +1,35 @@
+# Checks the Lean proofs in formal/, and that the tables the Python and Go tests
+# replay are what the models say. The replays themselves run in ci.yml and
+# fessel-ci.yml.
+name: formal
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["formal/**", "**/*_table.json", ".github/workflows/formal.yml"]
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: formal
+    steps:
+      - uses: actions/checkout@v6
+
+      # elan installs the toolchain formal/lean-toolchain names on first use.
+      - name: Install elan
+        run: |
+          curl -sSfL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz | tar xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # An unfinished proof (`sorry`) is only a warning, hence --wfail.
+      - name: Check the proofs
+        run: lake build --wfail
+
+      - name: Check the replay tables are up to date
+        run: |
+          lake env lean --run Table.lean ..
+          test -z "$(git status --porcelain ..)" || { git status --short ..; git diff ..; exit 1; }

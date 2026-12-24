@@ -2,7 +2,9 @@ package relay
 
 import (
 	"context"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,5 +262,61 @@ func TestViewerAnswerAdvertisesConfiguredCandidates(t *testing.T) {
 		if !strings.Contains(line, " 39877 typ") {
 			t.Fatalf("candidate not on the mux port: %s", line)
 		}
+	}
+}
+
+// TestLateTrackDoesNotReviveAClosedIngest: OnTrack can run after its connection
+// was closed; it must not mark the relay live, since nothing would clear that.
+func TestLateTrackDoesNotReviveAClosedIngest(t *testing.T) {
+	r := newLoopbackRelay(t)
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	r.attachIngest(pc, slog.Default())
+	if !r.trackUp(pc, 1) || !r.IngestLive() {
+		t.Fatal("a track on the current ingest must make it live")
+	}
+	r.CloseIngest()
+	if r.trackUp(pc, 1) || r.IngestLive() {
+		t.Fatal("a late track revived a closed ingest")
+	}
+}
+
+// TestViewerCountsArriveInOrder: a count must not be reported while a newer one
+// has been read, or a stale zero arms the idle timer on someone watching.
+func TestViewerCountsArriveInOrder(t *testing.T) {
+	r := newLoopbackRelay(t)
+	setCount := func(n int) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		clear(r.viewers)
+		for i := range n {
+			r.viewers[int64(i)] = &viewer{}
+		}
+	}
+	var mu sync.Mutex
+	var got []int
+	second := make(chan struct{})
+	first := true
+	r.SetViewerCountHook(func(c int) {
+		mu.Lock()
+		held := first
+		first = false
+		mu.Unlock()
+		if held { // hold up the zero while a viewer joins and reports
+			setCount(1)
+			go func() { r.RecheckViewers(); close(second) }()
+			time.Sleep(50 * time.Millisecond)
+		}
+		mu.Lock()
+		got = append(got, c)
+		mu.Unlock()
+	})
+	r.RecheckViewers()
+	<-second
+	if len(got) != 2 || got[0] != 0 || got[1] != 1 {
+		t.Fatalf("counts reported as %v, want [0 1]", got)
 	}
 }

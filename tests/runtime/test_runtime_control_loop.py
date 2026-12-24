@@ -19,11 +19,12 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.common import FK_MODEL_PATH
 from chuck_dreamer.runtime.backend import FakeBackend
-from chuck_dreamer.runtime.control_loop import ControlLoop
+from chuck_dreamer.runtime.control_loop import ControlLoop, _TickState
 from chuck_dreamer.policy import Action
-from chuck_dreamer.runtime.control_mode import ControlMode
+from chuck_dreamer.runtime.control_mode import ControlMode, InvalidTransition
 from chuck_dreamer.runtime.control_state import ControlState, FaultFlags
 from chuck_dreamer.runtime.control_channel import ControlChannel
+from chuck_dreamer.runtime.control_trajectory import ControlTrajectory
 from chuck_dreamer.runtime.telemetry import TelemetryQueue
 
 _N = 6
@@ -280,7 +281,7 @@ def test_estop_then_release_returns_to_normal():
   try:
     assert loop.request_estop(timeout=2.0)
     assert loop.mode is ControlMode.ESTOP
-    assert loop.release(timeout=2.0)
+    assert loop.release(loop.status().stop_id, timeout=2.0)
     assert loop.mode is ControlMode.NORMAL
   finally:
     loop.stop()
@@ -321,7 +322,7 @@ def test_release_after_a_coast_down_resumes_normal():
   loop = _running()
   try:
     assert loop.stop_for_shutdown(timeout=2.0)
-    assert loop.release(timeout=2.0)
+    assert loop.release(loop.status().stop_id, timeout=2.0)
     assert loop.mode is ControlMode.NORMAL
   finally:
     loop.stop()
@@ -593,3 +594,158 @@ def test_the_envelope_and_the_tip_telemetry_share_one_fk():
 
   assert loop._workspace is not None
   assert loop._ee is loop._workspace.tracker
+
+
+# -- trouble ends in an e-stop, not in a dead thread --------------------------
+
+
+class _WritesBackend(FakeBackend):
+  """Records every command; raises instead while ``broken``."""
+
+  def __init__(self, *a, **kw):
+    super().__init__(*a, **kw)
+    self.writes: list[np.ndarray] = []
+    self.broken = False
+
+  def write_positions(self, q):
+    if self.broken:
+      raise OSError("bus gone")
+    self.writes.append(np.array(q))
+    super().write_positions(q)
+
+
+def _writes_loop():
+  backend = _WritesBackend(_N, lower=_LOWER, upper=_UPPER)
+  return backend, _running(backend)
+
+
+@pytest.mark.parametrize("action", [
+  Action(_Obs(1.0), arm_pos=[0.2, 0.0, 0.1]),
+  Action(_Obs(1.0), q=np.zeros(5)),
+  Action(_Obs(1.0), q=np.full(_N, np.nan)),
+  Action(_Obs(float("nan")), q=np.ones(_N)),
+  Action(object(), q=np.ones(_N)),
+], ids=["cartesian", "wrong-length", "nan", "nan-time", "no-time"])
+def test_an_unusable_action_estops_and_the_loop_recovers(action):
+  backend, loop = _writes_loop()
+  try:
+    loop._channel.publish(Action(_Obs(0.0), q=np.zeros(_N)))
+    assert _wait_for(lambda: loop.ticks > 5)
+    action.t_created = time.monotonic()
+    loop._channel.publish(action)
+    assert _wait_for(lambda: loop.status().mode is ControlMode.ESTOP)
+    ticks = loop.ticks
+    assert _wait_for(lambda: loop.ticks > ticks + 3), "the control thread died"
+
+    assert loop.release(loop.status().stop_id)
+    loop._channel.publish(Action(_Obs(0.0), q=np.full(_N, 0.2)))
+    assert _wait_for(lambda: backend.last_positions()[0] > 0.1), "the arm does not follow after the release"
+    assert np.all(np.isfinite(backend.writes))
+  finally:
+    loop.stop()
+
+
+def test_a_failing_backend_estops_and_a_release_sticks_once_it_is_back():
+  backend, loop = _writes_loop()
+  try:
+    backend.broken = True
+    assert _wait_for(lambda: loop.mode is ControlMode.ESTOP)
+    loop.release(loop.status().stop_id)
+    assert _wait_for(lambda: loop.mode is ControlMode.ESTOP), "still broken, so it must stop again"
+
+    backend.broken = False
+    ticks = loop.ticks
+    assert _wait_for(lambda: loop.ticks > ticks + 2)
+    assert loop.release(loop.status().stop_id)
+    ticks = loop.ticks
+    assert _wait_for(lambda: loop.ticks > ticks + 5)
+    assert loop.mode is ControlMode.NORMAL
+  finally:
+    loop.stop()
+
+
+def test_a_dead_control_thread_shows_as_an_estop_nobody_can_release():
+  class Unreadable(FakeBackend):
+    def read_state(self, budget_s=math.inf):
+      raise OSError("no arm")
+
+  loop = _loop(Unreadable(_N, lower=_LOWER, upper=_UPPER))
+  loop.start()
+  assert _wait_for(lambda: not loop.running)
+  assert loop.status().mode is ControlMode.ESTOP
+  assert not loop.request_estop(timeout=0.1)
+  with pytest.raises(InvalidTransition, match="died"):
+    loop.release(loop.status().stop_id)
+
+
+# -- release ------------------------------------------------------------------
+
+
+def test_an_action_from_before_the_release_is_dropped():
+  backend, loop = _writes_loop()
+  try:
+    assert loop.stop_for_shutdown()
+    loop._channel.publish(Action(_Obs(1.0), q=np.full(_N, 0.5)))
+    assert loop.release(loop.status().stop_id)
+    time.sleep(0.2)
+    np.testing.assert_array_equal(backend.last_positions(), np.zeros(_N))
+
+    # Straight after release() returns, a new one counts.
+    assert loop.stop_for_shutdown()
+    assert loop.release(loop.status().stop_id)
+    loop._channel.publish(Action(_Obs(2.0), q=np.full(_N, 0.5)))
+    assert _wait_for(lambda: backend.last_positions()[0] > 0.4)
+  finally:
+    loop.stop()
+
+
+def test_nothing_but_the_hold_is_sent_once_an_estop_is_acknowledged():
+  backend, loop = _writes_loop()
+  try:
+    loop._channel.publish(Action(_Obs(0.0), q=np.full(_N, 1.5)))
+    assert _wait_for(lambda: backend.last_positions()[0] > 0.1)
+    assert loop.request_estop()
+    n = len(backend.writes)
+    assert _wait_for(lambda: len(backend.writes) > n + 5)
+    after = np.array(backend.writes[n + 1:])
+    np.testing.assert_array_equal(after, np.broadcast_to(after[0], after.shape))
+  finally:
+    loop.stop()
+
+
+def test_request_estop_and_release_wait_for_the_control_thread():
+  loop = _loop(FakeBackend(_N, lower=_LOWER, upper=_UPPER), _cfg(rate_hz=10.0))
+  loop.start()
+  try:
+    assert _wait_for(lambda: loop.ticks > 0)
+    ticks = loop.ticks
+    assert loop.request_estop()
+    assert not loop._modes._entered and loop.ticks >= ticks
+    assert loop.release(loop.status().stop_id)
+    assert not loop._modes._entered
+    assert not loop.request_estop(timeout=0.0)      # no time for a tick
+  finally:
+    loop.stop()
+
+
+# -- speed --------------------------------------------------------------------
+
+
+def test_commands_never_outrun_the_velocity_limit():
+  # A 3 rad move, whose planned quintic peaks at 1.17 times v_max. Ticked by
+  # hand, on a clock with no jitter.
+  backend = _WritesBackend(_N, lower=_LOWER, upper=_UPPER, q_init=np.full(_N, -1.5))
+  loop    = _loop(backend)
+  now     = 0.0
+  backend.read_state = lambda budget_s=math.inf: ControlState(now=now, q=backend.last_positions())
+  s       = _TickState(ControlTrajectory.hold(backend.last_positions(), loop._traj_cfg), backend.last_positions(), 0.0)
+  loop._channel.publish(Action(_Obs(0.0), q=np.full(_N, 1.5)))
+  peak    = 0.0
+  for _ in range(900):
+    now += 0.005
+    loop._tick(s)
+    peak = max(peak, float(np.max(np.abs(s.trajectory.eval()[1]))))
+  steps = np.abs(np.diff(np.array(backend.writes), axis=0))
+  assert peak > 1.6, "the plan never exceeded the limit, so this tests nothing"
+  assert steps.max() <= 1.5 * 0.005 + 1e-12
+  np.testing.assert_allclose(backend.last_positions(), np.full(_N, 1.5), atol=1e-6)   # and it still arrives

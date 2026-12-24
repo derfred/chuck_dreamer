@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 EVENT_LEVELS = {
   "estop":            logging.ERROR,
   "workspace_breach": logging.ERROR,
+  "control_error":    logging.WARNING,
   "read_degraded":    logging.WARNING,
   "control_overrun":  logging.WARNING,
 }

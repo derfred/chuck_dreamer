@@ -10,13 +10,16 @@ import (
 
 // fakeViewerRelay stands in for the Pion relay on the WHEP route.
 type fakeViewerRelay struct {
-	closed []int64
+	closed   []int64
+	rechecks int
+	offerErr error
 }
 
 func (f *fakeViewerRelay) HandleViewerOffer(offer, peer string) (string, int64, error) {
-	return "v=0 answer", 42, nil
+	return "v=0 answer", 42, f.offerErr
 }
 func (f *fakeViewerRelay) CloseViewer(id int64) { f.closed = append(f.closed, id) }
+func (f *fakeViewerRelay) RecheckViewers()      { f.rechecks++ }
 
 func newLivePublic(gateOK bool, gateReason string, live bool) (*Public, *fakeViewerRelay, *countingActivator) {
 	rly := &fakeViewerRelay{}
@@ -125,5 +128,23 @@ func TestWhepDeleteClosesViewer(t *testing.T) {
 	w := do(t, p.Handler(), "DELETE", "/whep/42", "", true)
 	if w.Code != 200 || len(rly.closed) != 1 || rly.closed[0] != 42 {
 		t.Fatalf("%d %v", w.Code, rly.closed)
+	}
+}
+
+// A join cancels the idle timer, so one that then fails must have the count
+// rechecked, or the Pi keeps streaming with nobody there.
+func TestWhepFailedJoinRechecksViewers(t *testing.T) {
+	p, rly, act := newLivePublic(true, "", false)
+	act.ingestComesUp = false
+	do(t, p.Handler(), "POST", "/whep", "v=0 offer", true)
+	if rly.rechecks != 1 {
+		t.Fatalf("after activation timeout: %d rechecks", rly.rechecks)
+	}
+
+	p, rly, _ = newLivePublic(true, "", true)
+	rly.offerErr = context.Canceled
+	do(t, p.Handler(), "POST", "/whep", "v=0 offer", true)
+	if rly.rechecks != 1 {
+		t.Fatalf("after failed negotiation: %d rechecks", rly.rechecks)
 	}
 }

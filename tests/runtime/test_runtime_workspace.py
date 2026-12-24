@@ -25,7 +25,8 @@ from omegaconf import OmegaConf
 from chuck_dreamer.common import FK_MODEL_PATH
 from chuck_dreamer.policy import Action
 from chuck_dreamer.runtime.backend import FakeBackend
-from chuck_dreamer.runtime.control_loop import ControlLoop
+from chuck_dreamer.runtime.control_loop import ControlLoop, _TickState
+from chuck_dreamer.runtime.control_trajectory import ControlTrajectory
 from chuck_dreamer.runtime.control_mode import ControlMode
 from chuck_dreamer.runtime.control_state import ControlState, FaultFlags
 from chuck_dreamer.runtime.control_channel import ControlChannel
@@ -380,12 +381,12 @@ def test_the_breach_estop_is_latched_against_release_until_the_arm_is_back_insid
 
     # Releasing with the tip still outside re-latches on the next tick: nothing
     # commands motion outside the box, so recovery is physical.
-    loop.release(timeout=0.5)
+    loop.release(loop.status().stop_id, timeout=0.5)
     assert _wait_for(lambda: loop.mode is ControlMode.ESTOP)
 
     # Move the arm back inside "by hand", then release for real.
     backend.write_positions(_q(0.5, 0.5, 0.5))
-    assert loop.release(timeout=1.0)
+    assert loop.release(loop.status().stop_id, timeout=1.0)
     time.sleep(0.05)
     assert loop.mode is ControlMode.NORMAL
   finally:
@@ -599,11 +600,11 @@ def test_status_reports_the_breach_behind_the_latch_and_clears_it_on_release():
     assert len(status.breach.ee_pos) == 3
 
     # A release with the tip still outside re-latches: the breach stays shown.
-    loop.release(timeout=0.5)
+    loop.release(loop.status().stop_id, timeout=0.5)
     assert _wait_for(lambda: loop.mode is ControlMode.ESTOP and loop.status().breach is not None)
 
     backend.write_positions(_q(0.5, 0.5, 0.5))
-    assert loop.release(timeout=1.0)
+    assert loop.release(loop.status().stop_id, timeout=1.0)
     assert _wait_for(lambda: loop.status().breach is None)
     assert loop.status().mode is ControlMode.NORMAL
   finally:
@@ -809,3 +810,36 @@ def test_real_fk_bench_rest_pose_reaches_the_box_through_the_back_face():
     np.testing.assert_allclose(q, goal, atol=1e-6)
     q = _drive(lim, q, rest, step=0.01, ticks=1500)
     np.testing.assert_allclose(q, rest, atol=1e-6)
+
+
+# -- the command gate behind the envelope --------------------------------------
+
+
+def test_a_braked_arm_does_not_creep_on_towards_a_wall():
+  """BRAKED holds the last command, not a reference that is beyond the wall."""
+  backend, loop = _running_loop(_q(0.5, 0.5, 0.5), _limiter())
+  try:
+    loop._channel.publish(Action(_Obs(1.0), q=_q(1.6, 0.5, 0.5)))
+    assert _wait_for(lambda: backend.last_positions()[0] > 0.93)
+    assert loop.stop_for_shutdown()
+    ticks = loop.ticks
+    assert _wait_for(lambda: loop.ticks > ticks + 2)
+    held  = backend.last_positions()
+    time.sleep(0.3)
+    np.testing.assert_allclose(backend.last_positions(), held, atol=1e-9)
+  finally:
+    loop.stop()
+
+
+def test_a_pull_in_stays_within_the_joint_limits():
+  # The inset line is at 0.02 on joint 0, beyond that joint's own limit of 0.01.
+  upper   = np.array([0.01, 2.0, 2.0, 2.0, 2.0, 2.0])
+  start   = _q(0.005, 0.5, 0.5)
+  backend = FakeBackend(_N, lower=np.full(_N, -2.0), upper=upper, q_init=start)
+  loop    = ControlLoop(_loop_cfg(), backend, ControlChannel(), TelemetryQueue(), workspace=_limiter(inset_m=0.02))
+  state   = ControlState(now=0.0, q=start)
+  ref     = (_q(0.008, 0.5, 0.5), np.zeros(_N), np.zeros(_N))
+  assert loop._safety_limit(state, *ref)[0][0] > 0.01, "the limiter no longer asks for this"
+  s       = _TickState(ControlTrajectory.hold(start, loop._traj_cfg), start, 0.0)
+  q_cmd, _ = loop._command(s, state, 0.005, ref)
+  assert q_cmd is not None and q_cmd[0] <= 0.01
