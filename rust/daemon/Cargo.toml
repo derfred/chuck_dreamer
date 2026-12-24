@@ -1,0 +1,23 @@
+[package]
+name = "chuckd"
+description = "The daemon that owns the arm, its cameras and its control loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chuck-rt-core = { path = "../core" }
+nalgebra = "0.35"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+signal-hook = "0.3"
+thiserror = "2"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Generates its bindings at build time: needs libclang.
+v4l = "0.14"
+
+[lints]
+workspace = true

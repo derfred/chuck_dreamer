@@ -64,6 +64,20 @@ def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
   return rt
 
 
+def check_home_inside_workspace(workspace: WorkspaceLimiter, home_qpos: np.ndarray) -> None:
+  """Refuse an envelope that does not contain the arm's rest pose."""
+  ee  = workspace.ee_pos(home_qpos)
+  box = workspace.box
+  if not workspace.region.contains(ee):
+    raise ValueError(
+      f"the workspace box does not contain the arm's home pose: home tip is at "
+      f"{np.round(ee, 4).tolist()} m (arm frame), box is "
+      f"{np.round(box.lower, 4).tolist()} .. {np.round(box.upper, 4).tolist()}. "
+      f"The runtime would e-stop on its first tick with no way to release; widen "
+      f"the box, move the arm's home pose inside it, or set "
+      f"control_loop.safety.workspace_funnel_m to open a funnel from the box to home.")
+
+
 class ControlLoop:
   """Fixed-rate control thread: channel -> trajectory -> backend, with telemetry.
 
@@ -105,7 +119,7 @@ class ControlLoop:
       self._ee        = self._build_ee_tracker(cfg)
       self._workspace = build_workspace_limiter(cfg, tracker=self._ee, home_qpos=backend.home_qpos)
     if self._workspace is not None:
-      self._check_home_inside_workspace(backend)
+      check_home_inside_workspace(self._workspace, backend.home_qpos)
 
     def per_joint(value: Any) -> np.ndarray:
       return np.broadcast_to(np.asarray(value, dtype=np.float64), (n,)).copy()
@@ -136,20 +150,6 @@ class ControlLoop:
     except Exception as exc:                              # noqa: BLE001
       logger.warning("no FK tip telemetry: %s", exc)
       return None
-
-  def _check_home_inside_workspace(self, backend: RobotBackend) -> None:
-    """Refuse an envelope that does not contain the arm's rest pose."""
-    assert self._workspace is not None
-    ee  = self._workspace.ee_pos(backend.home_qpos)
-    box = self._workspace.box
-    if not self._workspace.region.contains(ee):
-      raise ValueError(
-        f"the workspace box does not contain the arm's home pose: home tip is at "
-        f"{np.round(ee, 4).tolist()} m (arm frame), box is "
-        f"{np.round(box.lower, 4).tolist()} .. {np.round(box.upper, 4).tolist()}. "
-        f"The runtime would e-stop on its first tick with no way to release; widen "
-        f"the box, move the arm's home pose inside it, or set "
-        f"control_loop.safety.workspace_funnel_m to open a funnel from the box to home.")
 
   # -- lifecycle ---------------------------------------------------------------
 

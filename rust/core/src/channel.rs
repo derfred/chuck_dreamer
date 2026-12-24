@@ -39,6 +39,11 @@ impl Channel {
         lock(&self.setpoint).clone()
     }
 
+    /// Forget the pending setpoint, so that nothing resumes on an old one.
+    pub fn clear_setpoint(&self) {
+        *lock(&self.setpoint) = None;
+    }
+
     pub fn publish_state(&self, state: Arc<ControlState>) {
         *lock(&self.state) = Some(state);
     }

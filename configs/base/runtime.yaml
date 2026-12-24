@@ -198,3 +198,9 @@ runtime:
     enabled: false
     host: 127.0.0.1
     port: 8081
+
+  # The arm in a process of its own (`python main.py daemon`), which policies
+  # connect to (`run --connect`). See rust/README.md.
+  daemon:
+    socket: null   # null -> $CHUCKD_SOCKET, else chuckd.sock in $XDG_RUNTIME_DIR, else /tmp/chuckd-<uid>.sock
+    binary: null   # null -> $CHUCKD, else rust/target/release/chuckd, else chuckd on the PATH

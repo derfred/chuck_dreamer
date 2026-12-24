@@ -85,7 +85,7 @@ fn span(block: Block) -> (u8, u8) {
 
 impl Register {
     /// This register's value in the bytes of a span starting at `start`.
-    fn decode(&self, start: u8, bytes: &[u8]) -> i32 {
+    pub(crate) fn decode(&self, start: u8, bytes: &[u8]) -> i32 {
         let at = usize::from(self.addr - start);
         let raw = (0..usize::from(self.size))
             .rev()

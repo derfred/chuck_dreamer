@@ -119,7 +119,7 @@ pub struct SerialBus {
 }
 
 impl SerialBus {
-    /// Take over `port`. The servos must already be configured (gains, torque)
+    /// Take over `port`. The servos must be configured (see `configure_follower`)
     /// and nobody else may have the port open.
     pub fn open(
         port: &str,
@@ -145,6 +145,202 @@ impl SerialBus {
             ids,
         })
     }
+}
+
+/// Position-loop gains of the follower's servos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gains {
+    pub p: u8,
+    pub i: u8,
+    pub d: u8,
+}
+
+/// Retries of a setup transaction. Unlike in the control loop, nothing is
+/// waiting, and giving up means the arm does not start.
+const SETUP_RETRIES: u32 = 5;
+const STS3215_MODEL: i64 = 777;
+/// Bit of the phase register that lets positions leave a single turn.
+const PHASE_MULTI_TURN: i64 = 0x10;
+
+impl SerialBus {
+    /// Refuse an arm that is not the one the calibration was recorded on.
+    ///
+    /// `homing` holds each servo's homing offset from the calibration file.
+    /// With another offset or range in the servo, every angle would be wrong.
+    pub fn check_calibration(&mut self, homing: &[i32; N_SERVOS]) -> Result<(), BusError> {
+        let servos = self.calibration.servos;
+        for (s, &homing) in servos.iter().zip(homing) {
+            let model = self.read_setting(s.id, "model_number")?;
+            if model != STS3215_MODEL {
+                return Err(failed(format!("servo {} is a model {model}", s.id)));
+            }
+            for (name, want) in [
+                ("homing_offset", homing),
+                ("min_position_limit", s.range_min),
+                ("max_position_limit", s.range_max),
+            ] {
+                let got = self.read_setting(s.id, name)?;
+                if got != i64::from(want) {
+                    return Err(failed(format!(
+                        "servo {} has {name} {got}, its calibration file {want}: \
+                         calibrate the arm with lerobot first",
+                        s.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the follower's servos to lerobot's settings and hold the pose
+    /// they are in. Returns whether they had to be reconfigured.
+    ///
+    /// Settings can only be written with the torque off, which drops the arm,
+    /// so servos that already have them are left alone: a restarted daemon
+    /// takes over an arm that is holding without letting go of it.
+    pub fn configure_follower(&mut self, gains: Gains) -> Result<bool, BusError> {
+        // Moved by hand past its zero, a servo counts on, and under torque it
+        // would go back to its range the long way: a whole turn.
+        for (id, at) in self.ids.into_iter().zip(self.read_positions()?) {
+            if !(0.0..=MAX_COUNT).contains(&(at as f64)) {
+                return Err(failed(format!(
+                    "servo {id} is at {at}, more than a turn from its zero: \
+                     move the joint into its range and switch the arm off and on"
+                )));
+            }
+        }
+        let mut changes = Vec::new();
+        let mut limp = false;
+        for (i, id) in self.ids.into_iter().enumerate() {
+            limp |= self.read_setting(id, "torque_enable")? == 0;
+            let mut settings = common_settings();
+            settings.extend([
+                ("p_coefficient", i64::from(gains.p)),
+                ("i_coefficient", i64::from(gains.i)),
+                ("d_coefficient", i64::from(gains.d)),
+            ]);
+            if i == JAW {
+                // Half the torque and current: a jaw closed on an object
+                // stalls, and would burn out at full power.
+                settings.extend([
+                    ("max_torque_limit", 500),
+                    ("protection_current", 250),
+                    ("overload_torque", 25),
+                ]);
+            }
+            self.collect_changes(id, settings, &mut changes)?;
+        }
+        if changes.is_empty() && !limp {
+            return Ok(false);
+        }
+        self.torque(false)?;
+        self.write_settings(&changes)?;
+        // A servo drives to its goal register the moment it gets torque, and
+        // that still holds wherever it was last sent.
+        let here = self.read_positions()?;
+        let ids = self.ids;
+        for (&id, &goal) in ids.iter().zip(&here) {
+            self.write_setting(id, "goal_position", goal)?;
+        }
+        self.torque(true)?;
+        Ok(true)
+    }
+
+    /// Set the leader's servos up to be moved by hand.
+    pub fn configure_leader(&mut self) -> Result<(), BusError> {
+        self.torque(false)?;
+        let mut changes = Vec::new();
+        for id in self.ids {
+            self.collect_changes(id, common_settings(), &mut changes)?;
+        }
+        self.write_settings(&changes)
+    }
+
+    fn collect_changes(
+        &mut self,
+        id: u8,
+        settings: Vec<(&'static str, i64)>,
+        changes: &mut Vec<(u8, &'static str, i64)>,
+    ) -> Result<(), BusError> {
+        for (name, want) in settings {
+            if self.read_setting(id, name)? != want {
+                changes.push((id, name, want));
+            }
+        }
+        let phase = self.read_setting(id, "phase")?;
+        if phase & PHASE_MULTI_TURN != 0 {
+            changes.push((id, "phase", phase & !PHASE_MULTI_TURN));
+        }
+        Ok(())
+    }
+
+    fn write_settings(&mut self, changes: &[(u8, &'static str, i64)]) -> Result<(), BusError> {
+        changes
+            .iter()
+            .try_for_each(|&(id, name, value)| self.write_setting(id, name, value))
+    }
+
+    fn read_setting(&mut self, id: u8, name: &str) -> Result<i64, BusError> {
+        self.bus
+            .with_retries(SETUP_RETRIES, |b| b.read_register(id, name))
+            .map_err(|e| failed(format!("servo {id}, reading {name}: {e}")))
+    }
+
+    fn write_setting(&mut self, id: u8, name: &str, value: i64) -> Result<(), BusError> {
+        self.bus
+            .with_retries(SETUP_RETRIES, |b| b.write_register(id, name, value))
+            .map_err(|e| failed(format!("servo {id}, writing {name}: {e}")))
+    }
+
+    fn torque(&mut self, on: bool) -> Result<(), BusError> {
+        let refused = self.bus.set_torque(&self.ids, on, SETUP_RETRIES);
+        if refused.is_empty() {
+            return Ok(());
+        }
+        let errors: Vec<_> = refused
+            .iter()
+            .map(|(id, e)| format!("servo {id}: {e}"))
+            .collect();
+        let state = if on { "off" } else { "on" };
+        Err(failed(format!(
+            "torque still {state}: {}",
+            errors.join(", ")
+        )))
+    }
+
+    fn read_positions(&mut self) -> Result<Vec<i64>, BusError> {
+        let (addr, len) = (FAST[0].addr, FAST[0].size);
+        let bytes = self.read_raw(addr, len)?;
+        Ok(bytes
+            .iter()
+            .map(|b| FAST[0].decode(addr, b).into())
+            .collect())
+    }
+
+    fn read_raw(&mut self, addr: u8, len: u8) -> Result<Vec<Vec<u8>>, BusError> {
+        let answers = self
+            .bus
+            .sync_read_raw_with_error(&self.ids, addr, len)
+            .map_err(failed)?;
+        // An alarm bit (overload, heat) comes with valid data; the health
+        // flags judge the values themselves.
+        for (id, (_, status)) in self.ids.iter().zip(&answers) {
+            if self.definition.refuses(*status) {
+                return Err(failed(format!("servo {id} refused the read")));
+            }
+        }
+        Ok(answers.into_iter().map(|(bytes, _)| bytes).collect())
+    }
+}
+
+/// What lerobot's `configure_motors` writes to every servo, and the mode.
+fn common_settings() -> Vec<(&'static str, i64)> {
+    vec![
+        ("return_delay_time", 0),
+        ("maximum_acceleration", 254),
+        ("acceleration", 254),
+        ("operating_mode", 0),
+    ]
 }
 
 /// A dependency update must not make us decode the wrong bytes.
@@ -173,18 +369,7 @@ fn failed(e: impl std::fmt::Display) -> BusError {
 impl ServoBus for SerialBus {
     fn read_block(&mut self, addr: u8, len: u8) -> Result<Vec<Vec<u8>>, BusError> {
         debug_assert!(block_at(addr).is_some());
-        let answers = self
-            .bus
-            .sync_read_raw_with_error(&self.ids, addr, len)
-            .map_err(failed)?;
-        // An alarm bit (overload, heat) comes with valid data; the health
-        // flags judge the values themselves.
-        for (id, (_, status)) in self.ids.iter().zip(&answers) {
-            if self.definition.refuses(*status) {
-                return Err(failed(format!("servo {id} refused the read")));
-            }
-        }
-        Ok(answers.into_iter().map(|(bytes, _)| bytes).collect())
+        self.read_raw(addr, len)
     }
 
     fn to_radians(&mut self, counts: &[i32]) -> Result<Vec<f64>, BusError> {
@@ -204,15 +389,7 @@ impl ServoBus for SerialBus {
     }
 
     fn disable_torque(&mut self) -> Result<(), BusError> {
-        let refused = self.bus.set_torque(&self.ids, false, 5);
-        if refused.is_empty() {
-            return Ok(());
-        }
-        let errors: Vec<_> = refused
-            .iter()
-            .map(|(id, e)| format!("servo {id}: {e}"))
-            .collect();
-        Err(failed(format!("torque still on: {}", errors.join(", "))))
+        self.torque(false)
     }
 }
 

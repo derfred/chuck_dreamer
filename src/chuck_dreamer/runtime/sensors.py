@@ -212,6 +212,13 @@ class WebcamSensor(PacedLoop):
       params["height"], params["width"] = _parse_hw(render_size, default=(480, 640))
     return cls(**params)
 
+  def daemon_config(self) -> dict[str, Any]:
+    """This camera for ``chuckd``, which reads it without OpenCV or this class."""
+    return {
+      "device": str(self._device), "width": self._width, "height": self._height,
+      "fps": self._fps, "fourcc": self._fourcc, "stale_after_s": self._stale_after_s,
+    }
+
   def _on_start(self) -> None:
     import cv2  # type: ignore[import-not-found]
 

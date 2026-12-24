@@ -20,6 +20,7 @@ What carries the bytes is the ``transport``:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from typing import Any, ClassVar
@@ -108,6 +109,30 @@ def _check_layout(definitions: list[Any], block: int) -> None:
       got = None if r is None else (r.addr, r.size, r.encoding, r.sign_bit, d.word_order)
       if got != want:
         raise chuck_rt.BlockUnsupported(f"register {name} is {got} on this servo, not {want}")
+
+
+def daemon_arm(
+  kind: str, name: str, calibration_id: str | None, *, port: str, jaw: tuple[float, float],
+) -> dict[str, Any]:
+  """An SO-101 for ``chuckd``, from the calibration file lerobot keeps for it."""
+  from lerobot.motors.feetech import FeetechMotorsBus                  # type: ignore[import-untyped]
+  from lerobot.utils.constants import HF_LEROBOT_CALIBRATION           # type: ignore[import-untyped]
+
+  path = HF_LEROBOT_CALIBRATION / kind / name / f"{calibration_id}.json"
+  try:
+    motors = json.loads(path.read_text())
+  except FileNotFoundError:
+    raise ValueError(f"no calibration at {path}: calibrate the arm with lerobot first, and set its calibration_id") from None
+  return {
+    "port":      port,
+    "baudrate":  FeetechMotorsBus.default_baudrate,
+    "timeout_s": FeetechMotorsBus.default_timeout / 1000.0,
+    "servos": [
+      {**{k: int(motors[m][k]) for k in ("id", "range_min", "range_max", "homing_offset")},
+       "inverted": bool(motors[m]["drive_mode"])}
+      for m in _LEADER_MOTORS],
+    "jaw": list(jaw),
+  }
 
 
 class FeetechBackend:
@@ -308,6 +333,29 @@ class FeetechBackend:
       **self._servo_gains,
     )
     return SO101Follower(cfg)
+
+  def daemon_config(self) -> dict[str, Any]:
+    """This arm for ``chuckd``, which drives it without lerobot or this class.
+
+    lerobot has to have calibrated the arm before: the daemon reads its
+    calibration file, and refuses servos that do not agree with it.
+    """
+    from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig  # type: ignore[import-untyped]
+
+    if not self._use_degrees or self._max_relative_target is not None:
+      raise ValueError("the daemon needs use_degrees=True, and has no max_relative_target: "
+                       "the control loop limits the velocity")
+    defaults = SOFollowerRobotConfig(port=self._port)
+    gains    = [self._servo_gains.get(k, getattr(defaults, k))
+                for k in (f"position_{c}_coefficient" for c in "pid")]
+    return {
+      "kind": "feetech",
+      "arm": daemon_arm("robots", SOFollower.name, self._calibration_id, port=self._port,
+                        jaw=(self._jaw_lower, self._jaw_upper)),
+      "gains": gains,
+      "limp_on_exit": self._disable_torque_on_disconnect,
+      **self._schedule,
+    }
 
   def start(self) -> None:
     follower = self._make_follower()

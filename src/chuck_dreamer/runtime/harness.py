@@ -145,6 +145,94 @@ class PolicyLoop(PacedLoop):
       self._step = step
 
 
+def build_backend(cfg: DictConfig) -> RobotBackend:
+  """Construct the configured backend; it is the source of truth for the
+  joint count, the joint envelope and the home pose.
+
+  ``FakeBackend`` is the one backend with no model of its own, so the
+  runtime hands it the configured envelope (and home pose, when set) at
+  construction; everything else either reads config itself via
+  ``from_config`` or carries its own geometry.
+  """
+  rt = cfg.runtime
+  # `runtime.backend` is always a mapping {target: str, params: {...}}.
+  target               = str(rt.backend.target)
+  params               = _params_dict(rt.backend.get("params"))
+  spec: dict[str, Any] = {"target": target, "params": params}
+  _check_physical_arm_is_boxed(target, rt)
+
+  if target == _FAKE_BACKEND_TARGET:
+    limits = rt.control_loop.joint_limits
+    if limits.get("lower") is None or limits.get("upper") is None:
+      raise ValueError(
+        "runtime.control_loop.joint_limits.lower/upper must be set for "
+        "FakeBackend (it has no model to read joint limits from)")
+    lower = _to_seq(limits.lower)
+    upper = _to_seq(limits.upper)
+    n     = len(lower)
+    if len(upper) != n:
+      raise ValueError(
+        f"joint_limits.lower/upper length mismatch: {n} vs {len(upper)}")
+    home = limits.get("home_qpos")
+    return cast(RobotBackend, construct(
+      spec, n_joints=n, lower=np.asarray(lower, dtype=np.float64),
+      upper=np.asarray(upper, dtype=np.float64),
+      q_init=None if home is None else _to_array(home, n)))
+
+  # A config-aware backend (e.g. MujocoBackend, which samples a scene from
+  # cfg) exposes a `from_config` classmethod; prefer it and feed it `params`
+  # as kwargs. Otherwise construct the class directly from the spec.
+  factory     = import_symbol(target)
+  from_config = getattr(factory, "from_config", None)
+  if callable(from_config):
+    return cast(RobotBackend, from_config(cfg, **params))
+  return cast(RobotBackend, construct(spec))
+
+
+def build_component(cfg: DictConfig, entry, backend: RobotBackend | None) -> Any:
+  """Build one sensor / perception module from a ``{target, params}`` entry.
+
+  Prefers a ``from_config`` classmethod (fed ``cfg`` + params), injecting
+  ``backend`` only when the factory accepts it; falls back to
+  direct ``construct`` of the spec, again injecting ``backend`` only if the
+  constructor takes it. This mirrors :func:`build_backend` / :meth:`Runtime._build_leader`.
+  """
+  target               = str(entry["target"])
+  params               = _params_dict(entry.get("params"))
+  spec: dict[str, Any] = {"target": target, "params": params}
+  factory              = import_symbol(target)
+
+  from_config = getattr(factory, "from_config", None)
+  if callable(from_config):
+    kwargs = dict(params)
+    if "backend" in inspect.signature(from_config).parameters:
+      kwargs["backend"] = backend
+    return from_config(cfg, **kwargs)
+
+  extra: dict[str, Any] = {}
+  if "backend" in inspect.signature(factory).parameters:
+    extra["backend"] = backend
+  return construct(spec, **extra)
+
+
+def run_viewer(backend: ViewableBackend, shutdown: threading.Event, duration_s: float | None = None) -> None:
+  """Drive the backend's viewer on the main thread (macOS requirement) until
+  ``shutdown``, the end of ``duration_s``, or the user closes it."""
+  # The viewer reads the backend's mjData on this (main) thread while the
+  # physics thread writes it; serialize sync() against mj_step under the
+  # backend's lock. draw_overlays acquires that lock internally (briefly),
+  # so it must run OUTSIDE the `with` to avoid re-entrant deadlock.
+  deadline = None if duration_s is None else time.monotonic() + duration_s
+  with backend.open_viewer() as viewer:
+    while viewer.is_running() and not shutdown.is_set():
+      backend.draw_overlays(viewer)
+      with backend.physics_lock():
+        viewer.sync()
+      if deadline is not None and time.monotonic() >= deadline:
+        break
+      shutdown.wait(1.0 / 60.0)
+
+
 class Runtime:
   """Boots the SO-101 runtime from ``cfg`` and owns its thread lifecycle."""
 
@@ -158,7 +246,7 @@ class Runtime:
     # then a single episode spans the run. Resolved before anything is built so
     # a bad name or format fails fast.
     self.output  = self._build_output(cfg)
-    self.backend = self._build_backend(rt_cfg)
+    self.backend = build_backend(cfg)
     n_joints     = self.backend.n_joints
 
     # 3. Channel, telemetry queue, recording sink, loops.
@@ -223,48 +311,6 @@ class Runtime:
     """Components that write files of their own alongside the recording."""
     return [c for c in (self.backend,) if isinstance(c, EpisodeAware)]
 
-  def _build_backend(self, rt: DictConfig) -> RobotBackend:
-    """Construct the configured backend; it is the source of truth for the
-    joint count, the joint envelope and the home pose.
-
-    ``FakeBackend`` is the one backend with no model of its own, so the
-    runtime hands it the configured envelope (and home pose, when set) at
-    construction; everything else either reads config itself via
-    ``from_config`` or carries its own geometry.
-    """
-    # `runtime.backend` is always a mapping {target: str, params: {...}}.
-    target               = str(rt.backend.target)
-    params               = _params_dict(rt.backend.get("params"))
-    spec: dict[str, Any] = {"target": target, "params": params}
-    _check_physical_arm_is_boxed(target, rt)
-
-    if target == _FAKE_BACKEND_TARGET:
-      limits = rt.control_loop.joint_limits
-      if limits.get("lower") is None or limits.get("upper") is None:
-        raise ValueError(
-          "runtime.control_loop.joint_limits.lower/upper must be set for "
-          "FakeBackend (it has no model to read joint limits from)")
-      lower = _to_seq(limits.lower)
-      upper = _to_seq(limits.upper)
-      n     = len(lower)
-      if len(upper) != n:
-        raise ValueError(
-          f"joint_limits.lower/upper length mismatch: {n} vs {len(upper)}")
-      home = limits.get("home_qpos")
-      return cast(RobotBackend, construct(
-        spec, n_joints=n, lower=np.asarray(lower, dtype=np.float64),
-        upper=np.asarray(upper, dtype=np.float64),
-        q_init=None if home is None else _to_array(home, n)))
-
-    # A config-aware backend (e.g. MujocoBackend, which samples a scene from
-    # cfg) exposes a `from_config` classmethod; prefer it and feed it `params`
-    # as kwargs. Otherwise construct the class directly from the spec.
-    factory     = import_symbol(target)
-    from_config = getattr(factory, "from_config", None)
-    if callable(from_config):
-      return cast(RobotBackend, from_config(self.cfg, **params))
-    return cast(RobotBackend, construct(spec))
-
   def _build_policy(self, rt: DictConfig) -> Policy:
     spec    = _registry_spec(rt.get("policy"))
     factory = import_symbol(spec["target"])
@@ -280,7 +326,7 @@ class Runtime:
     available to any other policy that declares it"). ``ManualPolicy`` consumes
     it but does not require it, and any other policy may read it too.
 
-    Reuses the construct/from_config convention from :meth:`_build_backend`. The
+    Reuses the construct/from_config convention from :func:`build_backend`. The
     follower jaw bounds (the last joint) are injected from the backend's joint
     limits so the gripper percentage->radian mapping always agrees with the
     bounds the control loop limits against; they are not read from config.
@@ -311,12 +357,12 @@ class Runtime:
   def _build_sensors(self, rt: DictConfig) -> "list[Sensor]":
     """Construct the configured camera sensors (spec §3.1).
 
-    Reuses the construct/from_config convention from :meth:`_build_backend`.
+    Reuses the construct/from_config convention from :func:`build_backend`.
     Sensors that need the backend (``SimCameraSensor`` renders its model/data)
     get it injected when their ``from_config`` accepts a ``backend`` keyword.
     """
     return [
-      cast("Sensor", self._construct_component(entry))
+      cast("Sensor", build_component(self.cfg, entry, self.backend))
       for entry in component_list(rt.get("sensors"), "runtime.sensors")
     ]
 
@@ -328,35 +374,10 @@ class Runtime:
     (``EePoseModule`` / ``ObjectLocalizerModule``) explicitly in config.
     """
     modules = [
-      cast("PerceptionModule", self._construct_component(entry))
+      cast("PerceptionModule", build_component(self.cfg, entry, self.backend))
       for entry in component_list(rt.get("perception"), "runtime.perception")
     ]
     return PerceptionPipeline(modules)
-
-  def _construct_component(self, entry) -> Any:
-    """Build one sensor / perception module from a ``{target, params}`` entry.
-
-    Prefers a ``from_config`` classmethod (fed ``self.cfg`` + params), injecting
-    ``backend=self.backend`` only when the factory accepts it; falls back to
-    direct ``construct`` of the spec, again injecting ``backend`` only if the
-    constructor takes it. This mirrors :meth:`_build_backend` / :meth:`_build_leader`.
-    """
-    target               = str(entry["target"])
-    params               = _params_dict(entry.get("params"))
-    spec: dict[str, Any] = {"target": target, "params": params}
-    factory              = import_symbol(target)
-
-    from_config = getattr(factory, "from_config", None)
-    if callable(from_config):
-      kwargs = dict(params)
-      if "backend" in inspect.signature(from_config).parameters:
-        kwargs["backend"] = self.backend
-      return from_config(self.cfg, **kwargs)
-
-    extra: dict[str, Any] = {}
-    if "backend" in inspect.signature(factory).parameters:
-      extra["backend"] = self.backend
-    return construct(spec, **extra)
 
   # -- lifecycle ------------------------------------------------------------
 
@@ -382,35 +403,20 @@ class Runtime:
     installed = _install_sigint(self.request_shutdown)
     self.start()
     try:
-      if self._viewer_enabled:
-        self._run_viewer_loop()
-      else:
-        self._shutdown.wait(self._duration_s)  # None blocks until SIGINT
+      self._wait()
     finally:
       if installed is not None:
         signal.signal(signal.SIGINT, installed)
       self.shutdown()
 
-  def _run_viewer_loop(self) -> None:
-    """Drive the backend's viewer on the main thread (macOS requirement)."""
-    backend = self.backend
-    if not isinstance(backend, ViewableBackend):
-      logger.warning("viewer enabled but backend is not viewable; waiting headless")
-      self._shutdown.wait(self._duration_s)
+  def _wait(self) -> None:
+    """Until shutdown is requested or the run's time is up."""
+    if self._viewer_enabled and isinstance(self.backend, ViewableBackend):
+      run_viewer(self.backend, self._shutdown, self._duration_s)
       return
-    # The viewer reads the backend's mjData on this (main) thread while the
-    # physics thread writes it; serialize sync() against mj_step under the
-    # backend's lock. draw_overlays acquires that lock internally (briefly),
-    # so it must run OUTSIDE the `with` to avoid re-entrant deadlock.
-    deadline = None if self._duration_s is None else time.monotonic() + self._duration_s
-    with backend.open_viewer() as viewer:
-      while viewer.is_running() and not self._shutdown.is_set():
-        backend.draw_overlays(viewer)
-        with backend.physics_lock():
-          viewer.sync()
-        if deadline is not None and time.monotonic() >= deadline:
-          break
-        self._shutdown.wait(1.0 / 60.0)
+    if self._viewer_enabled:
+      logger.warning("viewer enabled but backend is not viewable; waiting headless")
+    self._shutdown.wait(self._duration_s)  # None blocks until SIGINT
 
   def _end_episode(self) -> None:
     """Let components finish their own files, once the recording is closed."""

@@ -120,12 +120,12 @@ class RerunSink(ManagedThread):
       return self._dropped
 
   def start(self, recording_id: str) -> None:      # type: ignore[override]
-    """Open the recording, then start the logger thread.
+    """Open the recording, then start the logger thread."""
+    self.open(recording_id)
+    super().start()
 
-    Unlike the other managed threads this takes an argument (the recording
-    id), so the recording is opened here and the base class is left to own
-    the thread itself.
-    """
+  def open(self, recording_id: str) -> None:
+    """Open the recording without a thread, for a caller that writes to it itself."""
     import rerun as rr
 
     self._t0 = time.monotonic()
@@ -138,7 +138,6 @@ class RerunSink(ManagedThread):
     # in the file and survives a recording that is cut short.
     for key, text in self._metadata.items():
       self._rec.log(f"metadata/{key}", rr.TextDocument(text), static=True)
-    super().start()
 
   def _on_stop(self) -> None:
     # Drain anything still queued so shutdown never loses tail records, then
