@@ -728,6 +728,84 @@ def test_request_estop_and_release_wait_for_the_control_thread():
     loop.stop()
 
 
+# -- a policy that goes quiet -------------------------------------------------
+
+
+def _policy_timeout_loop(timeout=0.2):
+  cfg = _cfg()
+  cfg.control_loop.policy_timeout_s = timeout
+  backend = _WritesBackend(_N, lower=_LOWER, upper=_UPPER)
+  loop    = _loop(backend, cfg)
+  loop.start()
+  assert _wait_for(lambda: loop.ticks > 0)
+  return backend, loop
+
+
+def _publish_for(loop, seconds, q=0.0):
+  end = time.monotonic() + seconds
+  while time.monotonic() < end:
+    loop._channel.publish(Action(_Obs(time.monotonic()), q=np.full(_N, q)))
+    time.sleep(0.02)
+
+
+def test_a_quiet_policy_brakes_the_arm(caplog):
+  backend, loop = _policy_timeout_loop()
+  try:
+    with caplog.at_level(logging.ERROR, logger="chuck_dreamer.runtime.telemetry"):
+      _publish_for(loop, 0.4, q=1.5)
+      assert loop.mode is ControlMode.NORMAL        # publishing keeps it going
+      assert _wait_for(lambda: loop.mode is ControlMode.BRAKED)
+      time.sleep(0.05)
+      held = backend.last_positions()
+      time.sleep(0.1)
+    np.testing.assert_array_equal(backend.last_positions(), held)
+    assert sum(r.message.startswith("policy_timeout") for r in caplog.records) == 1
+
+    # A returning policy does not move the arm by itself.
+    _publish_for(loop, 0.1, q=1.5)
+    np.testing.assert_array_equal(backend.last_positions(), held)
+  finally:
+    loop.stop()
+
+
+def test_after_a_release_a_quiet_policy_brakes_again_and_a_live_one_drives():
+  backend, loop = _policy_timeout_loop()
+  try:
+    _publish_for(loop, 0.05)
+    assert _wait_for(lambda: loop.mode is ControlMode.BRAKED)
+    assert loop.release(loop.status().stop_id)
+    time.sleep(0.05)
+    assert loop.mode is ControlMode.NORMAL          # it gets the whole timeout again
+    assert _wait_for(lambda: loop.mode is ControlMode.BRAKED)
+
+    assert loop.release(loop.status().stop_id)
+    _publish_for(loop, 0.5, q=0.5)
+    assert loop.mode is ControlMode.NORMAL
+    assert backend.last_positions()[0] > 0.1
+  finally:
+    loop.stop()
+
+
+@pytest.mark.parametrize("timeout, publish", [(0.2, False), (None, True)], ids=["no-action-yet", "disabled"])
+def test_the_policy_timeout_leaves_the_loop_alone(timeout, publish):
+  _, loop = _policy_timeout_loop(timeout)
+  try:
+    if publish:
+      _publish_for(loop, 0.02)
+    time.sleep(0.5)
+    assert loop.mode is ControlMode.NORMAL
+  finally:
+    loop.stop()
+
+
+@pytest.mark.parametrize("timeout", [0.0, 0.1, -1.0, float("nan")])
+def test_a_policy_timeout_within_the_policy_period_is_rejected(timeout):
+  cfg = _cfg()
+  cfg.control_loop.policy_timeout_s = timeout       # policy_rate_hz is 10
+  with pytest.raises(ValueError, match="policy_timeout_s"):
+    _loop(FakeBackend(_N), cfg)
+
+
 # -- speed --------------------------------------------------------------------
 
 

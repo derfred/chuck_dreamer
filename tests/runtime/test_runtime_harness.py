@@ -205,6 +205,32 @@ def test_a_failing_policy_estops_the_arm_and_drives_it_again_once_fixed(tmp_path
   assert _runtime_threads() == []
 
 
+class _HangingPolicy(_ZeroPolicy):
+  """Stops answering after a few steps, until ``resume`` is set."""
+
+  def __init__(self):
+    self.calls, self.resume = 0, threading.Event()
+
+  def act(self, obs):
+    self.calls += 1
+    if self.calls > 5:
+      self.resume.wait(5.0)
+    return super().act(obs)
+
+
+def test_a_hanging_policy_brakes_the_arm_with_the_shipped_config(tmp_path, fake_rerun):
+  rt = Runtime(_cfg(tmp_path, policy={"target": f"{__name__}:_HangingPolicy"}))
+  rt.start()
+  try:
+    deadline = time.monotonic() + 3.0
+    while rt.control_loop.mode is not ControlMode.BRAKED and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert rt.control_loop.mode is ControlMode.BRAKED
+  finally:
+    rt.policy.resume.set()
+    rt.shutdown()
+
+
 def test_policy_is_not_called_until_a_control_state_exists():
   """No state means nothing to build an observation around, so the policy waits."""
   policy  = _RecordingPolicy([0.1, 0.2])

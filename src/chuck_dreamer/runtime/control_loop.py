@@ -61,6 +61,7 @@ class _TickState:
   q_cmd:      np.ndarray            # last command, always within the joint limits
   last_time:  float
   action:     Action | None = None  # last action looked at, taken or not
+  action_at:  float = -math.inf     # when it was first looked at
   resumed_at: float = -math.inf     # actions created before this are dropped
 
 
@@ -77,12 +78,27 @@ def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
   return rt
 
 
+def parse_policy_timeout(rt: DictConfig) -> float:
+  """``control_loop.policy_timeout_s``; ``inf`` when unset or null."""
+  raw = rt.control_loop.get("policy_timeout_s")
+  if raw is None:
+    return math.inf
+  timeout = float(raw)
+  period  = 1.0 / float(rt.policy_rate_hz)
+  if not timeout > period:
+    raise ValueError(
+      f"control_loop.policy_timeout_s must be longer than the policy period of {period:g} s, "
+      f"or null for no timeout; got {timeout:g}")
+  return timeout
+
+
 class ControlLoop(PacedLoop):
   """Fixed-rate control thread: channel -> trajectory -> backend, with telemetry.
 
   An unusable action, an exception in a tick or a command the gate refuses
   latches the e-stop; the thread keeps ticking, so the arm stays observable and
-  can be released. ``formal/ControlLoop.lean`` proves the stopping behaviour of
+  can be released. A policy that goes quiet for ``policy_timeout_s`` makes the
+  loop brake. ``formal/ControlLoop.lean`` proves the stopping behaviour of
   a model of ``_tick``, and ``tests/runtime/test_runtime_control_loop_model.py``
   holds the two together.
   """
@@ -110,6 +126,7 @@ class ControlLoop(PacedLoop):
     # limiter refuses to extend motion past this bound (see _safety_limit).
     self._stale_hold_s                    = float(read_cfg.get("stale_hold_s", 0.100))
     self._traj_cfg                        = ControlTrajectoryConfig.build(cfg, n_joints=backend.n_joints)
+    self._policy_timeout_s                = parse_policy_timeout(cfg)
     self._gate                            = CommandGate(*backend.joint_limits(), self._traj_cfg.v_max)
     # Set if the control thread died; nothing can be released after that.
     self._dead                            = False
@@ -348,12 +365,24 @@ class ControlLoop(PacedLoop):
       return None
     return f"need {self._backend.n_joints} finite joint targets, got {q.tolist()}"
 
-  def _consume(self, s: _TickState, state: ControlState, metrics: TelemetryRecord) -> None:
+  def _check_policy(self, s: _TickState, now: float) -> None:
+    """Brake if no new action has arrived for too long.
+
+    Not before the first action: the arm is still at rest, and a policy may take
+    long to warm up. After a release the policy gets the whole timeout again.
+    """
+    quiet = now - max(s.action_at, s.resumed_at)
+    if s.action is not None and quiet > self._policy_timeout_s:
+      self._telemetry.emit_event("policy_timeout", tick=self._ticks, detail=f"no new action for {quiet:.2f}s; braking, release() required")
+      self._modes.request_brake()
+
+  def _consume(self, s: _TickState, state: ControlState, now: float, metrics: TelemetryRecord) -> None:
     """Plan towards the newest action, if there is one not looked at yet."""
     action = self._channel.get()
     if action is None or action == s.action:
       return
-    s.action = action
+    s.action    = action
+    s.action_at = now
     if action.t_created < s.resumed_at:
       return                       # made before the arm was released
     if problem := self._problem_with(action):
@@ -405,7 +434,8 @@ class ControlLoop(PacedLoop):
     else:
       if entered:
         s.resumed_at = now
-      self._consume(s, state, metrics)
+      self._consume(s, state, now, metrics)
+      self._check_policy(s, now)
 
     metrics.update(state=state, dt=dt, mode=mode, ee_pos=self._tip(state.q))
     ref = s.trajectory.tick(dt)

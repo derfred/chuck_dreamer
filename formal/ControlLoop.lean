@@ -12,6 +12,9 @@ and `write`, with any others in between, and the theorems quantify over every
 `List Event`. A tick phase that is not next in line does nothing, so such a list
 is always a possible history.
 
+The policy timeout calls `request_brake` at the end of the plan phase, which is
+a `brake` event right after a `plan`, so the theorems cover it as they stand.
+
 Not modelled: time between events, and hence how long anything takes.
 -/
 
