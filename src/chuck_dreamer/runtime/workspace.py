@@ -456,6 +456,13 @@ class WorkspaceLimiter:
     """How far ``p`` is outside the inset envelope (negative: inside), metres."""
     return min(pc.excess(p, self._inset) for pc in self._region.pieces)
 
+  def no_further_out(self, q_meas: np.ndarray, q_cmd: np.ndarray) -> bool:
+    """Whether ``q_cmd`` puts the tip inside the inset envelope, or no further out than now.
+
+    What ``limit`` guarantees of its own result, to within a nanometre.
+    """
+    return self._excess(self.ee_pos(q_cmd)) <= max(self._excess(self.ee_pos(q_meas)), 0.0) + 1e-9
+
   def _pulled_in(self, q: np.ndarray, iters: int = 3) -> np.ndarray:
     """``q``, moved inward onto the inset envelope if its tip lies past it.
 

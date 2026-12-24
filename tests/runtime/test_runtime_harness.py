@@ -27,6 +27,7 @@ from chuck_dreamer.config import load_config
 from chuck_dreamer.policy import Action
 from chuck_dreamer.runtime.backend import FakeBackend
 from chuck_dreamer.runtime.control_channel import ControlChannel
+from chuck_dreamer.runtime.control_mode import ControlMode
 from chuck_dreamer.runtime.harness import PolicyLoop, Runtime
 from chuck_dreamer.runtime.modalities import ModalityError
 
@@ -152,6 +153,82 @@ def test_policy_loop_resets_and_publishes_act_output():
   assert obs.control is not None
   np.testing.assert_array_equal(obs.q_meas, obs.control.q)
   np.testing.assert_array_equal(obs.q_meas, home)
+
+
+class _FlakyPolicy(_ZeroPolicy):
+  """Raises while ``broken``."""
+
+  broken = False
+
+  def act(self, obs):
+    if self.broken:
+      raise RuntimeError("bad weights")
+    return super().act(obs)
+
+
+def test_a_failing_policy_estops_the_arm_and_drives_it_again_once_fixed(tmp_path, fake_rerun, caplog):
+  cfg = _cfg(tmp_path, policy={"target": f"{__name__}:_FlakyPolicy"})
+  rt  = Runtime(cfg)
+
+  def wait_for(predicate):
+    deadline = time.monotonic() + 2.0
+    while not predicate() and time.monotonic() < deadline:
+      time.sleep(0.005)
+    return predicate()
+
+  def estopped():
+    return rt.control_loop.mode is ControlMode.ESTOP
+
+  rt.start()
+  try:
+    assert wait_for(lambda: rt.channel.seq > 0)
+    assert not estopped()
+
+    with caplog.at_level(logging.ERROR):
+      rt.policy.broken = True
+      assert wait_for(estopped)
+      time.sleep(0.1)
+    assert sum("bad weights" in (r.exc_text or "") for r in caplog.records) == 1, "logged once, not every step"
+
+    rt.control_loop.release(rt.control_loop.status().stop_id)
+    assert wait_for(estopped), "still broken, so it must stop again"
+
+    rt.policy.broken = False
+    seq = rt.channel.seq
+    assert wait_for(lambda: rt.channel.seq > seq)
+    assert rt.control_loop.release(rt.control_loop.status().stop_id)
+    seq = rt.channel.seq
+    assert wait_for(lambda: rt.channel.seq > seq)
+    assert not estopped()
+  finally:
+    rt.shutdown()
+  assert _runtime_threads() == []
+
+
+class _HangingPolicy(_ZeroPolicy):
+  """Stops answering after a few steps, until ``resume`` is set."""
+
+  def __init__(self):
+    self.calls, self.resume = 0, threading.Event()
+
+  def act(self, obs):
+    self.calls += 1
+    if self.calls > 5:
+      self.resume.wait(5.0)
+    return super().act(obs)
+
+
+def test_a_hanging_policy_brakes_the_arm_with_the_shipped_config(tmp_path, fake_rerun):
+  rt = Runtime(_cfg(tmp_path, policy={"target": f"{__name__}:_HangingPolicy"}))
+  rt.start()
+  try:
+    deadline = time.monotonic() + 3.0
+    while rt.control_loop.mode is not ControlMode.BRAKED and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert rt.control_loop.mode is ControlMode.BRAKED
+  finally:
+    rt.policy.resume.set()
+    rt.shutdown()
 
 
 def test_policy_is_not_called_until_a_control_state_exists():

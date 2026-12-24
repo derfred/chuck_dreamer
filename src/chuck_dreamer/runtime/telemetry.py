@@ -29,7 +29,10 @@ logger = logging.getLogger(__name__)
 # logged when emitted, so the operator sees a stop as it happens.
 EVENT_LEVELS = {
   "estop":            logging.ERROR,
+  "policy_timeout":   logging.ERROR,
   "workspace_breach": logging.ERROR,
+  "control_error":    logging.WARNING,
+  "policy_error":     logging.WARNING,
   "read_degraded":    logging.WARNING,
   "control_overrun":  logging.WARNING,
 }

@@ -32,6 +32,9 @@ A start that is rejected (already recording) is reported back to the caller via
 > one-recording-at-a-time contract. Queuing a start across a teardown added a
 > code path with no operator benefit (an explicit manual gesture should just be
 > retried after the stop completes), so it was removed.
+
+formal/Recording.lean proves that an accepted start always starts;
+tests/test_state_machine_model.py holds this class to that model.
 """
 
 from __future__ import annotations
@@ -121,6 +124,10 @@ class RecordingStateMachine:
 
     self._state = RecordingStateValue.idle
     self._events: queue.Queue[_Event] = queue.Queue()
+    # An accepted start the worker has not reached yet: the state is still idle,
+    # but a second start must be refused.
+    self._start_pending = False
+    self._start_lock = threading.Lock()
     self._thread = threading.Thread(target=self._run, name="rec-sm", daemon=True)
     self._stop = threading.Event()
 
@@ -163,14 +170,16 @@ class RecordingStateMachine:
     operator: str | None = None,
   ) -> bool:
     """Request a recording start. Returns False *synchronously* if a recording
-    is already active (idle is required), so the HTTP caller can 409 without
+    is already active or about to be (idle is required), so the HTTP caller can 409 without
     waiting for the async transition. Otherwise enqueues and returns True.
 
     `lookback_seconds` reaches the recording's start back into the ring buffer;
     `upload_when_done` flags the finished recording for upload on finalise."""
-    if self._state is not RecordingStateValue.idle:
-      log.info("recording start rejected: state=%s active=%s", self._state, self._cur_id)
-      return False
+    with self._start_lock:
+      if self._state is not RecordingStateValue.idle or self._start_pending:
+        log.info("recording start rejected: state=%s active=%s", self._state, self._cur_id)
+        return False
+      self._start_pending = True
     self._events.put(
       _Event(
         _EventKind.START,
@@ -228,6 +237,8 @@ class RecordingStateMachine:
   def _on_idle(self, ev: _Event) -> None:
     if ev.kind is _EventKind.START:
       self._spawn(ev.recording_id, ev.lookback_seconds, ev.upload_when_done, ev.operator)
+      with self._start_lock:
+        self._start_pending = False  # after _spawn has left idle, so there is no gap
     # stop/segment/etc. in idle: ignore.
 
   def _on_starting(self, ev: _Event) -> None:

@@ -31,6 +31,10 @@ runtime:
   # Authoritative joint-space safety envelope, enforced by the control loop.
   control_loop:
     rate_hz: 50.0  # Hz, the control-thread tick rate
+    # Brake if the policy has published no new action for this long (s), e.g.
+    # because it hangs. Must exceed the policy period; null = no timeout.
+    # Counts from the first action, so a slow start does not trip it.
+    policy_timeout_s: 0.5
     # Per-joint position bounds (rad). null -> read from backend.joint_limits()
     # (MuJoCo model ranges). FakeBackend has no model, so set these when using it.
     joint_limits:

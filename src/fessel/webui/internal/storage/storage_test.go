@@ -1,6 +1,11 @@
 package storage
 
-import "testing"
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+)
 
 func TestRewritePlaylistURIs(t *testing.T) {
 	cases := []struct{ name, in, want string }{
@@ -19,5 +24,35 @@ func TestRewritePlaylistURIs(t *testing.T) {
 				t.Fatalf("got %q want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestParseByteRangeMatchesModel replays the table formal/Table.lean writes from
+// formal/ByteRange.lean, which proves a served range is inside the file.
+func TestParseByteRangeMatchesModel(t *testing.T) {
+	raw, err := os.ReadFile("testdata/byte_range_table.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Header string
+		Total  int64
+		Range  []int64
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil || len(rows) == 0 {
+		t.Fatalf("rows: %d, err: %v", len(rows), err)
+	}
+	for _, row := range rows {
+		got, err := ParseByteRange(row.Header, row.Total)
+		if row.Range == nil {
+			if !errors.Is(err, ErrRangeNotSatisfiable) {
+				t.Errorf("%q of %d: got %v, %v; want refused", row.Header, row.Total, got, err)
+			}
+			continue
+		}
+		want := ByteRange{Start: row.Range[0], End: row.Range[1], Total: row.Total}
+		if err != nil || got == nil || *got != want {
+			t.Errorf("%q of %d: got %v, %v; want %v", row.Header, row.Total, got, err, want)
+		}
 	}
 }

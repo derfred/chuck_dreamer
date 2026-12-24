@@ -18,6 +18,12 @@ Two request paths lead out of NORMAL:
 Both are latched: they persist until explicitly released, so a producer that
 has not noticed the request cannot drive the arm out of a stopped state.
 
+Each stop has a ``stop_id``, and ``release`` takes the one its caller saw, so it
+cannot clear a newer stop that landed in the meantime.
+
+``formal/ControlMode.lean`` proves these properties of a model of this class,
+and ``tests/runtime/test_runtime_control_mode_model.py`` holds the two together.
+
 ::
 
     NORMAL   --latch_estop--> ESTOP    --release--> NORMAL
@@ -33,8 +39,8 @@ Three observation paths come out of it, for the kinds of caller:
 * ``take`` returns the mode *and* whether it just changed, for the control
   thread, which plans on the edge (entering BRAKING plans one coast-to-stop)
   but executes on every tick after it.
-* ``snapshot`` returns the mode and its latch under one lock, for observers
-  (the status endpoint) that want a consistent pair.
+* ``snapshot`` returns the mode, its latch and the stop id under one lock, for
+  observers (the status endpoint) that want them consistent.
 
 ``mode`` is the passive peek: unlike ``take`` it leaves the edge unconsumed,
 so an observer can never swallow the transition the control thread plans on.
@@ -92,8 +98,9 @@ class ControlModeMachine:
 
   Requests come from any thread; the transitions that *advance* the machine
   (``braked``) are driven by the control thread as its trajectory progresses.
-  Every mutation is under one lock and notifies waiters, so ``wait_for`` never
-  misses an edge that happened between the check and the wait. The ESTOP
+  Every call holds one lock from its first check to its last write, so another
+  thread's e-stop cannot land between the two. Mutations notify waiters, so
+  ``wait_for`` never misses an edge between the check and the wait. The ESTOP
   latch lives under the same lock as the mode, so ``snapshot`` readers never
   see a mode and a latch from different sides of a transition.
   """
@@ -104,7 +111,9 @@ class ControlModeMachine:
     self._entered = False
     # The ESTOP latch: why the machine is frozen, None when not latched.
     self._latch: EstopLatch | None = None
-    # An RLock so latch_estop can check-and-transition inside one hold.
+    # Counts stops requested or escalated; names the one in effect.
+    self._stop_id = 0
+    # An RLock so callers can check-and-transition inside one hold.
     self._cond = threading.Condition(threading.RLock())
 
   @property
@@ -124,6 +133,8 @@ class ControlModeMachine:
       self._mode    = target
       if target is not ControlMode.ESTOP:
         self._latch = None        # the latch dies on the edge out of ESTOP
+      if target in (ControlMode.BRAKING, ControlMode.ESTOP):
+        self._stop_id += 1
       self._entered = True
       self._cond.notify_all()
       return self._mode
@@ -166,7 +177,7 @@ class ControlModeMachine:
     with self._cond:
       if self._mode.stopping:
         return self._mode
-    return self._to(ControlMode.BRAKING)
+      return self._to(ControlMode.BRAKING)
 
   def braked(self) -> ControlMode:
     """Control thread: the coast-to-stop segment has finished.
@@ -177,10 +188,13 @@ class ControlModeMachine:
     with self._cond:
       if self._mode is not ControlMode.BRAKING:
         return self._mode
-    return self._to(ControlMode.BRAKED)
+      return self._to(ControlMode.BRAKED)
 
-  def release(self) -> ControlMode:
+  def release(self, stop_id: int) -> ControlMode:
     """Clear a latched stop and resume normal operation.
+
+    ``stop_id`` (from ``snapshot``) names the stop the caller means to clear;
+    the release is refused if a newer one has replaced it.
 
     Refused while BRAKING — the arm is still moving, and resuming mid-coast
     would hand a partly-stopped trajectory back to the policy. Wait for BRAKED.
@@ -188,21 +202,30 @@ class ControlModeMachine:
     with self._cond:
       if self._mode is ControlMode.NORMAL:
         return self._mode
+      if stop_id != self._stop_id:
+        raise InvalidTransition(
+          f"cannot release stale stop {stop_id}: the arm is now in {self._mode.value} under stop {self._stop_id}")
       if self._mode is ControlMode.BRAKING:
         raise InvalidTransition("cannot release while braking; wait for the coast-down to finish")
-    return self._to(ControlMode.NORMAL)
+      return self._to(ControlMode.NORMAL)
 
   # -- observation ----------------------------------------------------------
 
-  def snapshot(self) -> tuple[ControlMode, EstopLatch | None]:
-    """The mode and its latch under one lock, for observers wanting both."""
+  def snapshot(self) -> tuple[ControlMode, EstopLatch | None, int]:
+    """The mode, its latch and the stop id, read under one lock.
+
+    The stop id is what ``release`` takes; it only means something in a
+    stopping mode.
+    """
     with self._cond:
-      return self._mode, self._latch
+      return self._mode, self._latch, self._stop_id
 
   def take(self) -> tuple[ControlMode, bool]:
     """The current mode, plus whether this is the first read since it changed."""
     with self._cond:
       entered, self._entered = self._entered, False
+      if entered:
+        self._cond.notify_all()        # for wait_taken
       return self._mode, entered
 
   def wait_for(self, mode: ControlMode, timeout: float | None = None) -> bool:
@@ -213,3 +236,8 @@ class ControlModeMachine:
     """
     with self._cond:
       return bool(self._cond.wait_for(lambda: self._mode is mode, timeout))
+
+  def wait_taken(self, mode: ControlMode, timeout: float | None = None) -> bool:
+    """Like ``wait_for``, but until the control thread has seen ``mode`` too."""
+    with self._cond:
+      return bool(self._cond.wait_for(lambda: self._mode is mode and not self._entered, timeout))
