@@ -133,6 +133,18 @@ class Daemon:
     """Clear e-stop number ``estop``, as named by :meth:`status`."""
     return self.request("release", estop=estop)
 
+  def limp(self, estop: int | None = None) -> dict[str, Any]:
+    """Take the torque off the arm, to move it by hand. IT DROPS: support it.
+
+    Not during a session. If the arm is e-stopped, name the e-stop, which this
+    clears; that is also the way to bring back an arm that is outside its box.
+    """
+    return self.request("limp", estop=estop)
+
+  def hold(self) -> dict[str, Any]:
+    """Have a limp arm hold the pose it is in."""
+    return self.request("hold")
+
   def end_session(self, *, force: bool = False) -> None:
     """End the session; ``force``, also one that another connection holds."""
     self.request("session.end", force=force)

@@ -182,7 +182,7 @@ impl Sink for Recorder {
     fn row(&self, row: ControlRow) {
         let mut current = lock(&self.current);
         let Some(r) = &*current else { return };
-        let at_rest = matches!(row.mode, "braked" | "estop");
+        let at_rest = matches!(row.mode, "braked" | "estop" | "limp");
         r.queue.push(Entry::Row(Box::new(row)), false);
         if at_rest && r.ending.load(Ordering::Relaxed) {
             r.queue.push(Entry::End, true);

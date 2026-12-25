@@ -208,16 +208,7 @@ impl SerialBus {
     /// so servos that already have them are left alone: a restarted daemon
     /// takes over an arm that is holding without letting go of it.
     pub fn configure_follower(&mut self, gains: Gains) -> Result<bool, BusError> {
-        // Moved by hand past its zero, a servo counts on, and under torque it
-        // would go back to its range the long way: a whole turn.
-        for (id, at) in self.ids.into_iter().zip(self.read_positions()?) {
-            if !(0.0..=MAX_COUNT).contains(&(at as f64)) {
-                return Err(failed(format!(
-                    "servo {id} is at {at}, more than a turn from its zero: \
-                     move the joint into its range and switch the arm off and on"
-                )));
-            }
-        }
+        self.goals_from_here()?;
         let mut changes = Vec::new();
         let mut limp = false;
         for (i, id) in self.ids.into_iter().enumerate() {
@@ -244,15 +235,36 @@ impl SerialBus {
         }
         self.torque(false)?;
         self.write_settings(&changes)?;
+        self.hold_here()?;
+        Ok(true)
+    }
+
+    /// Where the servos are, if they can hold there.
+    fn goals_from_here(&mut self) -> Result<Vec<i64>, BusError> {
+        // Moved by hand past its zero, a servo counts on, and under torque it
+        // would go back to its range the long way: a whole turn.
+        let here = self.read_positions()?;
+        for (id, at) in self.ids.into_iter().zip(&here) {
+            if !(0.0..=MAX_COUNT).contains(&(*at as f64)) {
+                return Err(failed(format!(
+                    "servo {id} is at {at}, more than a turn from its zero: \
+                     move the joint into its range and switch the arm off and on"
+                )));
+            }
+        }
+        Ok(here)
+    }
+
+    /// Give limp servos torque, right where they are.
+    fn hold_here(&mut self) -> Result<(), BusError> {
         // A servo drives to its goal register the moment it gets torque, and
         // that still holds wherever it was last sent.
-        let here = self.read_positions()?;
+        let here = self.goals_from_here()?;
         let ids = self.ids;
         for (&id, &goal) in ids.iter().zip(&here) {
             self.write_setting(id, "goal_position", goal)?;
         }
-        self.torque(true)?;
-        Ok(true)
+        self.torque(true)
     }
 
     fn collect_changes(
@@ -410,6 +422,10 @@ impl ServoBus for SerialBus {
 
     fn disable_torque(&mut self) -> Result<(), BusError> {
         self.torque(false)
+    }
+
+    fn hold(&mut self) -> Result<(), BusError> {
+        self.hold_here()
     }
 }
 

@@ -5,6 +5,8 @@
 //! NORMAL   --latch_estop----> ESTOP    --clear_estop--> BRAKED
 //! BRAKING  --latch_estop----> ESTOP          (escalation always wins)
 //! BRAKED   --latch_estop----> ESTOP
+//! BRAKED or ESTOP --limp----> LIMP     --held---> BRAKED
+//! LIMP     --latch_estop----> ESTOP
 //! ```
 //!
 //! Requests come from any thread and stay latched until released, so a
@@ -26,6 +28,8 @@ pub enum ControlMode {
     Braked,
     /// Latched freeze; no motion commanded.
     Estop,
+    /// Without torque, to be moved by hand.
+    Limp,
 }
 
 impl ControlMode {
@@ -41,6 +45,7 @@ impl ControlMode {
             Self::Braking => "braking",
             Self::Braked => "braked",
             Self::Estop => "estop",
+            Self::Limp => "limp",
         }
     }
 }
@@ -58,6 +63,16 @@ pub enum ClearError {
     /// Clearing it now would leave the old motion running.
     #[error("the control loop has not acted on the e-stop yet")]
     Pending,
+}
+
+/// Why the arm may not go limp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum LimpError {
+    #[error("the arm is {}", .0.as_str())]
+    Mode(ControlMode),
+    /// It would clear an e-stop that whoever asked may not know of.
+    #[error("the arm is stopped by e-stop {0}, which has to be named")]
+    Unnamed(u64),
 }
 
 /// Why the machine is in ESTOP, plus whatever the owner wants observers to see.
@@ -189,6 +204,36 @@ impl<P: Clone> ModeMachine<P> {
         }
     }
 
+    /// Whether the arm may go limp: from rest, or from e-stop number `estop`.
+    pub fn may_limp(&self, estop: Option<u64>) -> Result<(), LimpError> {
+        Self::check_limp(&self.lock(), estop)
+    }
+
+    fn check_limp(st: &State<P>, estop: Option<u64>) -> Result<(), LimpError> {
+        match (st.mode, &st.latch) {
+            (ControlMode::Braked, _) => Ok(()),
+            (_, Some(latch)) if estop == Some(latch.id) => Ok(()),
+            (_, Some(latch)) => Err(LimpError::Unnamed(latch.id)),
+            (mode, None) => Err(LimpError::Mode(mode)),
+        }
+    }
+
+    /// Control thread: the arm has gone limp, which also clears the e-stop.
+    pub fn limp(&self, estop: Option<u64>) -> Result<(), LimpError> {
+        let mut st = self.lock();
+        Self::check_limp(&st, estop)?;
+        self.enter(&mut st, ControlMode::Limp, None);
+        Ok(())
+    }
+
+    /// Control thread: a limp arm holds again. Ignored unless LIMP.
+    pub fn held(&self) {
+        let mut st = self.lock();
+        if st.mode == ControlMode::Limp {
+            self.enter(&mut st, ControlMode::Braked, None);
+        }
+    }
+
     /// The mode and its latch, consistently; leaves the edge for `take`.
     pub fn snapshot(&self) -> (ControlMode, Option<EstopLatch<P>>) {
         let st = self.lock();
@@ -229,6 +274,25 @@ impl<P: Clone> ModeMachine<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arm_goes_limp_only_from_rest_or_a_named_estop() {
+        let m = ModeMachine::<()>::default();
+        assert_eq!(m.limp(None), Err(LimpError::Mode(ControlMode::Normal)));
+        m.request_brake();
+        assert!(m.limp(None).is_err());
+        m.braked();
+        m.limp(None).unwrap();
+        assert!(m.release().is_err() && m.request_brake() == ControlMode::Limp);
+        m.held();
+        assert_eq!(m.mode(), ControlMode::Braked);
+        m.latch_estop("x", ());
+        assert_eq!(m.limp(None), Err(LimpError::Unnamed(1)));
+        assert_eq!(m.limp(Some(2)), Err(LimpError::Unnamed(1)));
+        m.limp(Some(1)).unwrap();
+        assert_eq!(m.snapshot(), (ControlMode::Limp, None));
+        assert!(m.latch_estop("y", ()));
+    }
 
     #[test]
     fn the_latch_lives_exactly_as_long_as_the_estop() {

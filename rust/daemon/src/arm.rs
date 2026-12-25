@@ -45,4 +45,9 @@ impl Backend for Fake {
         self.0 = q.to_vec();
         Ok(())
     }
+
+    /// Nobody can move it by hand.
+    fn set_limp(&mut self, _: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
