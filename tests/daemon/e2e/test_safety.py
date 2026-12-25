@@ -25,6 +25,8 @@ def test_targets_beyond_the_joint_limits_end_at_the_limits(make_rig, sign):
   rig.watch.wait_for_motion()
   assert rig.policies[0].wait() == 0
   limit = rig.upper if sign > 0 else rig.lower
+  if rig.sim is not None:
+    limit = np.clip(limit, -np.pi, np.pi)        # as far as the encoders go
   np.testing.assert_allclose(rig.watch.wait_for_rest().q, limit, atol=0.01)
 
 
@@ -63,7 +65,7 @@ def test_the_same_goal_is_reached_without_a_box(rig):
 
 def test_an_arm_found_outside_its_box_does_not_move(make_rig):
   out = make_rig().pose(**ESCAPES["left"])
-  rig = make_rig(arm={"fake_start": out.tolist()})
+  rig = make_rig(at=out)
   latch = rig.operator.status()["estop"]
   assert latch["reason"] == "workspace breach"
   assert latch["breach"]["outside_by_m"] == pytest.approx(rig.outside(rig.watch.trace().tips()).max(), abs=1e-6)
@@ -73,7 +75,6 @@ def test_an_arm_found_outside_its_box_does_not_move(make_rig):
   # Still outside, so releasing it only makes for another.
   assert rig.operator.release(latch["id"])["estop"]["id"] > latch["id"]
   rig.watch.assert_stays()
-  trace = rig.watch.trace()
-  np.testing.assert_array_equal(trace.q, np.tile(out, (len(trace.q), 1)))
+  rig.assert_never_moved(out)
   # Released for a tick, perhaps, but never free to move.
-  assert trace.modes <= {"estop", "braked"}
+  assert rig.watch.trace().modes <= {"estop", "braked"}

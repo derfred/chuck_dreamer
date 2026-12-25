@@ -10,7 +10,8 @@ changes from one experiment to the next.
 
 **State:** `done`, `partly`, `open` (still to be ported), or `-` where the port
 has nothing to do. **Test:** in `tests/daemon/e2e/`, without the `test_` of file
-and function; empty where there is none.
+and function; empty where there is none. All but those of `servos` run twice,
+with the fake arm and with simulated servos.
 
 ## A. Control and safety
 
@@ -21,8 +22,8 @@ and function; empty where there is none.
 | A3 | Trajectory planning within velocity and acceleration limits | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`, `a_faster_policy_does_not_make_the_arm_faster`, `the_arm_follows_a_moving_target` |
 | A4 | Coast to a stop and hold when setpoints run out | daemon | done | `failing_policies`: `a_stalled_policy_stops_the_arm_and_may_go_on` |
 | A5 | Modes: normal, braking, braked, e-stop with latch and release | daemon | done | `operator`: `an_estop_freezes_the_arm_and_ends_the_policy` |
-| A6 | Joint limits; clamping when the measurement is stale | daemon | done | `safety`: `targets_beyond_the_joint_limits_end_at_the_limits`; stale measurements only in unit tests |
-| A7 | Workspace box: slowdown, inset, breach e-stop, home funnel | daemon | partly: no funnel | `safety`: `the_tip_stops_at_the_wall_and_comes_back`, `the_same_goal_is_reached_without_a_box` |
+| A6 | Joint limits; clamping when the measurement is stale | daemon | done | `safety`: `targets_beyond_the_joint_limits_end_at_the_limits`; `servos`: `silence_stops_the_arm_and_it_goes_on_afterwards` |
+| A7 | Workspace box: slowdown, inset, breach e-stop, home funnel | daemon | partly: no funnel | `safety`: `the_tip_stops_at_the_wall_and_comes_back`, `the_same_goal_is_reached_without_a_box`; `servos`: `an_arm_pushed_out_of_its_box_stops_the_policy` |
 | A8 | Forward kinematics from the URDF, with offsets per arm | daemon; policies may use the Python one | done | the box tests compute the tip with Pinocchio; offsets are not tested |
 | A9 | Checks at startup | daemon | partly: an arm outside its box e-stops, a home outside it is not noticed | `safety`: `an_arm_found_outside_its_box_does_not_move` |
 
@@ -30,10 +31,10 @@ and function; empty where there is none.
 
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
-| B1 | Feetech bus: block reads, position writes, read budget | daemon | open | |
-| B2 | Health flags: temperature, load, voltage, bus errors, stale position | daemon | open | |
-| B3 | Units and jaw mapping, from lerobot's calibration file | daemon | open | |
-| B4 | Servo gains, torque on and off, limp on exit | daemon | open | |
+| B1 | Feetech bus: block reads, position writes, read budget | daemon | done, but not yet run on a real arm; no reconnecting after a lost cable | `servos`: `lost_and_garbled_answers_are_survived`, `an_arm_gone_for_good_ends_the_session`; the budget only in unit tests |
+| B2 | Health flags: temperature, load, voltage, bus errors, stale position | daemon | done | `servos`: `the_health_of_the_servos_is_reported`, `silence_stops_the_arm_and_it_goes_on_afterwards`; load only in unit tests |
+| B3 | Units and jaw mapping, from lerobot's calibration file | daemon | done | all of them with servos; `servos`: `an_arm_that_is_not_the_calibrated_one_is_refused`; an inverted jaw only in unit tests |
+| B4 | Servo gains, torque on and off, limp on exit | daemon | done | `servos`: `an_arm_fresh_from_the_factory_is_set_up_without_a_jump`, `an_arm_is_set_up_over_a_bad_line`, `a_killed_daemon_leaves_the_arm_holding_and_the_next_takes_over`, `the_arm_goes_limp_on_an_orderly_exit_if_so_configured` |
 | B5 | Interactive calibration (lerobot) | separate Python tool | - | |
 | B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool, needs G5 | open | |
 
@@ -61,8 +62,8 @@ and function; empty where there is none.
 
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
-| E1 | Fake arm that lands on every command | daemon | done | all of them use it |
-| E2 | Simulated SO-101 with servo and bus timing | behind a simulated serial port | open | |
+| E1 | Fake arm that lands on every command | daemon | done | all but `servos` use it |
+| E2 | Simulated SO-101 with servo and bus timing | behind a simulated serial port: `chuck_dreamer.sim_arm` | done; no gravity, no load | all of them use it |
 | E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | separate process, talks to the daemon | open | |
 
 ## F. Operations

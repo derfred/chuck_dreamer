@@ -8,9 +8,11 @@
 pub mod channel;
 pub mod clock;
 pub mod control;
+pub mod feetech;
 pub mod fk;
 pub mod mode;
 pub mod safety;
+pub mod serial;
 pub mod state;
 pub mod telemetry;
 pub mod trajectory;

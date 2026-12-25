@@ -104,4 +104,4 @@ def test_onlookers_do_not_disturb_the_policy(rig):
       thread.join()
   assert not errors and min(counts) > 50
   assert all(step["accepted"] for step in policy.steps)
-  assert not rig.watch.trace().faults
+  rig.assert_no_faults()

@@ -8,9 +8,9 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
 
 It is being built up next to the in-process runtime of
-`src/chuck_dreamer/runtime/`, which it will replace. So far it drives only a
-fake arm, which lands on every command. It takes joint targets, offers the
-modalities `joints` and `tip/arm`, and drops what policies log.
+`src/chuck_dreamer/runtime/`, which it will replace. So far it takes
+joint targets, offers the modalities `joints` and `tip/arm`, and drops what
+policies log.
 [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
 and which end-to-end tests cover it.
 
@@ -19,7 +19,7 @@ cargo run --manifest-path rust/Cargo.toml -- configs/daemon/fake.toml
 
 cd rust && cargo test && cargo clippy --all-targets -- -D warnings
 uv run pytest tests/daemon -m "not e2e"   # the Python client against a real chuckd
-uv run pytest tests/daemon/e2e            # daemon and policies together, about 2 min
+uv run pytest tests/daemon/e2e            # daemon and policies together, about 6 min
 ```
 
 An end-to-end test starts `chuckd` and one or more policies as processes of
@@ -27,8 +27,36 @@ their own, and judges by what an onlooker saw the arm do
 (`tests/daemon/e2e/harness.py`). `CHUCKD=/path/to/chuckd` tests a binary built
 elsewhere.
 
+Most of them run twice: with the fake arm, and with simulated servos at the end
+of a serial line. `-k fake` or `-k servos` picks one.
+
 The client is `chuck_dreamer.daemon`, the messages are in
 `daemon/src/protocol.rs`.
+
+## Arms
+
+| `arm.driver` | |
+|---|---|
+| `fake` | Lands on every command. `configs/daemon/fake.toml` |
+| `feetech` | The servos of an SO-101 on a serial port. Copy `configs/daemon/so101.toml` and set port, calibration file, rest pose and box |
+
+The servo driver needs lerobot's calibration file and refuses an arm whose
+servos do not match it. **It has not been run on a real arm yet.** To try it
+without one:
+
+```bash
+uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so101.json
+# and in the config: port = "/tmp/so101", calibration = "/tmp/so101.json"
+```
+
+- On start the arm holds the pose it is in. Servos that are not set up yet let
+  go for a moment first; those that are holding already never do.
+- On an orderly exit the arm goes limp, unless `limp_on_exit = false`. If the
+  daemon crashes or its control loop fails, the servos hold.
+- Single bad answers only cost a measurement (`BUS_ERROR`). After
+  `stale_after_s` without a position it is `STALE_Q`, and the arm stops. After
+  `lost_after_s` the control loop fails: there is no reconnecting, since servos
+  that were without power have lost their torque and settings.
 
 ## What holds
 

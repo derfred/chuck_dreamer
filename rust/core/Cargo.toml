@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 nalgebra = "0.35"
 roxmltree = "0.21"
+rustypot = "=1.16.0"
+serialport = { version = "4.2", default-features = false }
 thiserror = "2"
 
 [lints]

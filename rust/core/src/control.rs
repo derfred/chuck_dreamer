@@ -16,7 +16,7 @@ use crate::clock;
 use crate::fk::{ArmFk, N_POSITIONING, TipModel};
 use crate::mode::{ControlMode, ModeMachine, NotBraked};
 use crate::safety::SafetyLimiter;
-use crate::state::ControlState;
+use crate::state::{ControlState, faults};
 use crate::telemetry::{ControlRow, Event, Sink};
 use crate::trajectory::{Trajectory, TrajectoryConfig, TrajectoryError};
 use crate::workspace::WorkspaceLimit;
@@ -31,6 +31,11 @@ pub trait Backend: Send {
     /// Measure the arm, starting no work not expected to fit in `budget_s`.
     fn read_state(&mut self, budget_s: f64) -> Result<ControlState, BackendError>;
     fn write_positions(&mut self, q: &[f64]) -> Result<(), BackendError>;
+    /// The loop was asked to end, and does not touch the arm after this. Not
+    /// called when it has failed: the arm then stays as it is.
+    fn finish(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
 
 /// The workspace breach that latched the current e-stop.
@@ -308,6 +313,9 @@ fn run_loop(
             deadline = now;
         }
     }
+    if let Err(e) = controller.backend.finish() {
+        shared.event("finish_failed", e.to_string());
+    }
     Ok(())
 }
 
@@ -325,6 +333,8 @@ struct Controller<'a> {
     q_cmd_last: Option<Vec<f64>>,
     /// Whether the last command was slowed down.
     slowed: bool,
+    /// Those of the last measurement.
+    faults: u32,
     seq_last: Option<i64>,
     /// When the last setpoint was picked up; `None` until the first one after
     /// any change of mode.
@@ -344,6 +354,7 @@ impl<'a> Controller<'a> {
             backend,
             q_cmd_last: None,
             slowed: false,
+            faults: 0,
             seq_last: None,
             setpoint_at: None,
         })
@@ -376,8 +387,13 @@ impl<'a> Controller<'a> {
         let dt = state.now - self.last_now;
         self.last_now = state.now;
 
-        if state.faults != 0 || !state.note.is_empty() {
-            let mut detail = format!("{} q_age={:.4}", state.faults, state.q_age);
+        // Once per change: a hot servo stays hot for many ticks.
+        if state.faults != self.faults {
+            self.faults = state.faults;
+            let mut detail = match state.faults {
+                0 => "recovered".to_owned(),
+                bits => format!("{} q_age={:.4}", faults::names(bits).join("|"), state.q_age),
+            };
             if !state.note.is_empty() {
                 detail = format!("{detail} ({})", state.note);
             }

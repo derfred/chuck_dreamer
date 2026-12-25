@@ -13,6 +13,23 @@ pub mod faults {
     pub const OVER_TEMP: u32 = 1 << 4;
     pub const OVER_LOAD: u32 = 1 << 5;
     pub const UNDER_VOLT: u32 = 1 << 6;
+
+    /// The names of the bits set.
+    pub fn names(bits: u32) -> Vec<&'static str> {
+        [
+            (STALE_Q, "STALE_Q"),
+            (READ_STARVED, "READ_STARVED"),
+            (BUS_ERROR, "BUS_ERROR"),
+            (SLOW_DEFERRED, "SLOW_DEFERRED"),
+            (OVER_TEMP, "OVER_TEMP"),
+            (OVER_LOAD, "OVER_LOAD"),
+            (UNDER_VOLT, "UNDER_VOLT"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, name)| name)
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
