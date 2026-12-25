@@ -287,6 +287,8 @@ class Rig:
   def _check(self, trace: Trace) -> None:
     """What no policy, operator or accident may ever bring about."""
     assert (trace.q >= self.lower - 1e-9).all() and (trace.q <= self.upper + 1e-9).all(), "beyond the joint limits"
+    fastest = np.max([np.broadcast_to(p["max_velocity"], len(self.home)) for p in self.profiles.values()], axis=0)
+    assert (trace.top_speeds() <= 1.1 * fastest).all(), f"faster than any profile allows: {trace.top_speeds()}"
 
   def close(self) -> None:
     for policy in self.policies:

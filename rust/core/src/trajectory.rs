@@ -40,8 +40,6 @@ pub struct TrajectoryConfig {
     pub v_eps_frac: f64,
     /// Clamp on one control tick.
     pub dt_max: f64,
-    /// Limit-driven horizon refinement passes.
-    pub horizon_iters: usize,
     /// Sample count of the limit check.
     pub horizon_samples: usize,
 }
@@ -61,7 +59,6 @@ impl TrajectoryConfig {
             t_brake: 0.080,
             v_eps_frac: 1e-6,
             dt_max: 0.050,
-            horizon_iters: 4,
             horizon_samples: 17,
         }
     }
@@ -149,21 +146,20 @@ fn eval_normalised(c: &Coeffs, s: f64) -> Boundary {
     )
 }
 
-/// How much `t` must grow to satisfy the limits; `<= 1.0` if it already does.
-///
-/// Velocity scales as `1/T` and acceleration as `1/T^2`, hence the sqrt. The
-/// coefficients themselves depend on `T`, so the caller iterates.
-fn violation_scale(cs: &[Coeffs], t: f64, cfg: &TrajectoryConfig) -> f64 {
+/// The largest velocity or acceleration of a segment as a fraction of its
+/// limit, so `<= 1.0` if it keeps to all of them.
+fn effort(cs: &[Coeffs], t: f64, cfg: &TrajectoryConfig) -> f64 {
     let step = 1.0 / (cfg.horizon_samples - 1) as f64;
-    let (mut rv, mut ra) = (0.0_f64, 0.0_f64);
+    let mut worst = 0.0_f64;
     for (c, (&v_max, &a_max)) in cs.iter().zip(cfg.v_max.iter().zip(&cfg.a_max)) {
         for i in 0..cfg.horizon_samples {
             let (_, v, a) = eval_normalised(c, (i as f64 * step).min(1.0));
-            rv = rv.max((v / t).abs() / v_max);
-            ra = ra.max((a / (t * t)).abs() / a_max);
+            worst = worst
+                .max((v / t).abs() / v_max)
+                .max((a / (t * t)).abs() / a_max);
         }
     }
-    rv.max(ra.sqrt())
+    worst
 }
 
 fn plan(start: &[Boundary], q1: &[f64], v1: &[f64], t: f64) -> Vec<Coeffs> {
@@ -174,28 +170,51 @@ fn plan(start: &[Boundary], q1: &[f64], v1: &[f64], t: f64) -> Vec<Coeffs> {
         .collect()
 }
 
-/// Nominal horizon, extended (never shortened) to respect the joint limits.
+/// Step between the horizons tried, and how many: up to 1500 times the nominal.
+const HORIZON_GROWTH: f64 = 1.05;
+const HORIZONS: usize = 150;
+
+/// The shortest segment that keeps to the joint limits, and its duration.
 ///
-/// Without the floor at `kappa_inv * p_est` a small motion produces a segment
-/// that finishes long before the next action arrives, and the arm stutters to
-/// a halt on every policy cycle.
-fn select_horizon(
-    start: &[Boundary],
+/// Never shorter than `kappa_inv * p_est`: a small motion would be over long
+/// before the next action arrives, and the arm would stutter to a halt on every
+/// policy cycle.
+///
+/// A longer segment is not always a gentler one, since an arm that accelerates
+/// at the start of it goes on doing so for longer. Where that rules out every
+/// horizon, the segment starts from less acceleration than there is. With none,
+/// and a start within the velocity limits, a long enough one always fits.
+fn plan_within_limits(
+    mut start: Vec<Boundary>,
     q1: &[f64],
     v1: &[f64],
     cfg: &TrajectoryConfig,
     p_est: f64,
-) -> f64 {
-    let floor = cfg.kappa_inv * p_est;
-    let mut t = floor;
-    for _ in 0..cfg.horizon_iters {
-        let scale = violation_scale(&plan(start, q1, v1, t), t, cfg);
-        if scale <= 1.0 {
-            break;
-        }
-        t *= scale.min(2.0);
+) -> (Vec<Coeffs>, f64) {
+    // The limits are checked at samples, so the last segment may have been a
+    // little over them in between. Not to be built upon.
+    for (b, (&v, &a)) in start.iter_mut().zip(cfg.v_max.iter().zip(&cfg.a_max)) {
+        b.1 = b.1.clamp(-v, v);
+        b.2 = b.2.clamp(-a, a);
     }
-    t.max(floor)
+    let floor = cfg.kappa_inv * p_est;
+    let mut gentlest = (f64::INFINITY, Vec::new(), floor);
+    for keep in [1.0, 0.5, 0.25, 0.0] {
+        let from: Vec<Boundary> = start.iter().map(|b| (b.0, b.1, keep * b.2)).collect();
+        let mut t = floor;
+        for _ in 0..HORIZONS {
+            let cs = plan(&from, q1, v1, t);
+            let effort = effort(&cs, t, cfg);
+            if effort <= 1.0 + 1e-9 {
+                return (cs, t);
+            }
+            if effort < gentlest.0 {
+                gentlest = (effort, cs, t);
+            }
+            t *= HORIZON_GROWTH;
+        }
+    }
+    (gentlest.1, gentlest.2)
 }
 
 /// Whether `a` and `b` have strictly opposite signs.
@@ -346,9 +365,9 @@ impl Trajectory {
             }
         };
 
-        let duration = select_horizon(&start, q_target, &v1, cfg, p_est);
+        let (c, duration) = plan_within_limits(start, q_target, &v1, cfg, p_est);
         Ok(Self {
-            c: plan(&start, q_target, &v1, duration),
+            c,
             duration,
             s: 0.0,
             q_end: q_target.to_vec(),
@@ -490,6 +509,96 @@ mod tests {
         let cfg = cfg();
         let b = Trajectory::hold(&[0.3; 2], &cfg).unwrap().brake(&cfg);
         assert!(b.stationary(&cfg) && b.q_end() == [0.3; 2]);
+    }
+
+    struct Ride {
+        /// Largest velocity and acceleration, as fractions of the limits.
+        v: f64,
+        a: f64,
+        /// Furthest position, and the last.
+        far: f64,
+        end: f64,
+        /// When it had come within 1% of the first target.
+        there: Option<f64>,
+    }
+
+    /// Follow `target(t)`, renewed at `rate`, from rest at 0 for `secs`.
+    fn ride(rate: f64, secs: f64, cfg: &TrajectoryConfig, target: impl Fn(f64) -> f64) -> Ride {
+        const DT: f64 = 0.02;
+        let goal = target(0.0);
+        let mut r = Ride {
+            v: 0.0,
+            a: 0.0,
+            far: 0.0,
+            end: 0.0,
+            there: None,
+        };
+        let mut t = Trajectory::hold(&[0.0; 2], cfg).unwrap();
+        let mut due = 0.0;
+        for k in 0..(secs / DT) as usize {
+            let now = k as f64 * DT;
+            if now >= due - 1e-9 {
+                due += 1.0 / rate;
+                let to = target(now);
+                t = t
+                    .update(&[to, -to], now, &[r.end, -r.end], None, cfg)
+                    .unwrap();
+            }
+            let Some(at) = t.tick(DT, cfg) else {
+                t = t.brake(cfg);
+                continue;
+            };
+            r.v = r.v.max(at.qd[0].abs() / cfg.v_max[0]);
+            r.a = r.a.max(at.qdd[0].abs() / cfg.a_max[0]);
+            r.far = r.far.max(at.q[0]);
+            r.end = at.q[0];
+            if r.there.is_none() && (r.end - goal).abs() < 0.01 * goal.abs() {
+                r.there = Some(now);
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn replanning_keeps_to_the_limits_and_arrives() {
+        for (v, a) in [(0.8, 2.0), (1.5, 3.0), (0.1, 5.0)] {
+            for rate in [5.0, 10.0, 20.0, 50.0] {
+                for goal in [0.05, 0.6, 2.5] {
+                    let cfg = TrajectoryConfig::new(vec![v; 2], vec![a; 2], 1.0 / rate);
+                    let r = ride(rate, 60.0, &cfg, |_| goal);
+                    let case = format!("v {v} a {a} rate {rate} goal {goal}");
+                    assert!(r.v < 1.01 && r.a < 1.02, "{case}: {} {}", r.v, r.a);
+                    assert!((r.end - goal).abs() < 1e-3, "{case}: ends at {}", r.end);
+                    assert!(r.far < goal + 0.01, "{case}: went to {}", r.far);
+                    // The least it could take, and what a smooth motion adds.
+                    let least = goal / v + v / a;
+                    assert!(
+                        r.there.unwrap() < 1.6 * least + 0.2,
+                        "{case}: {:?}",
+                        r.there
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_faster_than_the_limits_is_followed_within_them() {
+        for rate in [5.0, 20.0, 50.0] {
+            let cfg = TrajectoryConfig::new(vec![0.8; 2], vec![2.0; 2], 1.0 / rate);
+            for hz in [0.1, 0.5, 2.0] {
+                let sway = |t: f64| (std::f64::consts::TAU * hz * t).sin();
+                let square = |t: f64| if (t * hz) as i64 % 2 == 0 { 1.0 } else { -1.0 };
+                for r in [ride(rate, 20.0, &cfg, sway), ride(rate, 20.0, &cfg, square)] {
+                    assert!(
+                        r.v < 1.02 && r.a < 1.05,
+                        "rate {rate} hz {hz}: {} {}",
+                        r.v,
+                        r.a
+                    );
+                }
+            }
+        }
     }
 
     #[test]

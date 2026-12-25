@@ -55,7 +55,7 @@ def test_a_policy_may_take_its_time_to_think(rig):
 
 @pytest.mark.parametrize("profile, roll", [("careful", 1.5), ("unboxed", 2.5)])
 def test_the_arm_uses_the_speed_its_profile_allows_but_no_more(rig, profile, roll):
-  """Far enough to get up to speed, at a policy rate the planner can cope with."""
+  """Far enough to get up to speed."""
   limits = rig.profiles[profile]
   policy = rig.policy("reach", rate_hz=5, profile=profile, goals=[rig.pose(roll=roll)])
   assert policy.wait() == 0
@@ -65,15 +65,14 @@ def test_the_arm_uses_the_speed_its_profile_allows_but_no_more(rig, profile, rol
   assert trace.top_accelerations().max() <= 1.25 * limits["max_acceleration"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-  "The planner exceeds the limits when it replans during a long move: it starts from the acceleration it has, "
-  "and a longer horizon does not make up for that. The in-process runtime does the same, see #27."))
 @pytest.mark.parametrize("rate_hz", [20, 50])
 def test_a_faster_policy_does_not_make_the_arm_faster(rig, rate_hz):
   policy = rig.policy("reach", rate_hz=rate_hz, goals=[rig.pose(roll=2.5)])
-  if policy.wait() != 0:
-    raise RuntimeError("the policy failed")     # not the failure expected
-  assert rig.watch.trace().top_speeds().max() <= 1.1 * rig.profiles["careful"]["max_velocity"]
+  assert policy.wait() == 0
+  limits = rig.profiles["careful"]
+  trace  = rig.watch.trace()
+  assert 0.9 * limits["max_velocity"] < trace.top_speeds().max() <= 1.1 * limits["max_velocity"]
+  assert trace.top_accelerations().max() <= 1.25 * limits["max_acceleration"]
 
 
 def test_the_arm_follows_a_moving_target(rig):

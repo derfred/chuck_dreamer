@@ -18,7 +18,7 @@ and function; empty where there is none.
 |---|---|---|---|---|
 | A1 | Control loop at a fixed rate, overrun detection | daemon | done | all of them run on it; overruns are not tested |
 | A2 | Latest setpoint wins; sequence number and age of actions | daemon | done | `failing_policies`: `a_policy_too_slow_for_its_observations_moves_nothing` |
-| A3 | Trajectory planning within velocity and acceleration limits | daemon | partly: long moves exceed the speed limit | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`, `a_faster_policy_does_not_make_the_arm_faster` (expected to fail), `the_arm_follows_a_moving_target` |
+| A3 | Trajectory planning within velocity and acceleration limits | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`, `a_faster_policy_does_not_make_the_arm_faster`, `the_arm_follows_a_moving_target` |
 | A4 | Coast to a stop and hold when setpoints run out | daemon | done | `failing_policies`: `a_stalled_policy_stops_the_arm_and_may_go_on` |
 | A5 | Modes: normal, braking, braked, e-stop with latch and release | daemon | done | `operator`: `an_estop_freezes_the_arm_and_ends_the_policy` |
 | A6 | Joint limits; clamping when the measurement is stale | daemon | done | `safety`: `targets_beyond_the_joint_limits_end_at_the_limits`; stale measurements only in unit tests |
