@@ -1,0 +1,258 @@
+//! The status over HTTP, and three buttons: what fessel's supervisor asks of the
+//! computer at the arm.
+//!
+//! - `GET /state`: `{"state": "active" | "paused" | "stopped", "arm": {...}}`
+//! - `GET /healthz`
+//! - `POST /control/pause`, `/control/stop`, an e-stop, and `/control/resume`,
+//!   which ends a pause but never an e-stop
+//!
+//! The buttons are there if the config names a file with a token, which they
+//! then want to see: `Authorization: Bearer ...`.
+
+use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::config::{self, Error, Token};
+use crate::protocol::{Code, Estop, Status};
+use crate::session::Daemon;
+
+/// For a whole request, however it trickles in.
+const PATIENCE: Duration = Duration::from_secs(2);
+const MAX_HEAD: u64 = 8 * 1024;
+const MAX_BODY: u64 = 64 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+
+/// Before the daemon starts, so that a port that is taken touches nothing.
+pub fn bind(cfg: &config::Http) -> Result<TcpListener, Error> {
+    let listener = TcpListener::bind(cfg.listen);
+    Ok(listener.map_err(|e| format!("http.listen, {}: {e}", cfg.listen))?)
+}
+
+/// Answer until the process ends.
+pub fn serve(
+    daemon: Arc<Daemon>,
+    listener: TcpListener,
+    token: Option<Token>,
+) -> std::io::Result<()> {
+    let accept = move || {
+        let token = Arc::new(token);
+        let open = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                continue;
+            }
+            open.fetch_add(1, Ordering::Relaxed);
+            let (daemon, token, count) =
+                (Arc::clone(&daemon), Arc::clone(&token), Arc::clone(&open));
+            let started = thread::Builder::new().name("http".into()).spawn(move || {
+                // Whoever has gone needs no answer.
+                let _ = answer(&daemon, token.as_ref().as_ref(), stream);
+                count.fetch_sub(1, Ordering::Relaxed);
+            });
+            if started.is_err() {
+                open.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    };
+    thread::Builder::new()
+        .name("http-accept".into())
+        .spawn(accept)
+        .map(drop)
+}
+
+struct Head {
+    method: String,
+    path: String,
+    token: Option<String>,
+    from_a_page: bool,
+    length: u64,
+}
+
+/// Reads until a deadline rather than for a time per read.
+struct Until<'a>(&'a TcpStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
+}
+
+fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(PATIENCE))?;
+    let mut input = BufReader::new(Until(&stream, Instant::now() + PATIENCE));
+    let (code, body) = match head(&mut input) {
+        Ok(head) => {
+            // Left unread, it would have the connection reset under our answer.
+            let body = (&mut input).take(head.length.min(MAX_BODY));
+            std::io::copy(&mut { body }, &mut std::io::sink())?;
+            respond(daemon, token, &head)
+        }
+        Err(e) if e.kind() == ErrorKind::InvalidData => (400, json!({"error": "bad request"})),
+        Err(e) => return Err(e),
+    };
+    let reason = match code {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        _ => "Bad Request",
+    };
+    let body = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    (&stream).write_all((head + &body).as_bytes())
+}
+
+fn head(input: &mut impl BufRead) -> std::io::Result<Head> {
+    let bad = || IoError::from(ErrorKind::InvalidData);
+    let mut lines = input.take(MAX_HEAD).lines();
+    let first = lines.next().ok_or(ErrorKind::UnexpectedEof)??;
+    let mut words = first.split(' ');
+    let (Some(method), Some(target), Some(version)) = (words.next(), words.next(), words.next())
+    else {
+        return Err(bad());
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(bad());
+    }
+    let mut head = Head {
+        method: method.into(),
+        path: target.split('?').next().unwrap_or_default().into(),
+        token: None,
+        from_a_page: false,
+        length: 0,
+    };
+    loop {
+        // One without its empty line is too long, or cut off.
+        let line = lines.next().ok_or_else(bad)??;
+        if line.is_empty() {
+            return Ok(head);
+        }
+        let (name, value) = line.split_once(':').ok_or_else(bad)?;
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" => head.token = value.strip_prefix("Bearer ").map(str::to_owned),
+            "content-length" => head.length = value.parse().map_err(|_| bad())?,
+            // What a browser says of every page that posts something.
+            "origin" => head.from_a_page = true,
+            _ => {}
+        }
+    }
+}
+
+fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u16, Value) {
+    let error = |code, message: &str| (code, json!({"error": message}));
+    match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/healthz") => (200, json!({"status": "ok"})),
+        ("GET", "/state") => (200, state(&daemon.status())),
+        ("POST", button @ ("/control/pause" | "/control/stop" | "/control/resume")) => {
+            let Some(token) = token else {
+                return error(403, "the daemon's config has no http.token_file");
+            };
+            if head.from_a_page {
+                return error(403, "not from a web page");
+            }
+            if !head.token.as_ref().is_some_and(|t| token.is(t)) {
+                return error(401, "wrong token, or none");
+            }
+            press(daemon, button)
+        }
+        (_, "/healthz" | "/state" | "/control/pause" | "/control/stop" | "/control/resume") => {
+            error(405, "not with this method")
+        }
+        _ => error(404, "not found"),
+    }
+}
+
+fn press(daemon: &Daemon, button: &str) -> (u16, Value) {
+    let done = match button {
+        "/control/stop" => Ok(daemon.estop(Estop {
+            reason: Some("the stop button".into()),
+        })),
+        "/control/pause" => match daemon.pause() {
+            // The arm rests already.
+            Err(e) if e.code == Code::NoSession => Ok(daemon.status()),
+            done => done,
+        },
+        _ => daemon.resume(),
+    };
+    match done {
+        Ok(status) => (200, json!({"state": in_a_word(&status)})),
+        Err(e) => {
+            let state = in_a_word(&daemon.status());
+            (409, json!({"error": e.message, "state": state}))
+        }
+    }
+}
+
+fn in_a_word(status: &Status) -> &'static str {
+    match status.mode {
+        "normal" => "active",
+        "estop" => "stopped",
+        _ => "paused",
+    }
+}
+
+fn state(status: &Status) -> Value {
+    let breach = status.estop.as_ref().and_then(|e| e.breach.as_ref());
+    json!({
+        "state": in_a_word(status),
+        "arm": {
+            "mode": status.mode,
+            "faults": status.faults,
+            "breach": breach,
+            "ticks": status.ticks,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_is_read_and_nonsense_is_not() {
+        let read = |text: &str| head(&mut text.as_bytes());
+        let h = read(
+            "POST /control/stop?now HTTP/1.1\r\nHost: x\r\nauthorization: Bearer abc\r\ncontent-length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(
+            (h.method.as_str(), h.path.as_str()),
+            ("POST", "/control/stop")
+        );
+        assert_eq!((h.token.as_deref(), h.length), (Some("abc"), 2));
+        assert!(!h.from_a_page);
+        for bad in [
+            "",
+            "GET\r\n\r\n",
+            "GET / SSH-2\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: x",
+            "GET / HTTP/1.1\r\nnonsense\r\n\r\n",
+        ] {
+            assert!(read(bad).is_err(), "{bad:?}");
+        }
+        let endless = format!("GET / HTTP/1.1\r\nx: {}\r\n\r\n", "y".repeat(9000));
+        assert!(read(&endless).is_err());
+    }
+}
