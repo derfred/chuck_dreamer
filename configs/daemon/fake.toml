@@ -1,0 +1,42 @@
+# chuckd with an arm that lands on every command: no hardware, no physics.
+#   cargo run --manifest-path rust/Cargo.toml -- configs/daemon/fake.toml
+# Relative paths are relative to this file. Angles in radians, lengths in metres.
+
+[server]
+socket = "/tmp/chuckd.sock"
+idle_timeout_s = 30.0     # a session whose client is silent this long is ended
+
+[arm]
+driver = "fake"
+# shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
+home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]
+lower = [-1.92, -3.32, -0.174, -1.66, -2.79, -0.174]
+upper = [1.92, 0.174, 3.14, 1.66, 2.79, 1.75]
+urdf  = "../../assets/urdf/SO101/so101_new_calib.urdf"
+
+[control]
+rate_hz = 50.0
+coast_to_stop_s = 0.1
+stale_hold_s = 0.1        # longest measurement age the arm keeps moving on
+
+[safety]
+default = "careful"       # in force until a session names another
+
+[safety.profiles.careful]
+max_velocity = 0.8        # rad/s, one number or one per joint
+max_acceleration = 2.0    # rad/s^2
+policy_timeout_s = 0.5    # brake and hold when no action comes for this long
+max_observation_age_s = 0.5   # refuse actions computed from an older observation
+
+# The box the tip may not leave, arm frame. A profile without one has to say
+# `workspace = "none"`.
+[safety.profiles.careful.workspace]
+lower = [0.15, -0.20, 0.02]
+upper = [0.45, 0.20, 0.30]
+
+[safety.profiles.unboxed]
+max_velocity = 1.5
+max_acceleration = 3.0
+policy_timeout_s = 0.5
+max_observation_age_s = 0.5
+workspace = "none"

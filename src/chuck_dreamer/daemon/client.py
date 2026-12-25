@@ -1,0 +1,248 @@
+"""A connection to ``chuckd``, and the session a policy drives the arm in."""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Iterator, Mapping, Sequence
+
+import numpy as np
+
+from . import protocol
+from .protocol import SessionEnded
+
+
+@dataclass(frozen=True)
+class Observation:
+  """The latest sample of each modality, as of one moment."""
+
+  id:      int | None             # names it in `act` and `log`; None for an onlooker
+  t:       float | None           # session time, s; stands still while paused
+  session: int | None             # the running session, whoever holds it
+  paused:  bool
+  mode:    str
+  faults:  tuple[str, ...]
+  data:    dict[str, np.ndarray]
+  age_s:   dict[str, float]       # of each sample
+  missing: tuple[str, ...]        # modalities without a sample yet
+
+  def __getitem__(self, modality: str) -> np.ndarray:
+    return self.data[modality]
+
+
+@dataclass(frozen=True)
+class ActResult:
+  accepted:   bool
+  reason:     str | None     # "paused" or "stale_observation"
+  ik_error_m: float | None   # from a Cartesian target to the point the arm goes to
+
+
+class Daemon:
+  """One connection. It may hold one session; watching and stopping need none.
+
+  Methods may be called from any thread, but each waits for the one before. To
+  stop an arm that something else is driving, use a connection of its own.
+  """
+
+  def __init__(self, path: str | Path, *, timeout_s: float = 10.0) -> None:
+    self._lock    = threading.Lock()
+    self._last_id = 0
+    self._broken  = False
+    self._sock    = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      self._sock.settimeout(timeout_s)
+      self._sock.connect(str(path))
+      #: What the daemon offers: arm, action spaces, safety profiles, modalities.
+      self.info = self.request("hello", protocol=protocol.VERSION)
+    except BaseException:
+      self._sock.close()
+      raise
+
+  def request(self, op: str, **fields: Any) -> dict[str, Any]:
+    """Send one request and return the fields of its reply."""
+    with self._lock:
+      if self._broken:
+        raise ConnectionError("the connection to the daemon is broken")
+      self._last_id += 1
+      # Until the reply is here in full, the next one could be mistaken for it.
+      self._broken = True
+      protocol.send(self._sock, {"id": self._last_id, "op": op, **fields})
+      reply = protocol.receive(self._sock)
+      if reply.pop("id", None) != self._last_id:
+        raise ConnectionError("the daemon answered a different request")
+      self._broken = False
+    if "error" in reply:
+      raise protocol.error(reply["error"])
+    return reply
+
+  def session(
+    self,
+    client: str,
+    *,
+    rate_hz: float,
+    modalities: Sequence[str] = ("joints",),
+    action_space: str = "joints",
+    profile: str | None = None,
+    recording: Mapping[str, Any] | None = None,
+  ) -> Arm:
+    """Take control of the arm.
+
+    ``client`` is a name for operators to see. ``profile`` is one of
+    ``info["safety_profiles"]``, or ``None`` for the daemon's default.
+    ``recording`` has ``enabled`` and optionally ``prefix`` and ``metadata``, a
+    map of strings.
+    """
+    started = self.request(
+      "session.start", client=client, profile=profile, action_space=action_space,
+      policy_rate_hz=rate_hz, modalities=list(modalities),
+      recording={"enabled": False} if recording is None else dict(recording))
+    return Arm(self, started, rate_hz)
+
+  def observe(self, modalities: Sequence[str] | None = None) -> Observation:
+    r = self.request("observe", modalities=None if modalities is None else list(modalities))
+    return Observation(
+      id=r["obs"], t=r["t"], session=r["session"], paused=r["paused"], mode=r["mode"],
+      faults=tuple(r["faults"]), missing=tuple(r["missing"]),
+      data={name: protocol.decode_array(s["value"]) for name, s in r["data"].items()},
+      age_s={name: s["age_s"] for name, s in r["data"].items()})
+
+  def status(self) -> dict[str, Any]:
+    return self.request("status")
+
+  def pause(self) -> dict[str, Any]:
+    """Brake and hold; the session stays."""
+    return self.request("pause")
+
+  def resume(self) -> dict[str, Any]:
+    return self.request("resume")
+
+  def estop(self, reason: str = "requested") -> dict[str, Any]:
+    """Freeze the arm at once, and end the session."""
+    return self.request("estop", reason=reason)
+
+  def release(self, estop: int) -> dict[str, Any]:
+    """Clear e-stop number ``estop``, as named by :meth:`status`."""
+    return self.request("release", estop=estop)
+
+  def end_session(self, *, force: bool = False) -> None:
+    """End the session; ``force``, also one that another connection holds."""
+    self.request("session.end", force=force)
+
+  def close(self) -> None:
+    """Hang up. A session that is still running ends, and the arm holds."""
+    self._broken = True
+    self._sock.close()
+
+  def __enter__(self) -> Daemon:
+    return self
+
+  def __exit__(self, *exc: object) -> None:
+    self.close()
+
+
+class Arm:
+  """A running session, and with it control of the arm."""
+
+  def __init__(self, daemon: Daemon, started: dict[str, Any], rate_hz: float) -> None:
+    self.daemon    = daemon
+    self.id        = int(started["session"])
+    self.profile   = str(started["profile"])
+    self.start_q   = np.asarray(started["q"], dtype=np.float64)     # rad, where the arm is
+    self.home_q    = np.asarray(started["home"], dtype=np.float64)  # rad, its rest pose
+    self.recording = started["recording"]                           # its name, or None
+    self._period   = 1.0 / rate_hz
+
+  def steps(self) -> Iterator[Observation]:
+    """New observations at the policy rate, none while paused.
+
+    A step that takes too long delays the next ones rather than having them
+    follow in a burst. Raises :class:`SessionEnded` once the session is over.
+    """
+    due = time.monotonic()
+    while True:
+      obs = self.observe()
+      if not obs.paused:
+        yield obs
+      due = max(due + self._period, time.monotonic())
+      time.sleep(max(0.0, due - time.monotonic()))
+
+  def observe(self) -> Observation:
+    obs = self.daemon.observe()
+    if obs.session != self.id:
+      last = self.daemon.status()["last_session"]
+      reason = last["reason"] if last and last["id"] == self.id else "it ended some time ago"
+      raise SessionEnded("session_ended", reason)
+    return obs
+
+  def act(
+    self,
+    obs: Observation,
+    q: Any = None,
+    *,
+    pos: Any = None,
+    quat: Any = None,
+    jaw: float | None = None,
+  ) -> ActResult:
+    """Head for a target computed from ``obs``.
+
+    ``q``, rad, in the action space ``joints``. In a Cartesian one ``pos``, m,
+    and ``jaw``, rad, and optionally ``quat``, ``[w, x, y, z]``.
+
+    An action that comes too late, or while paused, is not accepted, and the
+    policy can go on with the next observation. An invalid one raises.
+    """
+    r = self.daemon.request(
+      "act", obs=obs.id, q=_floats(q), pos=_floats(pos), quat=_floats(quat),
+      jaw=None if jaw is None else float(jaw))
+    return ActResult(accepted=r["accepted"], reason=r["reason"], ik_error_m=r["ik_error_m"])
+
+  def log(self, obs: Observation, **metrics: Any) -> None:
+    """Add numbers, strings and arrays about ``obs`` to the recording."""
+    scalars: dict[str, float] = {}
+    text:    dict[str, str]   = {}
+    arrays:  dict[str, Any]   = {}
+    for name, value in metrics.items():
+      if isinstance(value, str):
+        text[name] = value
+      elif np.ndim(value) == 0:
+        scalars[name] = float(value)
+      else:
+        arrays[name] = protocol.encode_array(value)
+    self.daemon.request("log", obs=obs.id, scalars=scalars, text=text, arrays=arrays)
+
+  def end(self) -> None:
+    """Brake, hold, and give up control. Fine if the session is already over."""
+    try:
+      self.daemon.end_session()
+    except SessionEnded:
+      pass
+
+  def __enter__(self) -> Arm:
+    return self
+
+  def __exit__(
+    self,
+    kind: type[BaseException] | None,
+    exc: BaseException | None,
+    traceback: TracebackType | None,
+  ) -> None:
+    try:
+      self.end()
+    except OSError:
+      # Losing the connection has ended the session too. Do not hide what
+      # brought us here, if anything did.
+      if exc is None:
+        raise
+
+
+def _floats(value: Any) -> list[float] | None:
+  if value is None:
+    return None
+  array = np.asarray(value, dtype=np.float64)
+  if array.ndim != 1:
+    raise ValueError(f"a target is a vector, not of shape {array.shape}")
+  return [float(x) for x in array]

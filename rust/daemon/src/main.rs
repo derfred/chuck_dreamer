@@ -1,0 +1,48 @@
+use std::path::Path;
+use std::process::ExitCode;
+
+use chuckd::config::{Config, Error};
+use chuckd::log::Log;
+use chuckd::session::Daemon;
+use chuckd::{arm, server};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [config] = &args[..] else {
+        eprintln!("usage: chuckd CONFIG.toml");
+        return ExitCode::from(2);
+    };
+    match run(Path::new(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("chuckd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(config: &Path) -> Result<(), Error> {
+    let cfg = Config::load(config)?;
+    let socket = cfg.server.socket.clone();
+    // Before the arm is touched, so that a second daemon leaves it alone.
+    server::refuse_second(&socket)?;
+    // From here on a signal ends us in order rather than on the spot.
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+
+    let backend = arm::open(&cfg.arm);
+    let daemon = Daemon::start(cfg, backend, Log::start()?)?;
+    server::listen(daemon.clone(), server::bind(&socket)?)?;
+    eprintln!("chuckd: ready on {}", socket.display());
+
+    signals.forever().next();
+    eprintln!("chuckd: bringing the arm to rest");
+    let stopped = daemon.shutdown();
+    let _ = std::fs::remove_file(&socket);
+    if stopped {
+        Ok(())
+    } else {
+        Err("the control thread is stuck in the arm's driver".into())
+    }
+}

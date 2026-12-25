@@ -1,0 +1,736 @@
+//! Who may move the arm, and what every request does.
+//!
+//! At most one client holds a session, and only a session has the arm in
+//! `normal` mode: between sessions it is braked, and holds. Every look at the
+//! state goes through [`Daemon::state`], which first ends a session that an
+//! e-stop, from wherever, or a silent client has made void. So nobody acts on
+//! one that should be over.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chuck_rt_core::channel::{Channel, Setpoint};
+use chuck_rt_core::clock;
+use chuck_rt_core::control::{Backend, ControlLoop};
+use chuck_rt_core::fk::{ArmFk, TipModel};
+use chuck_rt_core::mode::{ClearError, ControlMode};
+use chuck_rt_core::state::{ControlState, faults};
+use chuck_rt_core::telemetry::{Event, Sink};
+
+use crate::config::{Config, Error, JOINTS, Profile};
+use crate::protocol::{
+    Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
+    Estop, EstopInfo, Fault, Log, Modality, Observation, Observe, Refusal, Reply, Request, Sample,
+    SessionInfo, SessionStart, SessionStarted, Status, VERSION,
+};
+
+/// Longest wait for the control loop to follow a request.
+const SETTLE: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(2);
+/// How often to look for a session that is void.
+const WATCH: Duration = Duration::from_millis(50);
+/// Observations an action may still name: over a second at any policy rate.
+const OBSERVATIONS: usize = 256;
+
+const TIP_ARM: &str = "tip/arm";
+const JOINT_POSITIONS: &str = "joints";
+
+pub struct Daemon {
+    cfg: Config,
+    fk: ArmFk,
+    control: ControlLoop,
+    channel: Arc<Channel>,
+    sink: Arc<dyn Sink>,
+    state: Mutex<State>,
+}
+
+struct State {
+    session: Option<Session>,
+    last: Option<EndedSession>,
+    /// Ids and counts never repeat over the daemon's life.
+    sessions: u64,
+    observations: u64,
+    setpoints: i64,
+    /// The one in force.
+    profile: String,
+    closing: bool,
+}
+
+struct Session {
+    id: u64,
+    client: String,
+    since: f64,
+    /// When its client last sent anything.
+    heard: f64,
+    modalities: Vec<String>,
+    max_observation_age_s: f64,
+    paused_at: Option<f64>,
+    /// Length of the pauses that are over.
+    paused_s: f64,
+    /// Those an action may answer, oldest first.
+    observed: VecDeque<Observed>,
+    /// The last observation acted on.
+    acted_on: u64,
+}
+
+struct Observed {
+    id: u64,
+    at: f64,
+    /// Session time.
+    t: f64,
+}
+
+impl Session {
+    fn time(&self, now: f64) -> f64 {
+        self.paused_at.unwrap_or(now) - self.since - self.paused_s
+    }
+}
+
+impl Daemon {
+    /// Take over the arm and hold it.
+    pub fn start(
+        cfg: Config,
+        backend: Box<dyn Backend>,
+        sink: Arc<dyn Sink>,
+    ) -> Result<Arc<Self>, Error> {
+        let fk = cfg.fk()?;
+        let profile = cfg.safety.default.clone();
+        let limits = cfg.limits(&profile, 1.0 / cfg.control.rate_hz, &fk)?;
+        let channel = Arc::new(Channel::default());
+        let control = ControlLoop::new(
+            cfg.control_loop(&fk),
+            limits,
+            Arc::clone(&channel),
+            Arc::clone(&sink),
+        );
+        control.modes().request_brake();
+        control.start(backend)?;
+        let daemon = Arc::new(Self {
+            cfg,
+            fk,
+            control,
+            channel,
+            sink,
+            state: Mutex::new(State {
+                session: None,
+                last: None,
+                sessions: 0,
+                observations: 0,
+                setpoints: 0,
+                profile,
+                closing: false,
+            }),
+        });
+        // Braked only after the first measurement, so there is one by then.
+        if !daemon.wait(|| daemon.control.modes().mode() != ControlMode::Braking) {
+            let why = daemon.control.failure();
+            return Err(why.unwrap_or("the arm does not answer".into()).into());
+        }
+        let watched = Arc::downgrade(&daemon);
+        thread::Builder::new()
+            .name("watch".into())
+            .spawn(move || watch(&watched))?;
+        Ok(daemon)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Bring the arm to rest and end the control loop; `false` if it is stuck.
+    pub fn shutdown(&self) -> bool {
+        {
+            let mut st = self.state();
+            st.closing = true;
+            self.end(&mut st, "the daemon is shutting down");
+        }
+        self.settle();
+        self.control.stop(Duration::from_secs(5))
+    }
+
+    /// The state, with a session that has become void already ended.
+    fn state(&self) -> MutexGuard<'_, State> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = &st.session {
+            let silent = clock::monotonic() - session.heard;
+            if let (ControlMode::Estop, Some(latch)) = self.control.modes().snapshot() {
+                self.end(&mut st, &format!("e-stop: {}", latch.reason));
+            } else if silent > self.cfg.server.idle_timeout_s {
+                self.end(&mut st, &format!("the client was silent for {silent:.1}s"));
+            }
+        }
+        st
+    }
+
+    /// Brake, and end the session if there is one. An e-stop stays one.
+    fn end(&self, st: &mut State, reason: &str) {
+        self.channel.clear_setpoint();
+        self.control.modes().request_brake();
+        if let Some(s) = st.session.take() {
+            self.event("session_end", format!("{} ({}): {reason}", s.id, s.client));
+            st.last = Some(EndedSession {
+                id: s.id,
+                client: s.client,
+                reason: reason.into(),
+            });
+        }
+    }
+
+    fn event(&self, name: &'static str, detail: String) {
+        self.sink
+            .event(Event::now(name, self.control.ticks(), detail));
+    }
+
+    /// Wait until `done`, but not on a loop that has ended, nor for ever.
+    fn wait(&self, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + SETTLE;
+        while !done() {
+            if !self.control.running() || Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(POLL);
+        }
+        true
+    }
+
+    /// Wait for a coast-down to end and for the loop to have seen the mode.
+    fn settle(&self) {
+        self.wait(|| self.control.modes().mode() != ControlMode::Braking);
+        let ticks = self.control.ticks();
+        self.wait(|| self.control.ticks() >= ticks + 2);
+    }
+
+    fn discovery(&self) -> Discovery {
+        let (arm, safety) = (&self.cfg.arm, &self.cfg.safety);
+        let rate_hz = self.cfg.control.rate_hz;
+        let modality = |n, unit, frame, description| Modality {
+            dtype: Dtype::F64,
+            shape: vec![n],
+            unit,
+            frame,
+            rate_hz,
+            description,
+        };
+        let joints = modality(
+            JOINTS.len(),
+            "rad",
+            None,
+            "measured joint positions, in the order of arm.joints",
+        );
+        let tip = modality(3, "m", Some("arm"), "gripper tip, from the joints");
+        Discovery {
+            protocol: VERSION,
+            version: env!("CARGO_PKG_VERSION"),
+            arm: ArmInfo {
+                driver: arm.driver.as_str(),
+                joints: JOINTS.to_vec(),
+                lower: arm.lower.to_vec(),
+                upper: arm.upper.to_vec(),
+                home: arm.home.to_vec(),
+                control_rate_hz: rate_hz,
+            },
+            action_spaces: vec![ActionSpace::Joints],
+            default_profile: safety.default.clone(),
+            safety_profiles: (safety.profiles.iter())
+                .map(|(name, p)| (name.clone(), p.info()))
+                .collect(),
+            modalities: BTreeMap::from([(JOINT_POSITIONS.into(), joints), (TIP_ARM.into(), tip)]),
+        }
+    }
+
+    fn check_modalities(&self, wanted: &[String]) -> Result<(), Fault> {
+        let known = self.discovery().modalities;
+        match wanted.iter().find(|m| !known.contains_key(*m)) {
+            None => Ok(()),
+            Some(m) => {
+                let known: Vec<_> = known.into_keys().collect();
+                let message = format!("no modality {m:?}; there are {}", known.join(", "));
+                Err(Fault::new(Code::ModalityUnavailable, message))
+            }
+        }
+    }
+
+    fn profile(&self, name: &str) -> Result<&Profile, Fault> {
+        self.cfg.safety.profiles.get(name).ok_or_else(|| {
+            let known: Vec<_> = self.cfg.safety.profiles.keys().cloned().collect();
+            let message = format!("no safety profile {name:?}; there are {}", known.join(", "));
+            Fault::new(Code::UnknownProfile, message)
+        })
+    }
+
+    fn start_session(&self, r: SessionStart) -> Result<SessionStarted, Fault> {
+        let name = r.profile.as_ref().unwrap_or(&self.cfg.safety.default);
+        let profile = self.profile(name)?;
+        self.check_modalities(&r.modalities)?;
+        if r.action_space != ActionSpace::Joints {
+            let message = "this daemon takes only the action space joints";
+            return Err(Fault::new(Code::ActionSpaceUnavailable, message));
+        }
+        if r.recording.enabled {
+            let message = "this daemon cannot record";
+            return Err(Fault::new(Code::RecordingUnavailable, message));
+        }
+        let (rate, fastest) = (r.policy_rate_hz, self.cfg.control.rate_hz);
+        // Written so that NaN fails it.
+        if !(rate > 0.0 && rate <= fastest) {
+            let message = format!("policy_rate_hz must be in (0, {fastest}], not {rate}");
+            return Err(Fault::new(Code::BadRequest, message));
+        }
+        if 1.0 / rate >= profile.policy_timeout_s {
+            let timeout = profile.policy_timeout_s;
+            let message = format!("at {rate} Hz every action would miss the {timeout}s timeout");
+            return Err(Fault::new(Code::BadRequest, message));
+        }
+        let limits = (self.cfg.limits(name, 1.0 / rate, &self.fk))
+            .map_err(|e| Fault::new(Code::BadRequest, e.to_string()))?;
+
+        let mut st = self.state_at_rest()?;
+        if st.closing {
+            let message = "the daemon is shutting down";
+            return Err(Fault::new(Code::ShuttingDown, message));
+        }
+        if let Some(s) = &st.session {
+            let message = format!("{} holds session {}", s.client, s.id);
+            return Err(Fault::new(Code::Busy, message));
+        }
+        if let (ControlMode::Estop, Some(latch)) = self.control.modes().snapshot() {
+            let message = format!("e-stop {} is not released: {}", latch.id, latch.reason);
+            return Err(Fault::new(Code::Estopped, message));
+        }
+        let q = self.measured()?.q.clone();
+        if limits.safety().breached_at(&q) {
+            let by = limits.safety().outside_by(&q);
+            let message = format!("the tip is {by:.3} m outside the box of profile {name:?}");
+            return Err(Fault::new(Code::OutsideWorkspace, message));
+        }
+
+        self.channel.clear_setpoint();
+        (self.control.resume_with(limits))
+            .map_err(|e| Fault::new(Code::Estopped, e.to_string()))?;
+        let now = clock::monotonic();
+        st.profile.clone_from(name);
+        st.sessions += 1;
+        let id = st.sessions;
+        self.event("session_start", format!("{id} ({}): {name}", r.client));
+        st.session = Some(Session {
+            id,
+            client: r.client,
+            since: now,
+            heard: now,
+            modalities: r.modalities,
+            max_observation_age_s: profile.max_observation_age_s,
+            paused_at: None,
+            paused_s: 0.0,
+            observed: VecDeque::new(),
+            acted_on: 0,
+        });
+        Ok(SessionStarted {
+            session: id,
+            profile: name.clone(),
+            q,
+            home: self.cfg.arm.home.to_vec(),
+            recording: None,
+        })
+    }
+
+    /// The state, once no coast-down is running.
+    fn state_at_rest(&self) -> Result<MutexGuard<'_, State>, Fault> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            let st = self.state();
+            if let Some(e) = self.control.failure() {
+                return Err(control_failed(&e));
+            }
+            if self.control.modes().mode() != ControlMode::Braking {
+                return Ok(st);
+            }
+            drop(st);
+            if Instant::now() > deadline {
+                return Err(control_failed("it does not finish braking"));
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    fn measured(&self) -> Result<Arc<ControlState>, Fault> {
+        (self.channel.state()).ok_or_else(|| control_failed("it has measured nothing"))
+    }
+
+    fn sample(&self, modality: &str, state: &ControlState, now: f64) -> Option<Sample> {
+        let value = match modality {
+            JOINT_POSITIONS => Array::vector(&state.q),
+            TIP_ARM => {
+                let q = std::array::from_fn(|i| state.q[i]);
+                Array::vector(self.fk.tip(&q).as_slice())
+            }
+            _ => return None,
+        };
+        let age_s = (now - state.now).max(0.0) + state.q_age;
+        Some(Sample { age_s, value })
+    }
+
+    fn fault_names(&self) -> Vec<&'static str> {
+        let bits = self.channel.state().map_or(0, |s| s.faults);
+        let mut names: Vec<_> = [
+            (faults::STALE_Q, "STALE_Q"),
+            (faults::READ_STARVED, "READ_STARVED"),
+            (faults::BUS_ERROR, "BUS_ERROR"),
+            (faults::SLOW_DEFERRED, "SLOW_DEFERRED"),
+            (faults::OVER_TEMP, "OVER_TEMP"),
+            (faults::OVER_LOAD, "OVER_LOAD"),
+            (faults::UNDER_VOLT, "UNDER_VOLT"),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+        if self.control.timed_out() {
+            names.push("POLICY_TIMEOUT");
+        }
+        names
+    }
+
+    fn status(&self) -> Status {
+        let st = self.state();
+        let (mode, latch) = self.control.modes().snapshot();
+        let now = clock::monotonic();
+        Status {
+            mode: mode.as_str(),
+            paused: st.session.as_ref().is_some_and(|s| s.paused_at.is_some()),
+            faults: self.fault_names(),
+            ticks: self.control.ticks(),
+            profile: st.profile.clone(),
+            session: st.session.as_ref().map(|s| SessionInfo {
+                id: s.id,
+                client: s.client.clone(),
+                held_s: now - s.since,
+            }),
+            last_session: st.last.clone(),
+            estop: latch.map(|l| EstopInfo {
+                id: l.id,
+                reason: l.reason,
+                breach: l.payload.map(|b| BreachInfo {
+                    ee_pos: b.ee_pos,
+                    outside_by_m: b.outside_by_m,
+                }),
+            }),
+            failure: self.control.failure(),
+        }
+    }
+
+    fn pause(&self) -> Result<Status, Fault> {
+        {
+            let mut st = self.state();
+            let Some(session) = &mut st.session else {
+                return Err(no_session());
+            };
+            if session.paused_at.is_none() {
+                session.paused_at = Some(clock::monotonic());
+                self.channel.clear_setpoint();
+                self.control.modes().request_brake();
+            }
+        }
+        Ok(self.status())
+    }
+
+    fn resume(&self) -> Result<Status, Fault> {
+        {
+            let mut st = self.state_at_rest()?;
+            let Some(session) = &mut st.session else {
+                return Err(no_session());
+            };
+            let Some(at) = session.paused_at else {
+                return Err(Fault::new(Code::NotPaused, "the session is not paused"));
+            };
+            (self.control.modes().release())
+                .map_err(|e| Fault::new(Code::Estopped, e.to_string()))?;
+            session.paused_s += clock::monotonic() - at;
+            session.paused_at = None;
+            // The scene may have changed: nothing seen before counts.
+            session.observed.clear();
+        }
+        Ok(self.status())
+    }
+
+    fn estop(&self, r: Estop) -> Status {
+        let reason = r.reason.unwrap_or_else(|| "requested".into());
+        if self.control.modes().latch_estop(&reason, None) {
+            self.event("estop", reason);
+        }
+        self.status()
+    }
+
+    fn release(&self, id: u64) -> Result<Status, Fault> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            // Ends the session first, which the e-stop has made void.
+            let st = self.state();
+            if let Some(e) = self.control.failure() {
+                return Err(control_failed(&e));
+            }
+            let cleared = self.control.modes().clear_estop(id);
+            drop(st);
+            match cleared {
+                Ok(()) => break,
+                Err(ClearError::Pending) if Instant::now() < deadline => thread::sleep(POLL),
+                Err(ClearError::Pending) => return Err(control_failed("it does not respond")),
+                Err(e @ ClearError::NotLatched) => {
+                    return Err(Fault::new(Code::NotEstopped, e.to_string()));
+                }
+                Err(e @ ClearError::WrongId(_)) => {
+                    return Err(Fault::new(Code::WrongEstop, e.to_string()));
+                }
+            }
+        }
+        self.event("released", format!("e-stop {id}"));
+        // An arm that is still outside its box stops again at once.
+        self.settle();
+        Ok(self.status())
+    }
+}
+
+/// End void sessions even when nobody asks. Also ends with the daemon.
+fn watch(daemon: &Weak<Daemon>) {
+    while let Some(d) = daemon.upgrade() {
+        drop(d.state());
+        drop(d);
+        thread::sleep(WATCH);
+    }
+}
+
+fn no_session() -> Fault {
+    Fault::new(Code::NoSession, "there is no session")
+}
+
+fn control_failed(why: &str) -> Fault {
+    let message = format!("the control loop has failed: {why}; restart the daemon");
+    Fault::new(Code::ControlFailed, message)
+}
+
+fn invalid(message: impl Into<String>) -> Fault {
+    Fault::new(Code::InvalidAction, message)
+}
+
+/// One connection. Dropping it ends the session it holds.
+pub struct Client {
+    daemon: Arc<Daemon>,
+    /// The last session it started, running or not.
+    session: Option<u64>,
+}
+
+impl Client {
+    pub fn new(daemon: Arc<Daemon>) -> Self {
+        Self {
+            daemon,
+            session: None,
+        }
+    }
+
+    pub fn handle(&mut self, request: Request) -> Result<Reply, Fault> {
+        // Nothing comes before a stop, which ends the session anyway.
+        if !matches!(request, Request::Estop(_)) {
+            self.heard();
+        }
+        let d = &self.daemon;
+        let status = |s| Reply::Status(Box::new(s));
+        match request {
+            Request::Hello(h) if h.protocol != VERSION => {
+                let message = format!("this daemon speaks protocol {VERSION}, not {}", h.protocol);
+                Err(Fault::new(Code::ProtocolMismatch, message))
+            }
+            Request::Hello(_) => Ok(Reply::Hello(Box::new(d.discovery()))),
+            Request::SessionStart(r) => {
+                let started = d.start_session(r)?;
+                self.session = Some(started.session);
+                Ok(Reply::SessionStart(started))
+            }
+            Request::Observe(r) => self.observe(r).map(Reply::Observe),
+            Request::Act(r) => self.act(r).map(Reply::Act),
+            Request::Log(r) => self.log(&r).map(|()| Reply::Done {}),
+            Request::SessionEnd(r) => self.end_session(r.force).map(|()| Reply::Done {}),
+            Request::Pause => d.pause().map(status),
+            Request::Resume => d.resume().map(status),
+            Request::Estop(r) => Ok(status(d.estop(r))),
+            Request::Release(r) => d.release(r.estop).map(status),
+            Request::Status => Ok(status(d.status())),
+        }
+    }
+
+    fn heard(&self) {
+        let mut st = self.daemon.state();
+        if let Some(s) = self.holds(&mut st) {
+            s.heard = clock::monotonic();
+        }
+    }
+
+    /// The running session, if it is this client's.
+    fn holds<'a>(&self, st: &'a mut State) -> Option<&'a mut Session> {
+        (st.session.as_mut()).filter(|s| Some(s.id) == self.session)
+    }
+
+    /// Why `holds` is `None`.
+    fn holds_nothing(&self, st: &State) -> Fault {
+        match (self.session, &st.last, &st.session) {
+            (Some(mine), Some(last), _) if last.id == mine => {
+                Fault::new(Code::SessionEnded, last.reason.clone())
+            }
+            (Some(_), ..) => Fault::new(Code::SessionEnded, "it ended some time ago"),
+            (None, _, Some(s)) => {
+                Fault::new(Code::NotHolder, format!("{} holds the session", s.client))
+            }
+            (None, _, None) => no_session(),
+        }
+    }
+
+    fn observe(&self, r: Observe) -> Result<Observation, Fault> {
+        let d = &self.daemon;
+        if let Some(wanted) = &r.modalities {
+            d.check_modalities(wanted)?;
+        }
+        let mut st = d.state();
+        let state = d.measured()?;
+        let now = clock::monotonic();
+        let next = st.observations + 1;
+        let session = st.session.as_ref().map(|s| s.id);
+        let paused = st.session.as_ref().is_some_and(|s| s.paused_at.is_some());
+
+        let mut mine = None;
+        let mut wanted = r.modalities;
+        if let Some(s) = self.holds(&mut st) {
+            let t = s.time(now);
+            if s.observed.len() == OBSERVATIONS {
+                s.observed.pop_front();
+            }
+            s.observed.push_back(Observed {
+                id: next,
+                at: now,
+                t,
+            });
+            mine = Some(t);
+            wanted.get_or_insert_with(|| s.modalities.clone());
+        }
+        if mine.is_some() {
+            st.observations = next;
+        }
+        let mode = d.control.modes().mode();
+        drop(st);
+
+        let wanted = wanted.unwrap_or_else(|| d.discovery().modalities.into_keys().collect());
+        let (mut data, mut missing) = (BTreeMap::new(), Vec::new());
+        for m in wanted {
+            match d.sample(&m, &state, now) {
+                Some(sample) => drop(data.insert(m, sample)),
+                None => missing.push(m),
+            }
+        }
+        Ok(Observation {
+            obs: mine.map(|_| next),
+            t: mine,
+            session,
+            paused,
+            mode: mode.as_str(),
+            faults: d.fault_names(),
+            data,
+            missing,
+        })
+    }
+
+    fn act(&self, r: Act) -> Result<ActResult, Fault> {
+        let mut st = self.daemon.state();
+        let (issued, seq) = (st.observations, st.setpoints + 1);
+        let Some(session) = self.holds(&mut st) else {
+            return Err(self.holds_nothing(&st));
+        };
+        if r.pos.is_some() || r.quat.is_some() || r.jaw.is_some() {
+            return Err(invalid("in the action space joints an action has only q"));
+        }
+        let q = r.q.ok_or_else(|| invalid("an action needs q"))?;
+        if q.len() != JOINTS.len() {
+            let message = format!("q has {} joints, the arm {}", q.len(), JOINTS.len());
+            return Err(invalid(message));
+        }
+        if !q.iter().all(|x| x.is_finite()) {
+            return Err(invalid("q contains a non-finite value"));
+        }
+        if r.obs > issued {
+            return Err(invalid(format!("there is no observation {}", r.obs)));
+        }
+
+        let refused = |reason| ActResult {
+            accepted: false,
+            reason: Some(reason),
+            ik_error_m: None,
+        };
+        if session.paused_at.is_some() {
+            return Ok(refused(Refusal::Paused));
+        }
+        let now = clock::monotonic();
+        let answers = (session.observed.iter())
+            .find(|o| o.id == r.obs)
+            .filter(|o| o.id > session.acted_on && now - o.at <= session.max_observation_age_s);
+        let Some(&Observed { id, at, t }) = answers else {
+            return Ok(refused(Refusal::StaleObservation));
+        };
+        session.acted_on = id;
+        st.setpoints = seq;
+        self.daemon.channel.publish(Setpoint {
+            q,
+            seq,
+            t_obs: t,
+            t_created: at,
+        });
+        Ok(ActResult {
+            accepted: true,
+            reason: None,
+            ik_error_m: None,
+        })
+    }
+
+    /// Checked, but dropped until there are recordings.
+    fn log(&self, r: &Log) -> Result<(), Fault> {
+        let mut st = self.daemon.state();
+        if self.holds(&mut st).is_none() {
+            return Err(self.holds_nothing(&st));
+        }
+        if r.obs > st.observations {
+            let message = format!("there is no observation {}", r.obs);
+            return Err(Fault::new(Code::BadRequest, message));
+        }
+        match r.arrays.iter().find(|(_, a)| !a.is_consistent()) {
+            None => Ok(()),
+            Some((name, _)) => {
+                let message = format!("the data of array {name:?} does not fill its shape");
+                Err(Fault::new(Code::BadRequest, message))
+            }
+        }
+    }
+
+    fn end_session(&self, force: bool) -> Result<(), Fault> {
+        {
+            let mut st = self.daemon.state();
+            let mine = self.holds(&mut st).is_some();
+            if !mine && !(force && st.session.is_some()) {
+                return Err(self.holds_nothing(&st));
+            }
+            let reason = if mine {
+                "ended by its client"
+            } else {
+                "ended by an operator"
+            };
+            self.daemon.end(&mut st, reason);
+        }
+        self.daemon.settle();
+        Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let mut st = self.daemon.state();
+        if self.holds(&mut st).is_some() {
+            self.daemon.end(&mut st, "the connection was lost");
+        }
+    }
+}
