@@ -16,8 +16,14 @@ modalities `joints` and `tip/arm`, and drops what policies log.
 cargo run --manifest-path rust/Cargo.toml -- configs/daemon/fake.toml
 
 cd rust && cargo test && cargo clippy --all-targets -- -D warnings
-uv run pytest tests/daemon     # the Python client against a real chuckd
+uv run pytest tests/daemon -m "not e2e"   # the Python client against a real chuckd
+uv run pytest tests/daemon/e2e            # daemon and policies together, about 2 min
 ```
+
+An end-to-end test starts `chuckd` and one or more policies as processes of
+their own, and judges by what an onlooker saw the arm do
+(`tests/daemon/e2e/harness.py`). `CHUCKD=/path/to/chuckd` tests a binary built
+elsewhere.
 
 The client is `chuck_dreamer.daemon`, the messages are in
 `daemon/src/protocol.rs`.
