@@ -320,8 +320,11 @@ struct Controller<'a> {
     trajectory: Trajectory,
     /// `now` of the previous measurement.
     last_now: f64,
-    /// The last command written, which the next plan starts from.
+    /// The last command written, which the next plan and step start from.
+    /// `None` when nothing holds the arm there.
     q_cmd_last: Option<Vec<f64>>,
+    /// Whether the last command was slowed down.
+    slowed: bool,
     seq_last: Option<i64>,
     /// When the last setpoint was picked up; `None` until the first one after
     /// any change of mode.
@@ -340,6 +343,7 @@ impl<'a> Controller<'a> {
             shared,
             backend,
             q_cmd_last: None,
+            slowed: false,
             seq_last: None,
             setpoint_at: None,
         })
@@ -400,7 +404,7 @@ impl<'a> Controller<'a> {
             reference = self.trajectory.tick(dt, &limits.trajectory);
         }
         if let Some(reference) = reference {
-            self.command(&state, reference.q, &mut row)?;
+            self.command(&state, reference.q, mode, &mut row)?;
         }
 
         row.q_meas.clone_from(&state.q);
@@ -491,9 +495,10 @@ impl<'a> Controller<'a> {
         &mut self,
         state: &ControlState,
         q_ref: Vec<f64>,
+        mode: ControlMode,
         row: &mut ControlRow,
     ) -> Result<(), BackendError> {
-        let (q_cmd, limits) = self.limits.safety.limit(state, &q_ref)?;
+        let (mut q_cmd, limits) = self.limits.safety.limit(state, &q_ref)?;
         row.target = Some(q_ref);
         row.clamped = limits.clamped;
         row.stale = state.stale();
@@ -502,8 +507,24 @@ impl<'a> Controller<'a> {
             row.ws_breach_m = ws.breach_m;
             if ws.breached {
                 self.breach(ws, row);
+                // The arm may be moved by hand before the next command.
+                self.q_cmd_last = None;
                 return Ok(());
             }
+        }
+        // An e-stop freezes the arm where it is measured, however far a command
+        // that it has not caught up with is from there.
+        if mode != ControlMode::Estop {
+            let last = self.q_cmd_last.as_ref().unwrap_or(&state.q);
+            let dt = row.dt.min(self.limits.trajectory.dt_max);
+            let slowed = self.limits.safety.slowed(last, &q_cmd, dt);
+            row.slowed = slowed.is_some();
+            if row.slowed && !self.slowed {
+                let detail = "a command was too far from the last one".into();
+                self.shared.event("speed_limited", detail);
+            }
+            self.slowed = row.slowed;
+            q_cmd = slowed.unwrap_or(q_cmd);
         }
         let t0 = Instant::now();
         self.backend.write_positions(&q_cmd)?;
@@ -762,5 +783,28 @@ mod tests {
             .map(|w| (w[49].q_meas[0] - w[0].q_meas[0]) / (w[49].t_mono - w[0].t_mono))
             .fold(0.0, f64::max);
         assert!(fastest < 0.3, "{fastest}");
+    }
+
+    #[test]
+    fn a_command_keeps_to_the_speed_limit_whatever_was_planned() {
+        let (control, channel, log) = start(None);
+        control.modes().request_brake();
+        assert!(control.modes().wait_for(ControlMode::Braked, Some(SEC)));
+        // As if the planner got it wrong.
+        let slow = SafetyLimiter::new(vec![-2.0; 6], vec![2.0; 6], vec![0.5; 6], 0.1, None);
+        let fast = TrajectoryConfig::new(vec![3.0; 6], vec![30.0; 6], 0.1);
+        let limits = MotionLimits::new(fast, slow.unwrap(), 60.0).unwrap();
+        control.resume_with(limits).unwrap();
+        channel.publish(setpoint(1, vec![0.3; 6]));
+        wait_until(|| channel.state().unwrap().q[0] > 0.299);
+        assert!(control.stop(SEC));
+        assert_eq!(log.events("speed_limited").len(), 1);
+        let rows = &lock(&log.0).0;
+        for w in rows.windows(2) {
+            if let (Some(a), Some(b)) = (&w[0].q_cmd, &w[1].q_cmd) {
+                assert!((b[0] - a[0]).abs() <= 0.5 * 1.021 * w[1].dt + 1e-12);
+            }
+        }
+        assert!(rows.iter().any(|r| r.slowed));
     }
 }

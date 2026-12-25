@@ -114,7 +114,37 @@ impl<M: TipModel> SafetyLimiter<M> {
         };
         Ok((q, Limits { clamped, workspace }))
     }
+
+    /// `q_cmd`, or as much of the way to it from `q_last` as `dt` seconds at
+    /// the velocity limits allow; `None` if it is not further than that.
+    ///
+    /// The planner keeps to the limits by itself. This also holds for what the
+    /// clamps above do to its reference, and for its mistakes. The step is
+    /// scaled as a whole, so that the arm stays on the line between the two; if
+    /// that line leads out of the envelope, it stays where it was.
+    pub fn slowed(&self, q_last: &[f64], q_cmd: &[f64], dt: f64) -> Option<Vec<f64>> {
+        let reach = dt.max(0.0) * SPEED_MARGIN;
+        let scale = (q_cmd.iter().zip(q_last))
+            .zip(&self.v_max)
+            .map(|((c, l), v)| v * reach / (c - l).abs())
+            .fold(1.0, f64::min);
+        if scale >= 1.0 {
+            return None;
+        }
+        let step = |(c, l): (&f64, &f64)| l + scale * (c - l);
+        let q: Vec<f64> = q_cmd.iter().zip(q_last).map(step).collect();
+        let allowed = self.outside_by(q_last).max(self.outside_by(q_cmd));
+        Some(if self.outside_by(&q) > allowed {
+            q_last.to_vec()
+        } else {
+            q
+        })
+    }
 }
+
+/// The planner checks its limits at samples, and may be this much over them in
+/// between. Slowing it down for that would only make for a rougher motion.
+const SPEED_MARGIN: f64 = 1.02;
 
 #[cfg(test)]
 mod tests {
@@ -163,6 +193,20 @@ mod tests {
         // Whether a servo is hot says nothing about whether q can be trusted.
         let (q, _) = limit(&state(0.0, faults::OVER_TEMP), 1.0);
         assert_eq!(q, [1.0; 6]);
+    }
+
+    #[test]
+    fn a_jump_is_slowed_to_the_velocity_limit_and_keeps_its_direction() {
+        let l = limiter();
+        let last = [0.0; 6];
+        let step = 1.5 * 0.02 * SPEED_MARGIN;
+        let mut to = [0.0; 6];
+        (to[0], to[1]) = (1.0, -0.5);
+        let q = l.slowed(&last, &to, 0.02).unwrap();
+        assert!((q[0] - step).abs() < 1e-12 && (q[1] + step / 2.0).abs() < 1e-12);
+        assert_eq!(l.slowed(&last, &[0.03; 6], 0.02), None);
+        assert_eq!(l.slowed(&last, &last, 0.0), None);
+        assert_eq!(l.slowed(&last, &to, 0.0).unwrap(), last);
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct ControlRow {
     pub tick: i64,
     pub mode: &'static str,
     pub clamped: bool,
+    /// Whether the command was held back to keep to the velocity limits.
+    pub slowed: bool,
     pub stale: bool,
     pub dt: f64,
     pub q_meas: Vec<f64>,
