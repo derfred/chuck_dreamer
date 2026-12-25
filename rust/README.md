@@ -53,7 +53,7 @@ with, for `main.py drive`.
 ## Running a policy
 
 ```bash
-uv run python main.py drive --policy sine --duration 10
+uv run python main.py drive --policy sine_sweep --duration 10
 uv run python main.py -c bench_box_walls.yaml drive --safety careful
 uv run python main.py drive --policy my.module:MyPolicy --camera front -o runtime.policy.params.gain=2
 ```
