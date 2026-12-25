@@ -116,6 +116,24 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
   `lost_after_s` the control loop fails: there is no reconnecting, since servos
   that were without power have lost their torque and settings.
 
+## In MuJoCo
+
+```bash
+uv run python main.py simulate                 # --viewer for a window, -o seed=7 for another scene
+cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/mujoco.toml
+uv run python main.py drive --policy figure_eight
+```
+
+The simulation is a serial port with six servos and a camera. The daemon drives it
+with the same code as the real arm, and policies cannot tell the difference. The
+arm has weight: it sags a little, falls when it goes limp, and pushes objects.
+Everything stands still until the daemon first gives the servos torque.
+
+Joint angles are those of the real arm and its URDF. The training scenes have the
+model's own: lift and elbow a quarter turn off, pan the other way round. So a
+policy trained on their `joints` does not fit here, nor on the real arm. Table
+coordinates are the scene's world coordinates.
+
 ## The leader arm
 
 A table `[leader]` with `port` and `calibration` (lerobot's file of the leader)
