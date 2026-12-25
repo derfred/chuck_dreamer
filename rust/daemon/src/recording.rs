@@ -16,7 +16,7 @@ use chuck_rt_core::telemetry::{ControlRow, Event, Queue, Sink};
 use rerun::external::re_types_core::AsComponents;
 use rerun::{
     EncodedImage, Image, Points3D, RecordingStream, RecordingStreamBuilder, Scalars, Tensor,
-    TensorData, TextDocument, TextLog,
+    TensorData, TextDocument, TextLog, TimeCell,
 };
 
 use crate::camera::Frame;
@@ -280,7 +280,10 @@ impl Writer {
     /// What is logged next happened at `t_mono`.
     fn at(&self, t_mono: f64) {
         self.stream.reset_time();
-        self.stream.set_duration_secs("time", t_mono - self.t0);
+        // In nanoseconds, since `set_duration_secs` drops negative times: what a
+        // session sees first may be from just before it.
+        let nanos = ((t_mono - self.t0) * 1e9).round() as i64;
+        (self.stream).set_time("time", TimeCell::from_duration_nanos(nanos));
     }
 
     fn log(&self, path: &str, what: &impl AsComponents) -> Written {
