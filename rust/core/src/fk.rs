@@ -23,6 +23,11 @@ pub const TIP_LINK: &str = "gripper_frame_link";
 
 pub type JointVec = [f64; N_POSITIONING];
 
+/// The positioning joints of `q`, zero-padded if the arm reports fewer.
+pub fn positioning(q: &[f64]) -> JointVec {
+    std::array::from_fn(|i| q.get(i).copied().unwrap_or(0.0))
+}
+
 /// What the workspace limiter needs of an arm model.
 pub trait TipModel {
     /// Tip position, arm frame, metres.

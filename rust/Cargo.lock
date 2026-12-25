@@ -689,6 +689,7 @@ version = "0.1.0"
 dependencies = [
  "chuck-rt-core",
  "jiff",
+ "nalgebra",
  "rerun",
  "rmp-serde",
  "rmpv",

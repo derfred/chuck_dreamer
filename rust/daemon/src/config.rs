@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use chuck_rt_core::control::{LoopConfig, MotionLimits};
 use chuck_rt_core::feetech::{FeetechConfig, N_SERVOS};
-use chuck_rt_core::fk::ArmFk;
+use chuck_rt_core::fk::{ArmFk, TipModel, positioning};
 use chuck_rt_core::safety::SafetyLimiter;
 use chuck_rt_core::serial::{Calibration, Gains, ServoCalibration};
 use chuck_rt_core::trajectory::TrajectoryConfig;
-use chuck_rt_core::workspace::{ConvexPiece, LimiterConfig, WorkspaceLimiter};
+use chuck_rt_core::workspace::{ConvexPiece, Face, LimiterConfig, WorkspaceLimiter};
+use nalgebra::Vector3;
 use serde::Deserialize;
 
 use crate::camera::DECODABLE;
@@ -363,6 +364,54 @@ pub struct WorkspaceBox {
     /// It may be measured this far outside before the arm e-stops.
     #[serde(default = "breach_tolerance_m")]
     pub breach_tolerance_m: f64,
+    /// For a rest pose outside the box: a corridor from the box to a cube of
+    /// this half-width around the tip there. The tip may be in it as well.
+    pub funnel_m: Option<f64>,
+    /// The face it starts from; by default the one the rest pose is furthest
+    /// beyond, but not the floor if there is a choice.
+    pub funnel_face: Option<String>,
+}
+
+impl WorkspaceBox {
+    /// Where the corridor leaves the box, if there is one.
+    fn face(&self, home: &Vector3<f64>) -> Result<Option<Face>, Error> {
+        let Some(named) = &self.funnel_face else {
+            return Ok(Face::towards(self.lower, self.upper, home));
+        };
+        if self.funnel_m.is_none() {
+            return Err("funnel_face does nothing without funnel_m".into());
+        }
+        let face = Face::named(named).ok_or(format!(
+            "no face {named:?}; there are x-, x+, y-, y+, z-, z+"
+        ))?;
+        // A rest pose inside needs no corridor, whatever its face would be.
+        Ok(Face::towards(self.lower, self.upper, home).map(|_| face))
+    }
+
+    /// `home`: the tip at the rest pose, which has to be inside.
+    fn pieces(&self, home: &Vector3<f64>) -> Result<Vec<ConvexPiece>, Error> {
+        let only_box = ConvexPiece::from_box(self.lower, self.upper)?;
+        if let Some(radius) = self.funnel_m {
+            positive("funnel_m", radius)?;
+        }
+        let Some(face) = self.face(home)? else {
+            return Ok(vec![only_box]);
+        };
+        let Some(radius) = self.funnel_m else {
+            return Err(format!(
+                "at arm.home the tip is at [{:.3}, {:.3}, {:.3}], beyond the face {} of the box. \
+                 Make the box larger, or set funnel_m for a corridor to it",
+                home.x,
+                home.y,
+                home.z,
+                face.name()
+            )
+            .into());
+        };
+        Ok(ConvexPiece::box_with_corridor(
+            self.lower, self.upper, face, home, radius,
+        )?)
+    }
 }
 
 fn margin_m() -> f64 {
@@ -562,7 +611,7 @@ impl Config {
             Workspace::Unbounded(Unbounded::None) => None,
             Workspace::Box(b) => Some(WorkspaceLimiter::new(
                 fk.clone(),
-                vec![ConvexPiece::from_box(b.lower, b.upper)?],
+                b.pieces(&fk.tip(&positioning(&self.arm.home)))?,
                 LimiterConfig {
                     margin_m: b.margin_m,
                     inset_m: b.inset_m,
@@ -594,6 +643,7 @@ impl Profile {
                 Workspace::Box(b) => Some(BoxInfo {
                     lower: b.lower,
                     upper: b.upper,
+                    funnel_m: b.funnel_m,
                 }),
             },
         }
@@ -640,6 +690,33 @@ mod tests {
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = nan").contains("careful"));
         assert!(error("home  = [0.0", "home  = [9.0").contains("shoulder_pan"));
         assert!(error("\"fake\"", "\"feetech\"").contains("arm.feetech"));
+    }
+
+    #[test]
+    fn a_rest_pose_outside_the_box_needs_a_funnel() {
+        let folded = EXAMPLE.replace(
+            "home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]",
+            "home  = [0.0, -1.57, 1.57, 1.2, 0.0, 0.0]",
+        );
+        let with = |more: &str| {
+            let upper = "upper = [0.45, 0.20, 0.30]";
+            parse(&folded.replace(upper, &format!("{upper}\n{more}")))
+        };
+        let e = with("").unwrap_err().to_string();
+        assert!(e.contains("careful") && e.contains("face x-"), "{e}");
+        assert!(with("funnel_m = 0.03").is_ok());
+        for (more, about) in [
+            ("funnel_m = 0.0", "positive"),
+            ("funnel_face = \"x-\"", "without funnel_m"),
+            ("funnel_m = 0.03\nfunnel_face = \"up\"", "\"up\""),
+            ("funnel_m = 0.03\nfunnel_face = \"y+\"", "not beyond"),
+        ] {
+            let e = with(more).unwrap_err().to_string();
+            assert!(e.contains(about), "{e}");
+        }
+        // Where it is not needed it does nothing.
+        let upper = "upper = [0.45, 0.20, 0.30]";
+        assert!(parse(&EXAMPLE.replace(upper, &format!("{upper}\nfunnel_m = 0.03"))).is_ok());
     }
 
     #[test]

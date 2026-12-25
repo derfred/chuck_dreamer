@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::all_finite;
 use crate::channel::{Channel, lock};
 use crate::clock;
-use crate::fk::{ArmFk, N_POSITIONING, TipModel};
+use crate::fk::{ArmFk, TipModel, positioning};
 use crate::mode::{ControlMode, ModeMachine, NotBraked};
 use crate::safety::SafetyLimiter;
 use crate::state::{ControlState, faults};
@@ -592,8 +592,7 @@ fn check_state(state: &ControlState, n_joints: usize) -> Result<(), BackendError
 }
 
 fn tip(fk: &ArmFk, q: &[f64]) -> [f64; 3] {
-    let q: [f64; N_POSITIONING] = std::array::from_fn(|i| q.get(i).copied().unwrap_or(0.0));
-    fk.tip(&q).into()
+    fk.tip(&positioning(q)).into()
 }
 
 #[cfg(test)]

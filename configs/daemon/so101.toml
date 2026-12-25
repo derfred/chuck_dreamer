@@ -61,6 +61,10 @@ max_observation_age_s = 0.5   # refuse actions computed from an older observatio
 [safety.profiles.careful.workspace]
 lower = [0.15, -0.20, 0.02]
 upper = [0.45, 0.20, 0.30]
+# For a rest pose outside the box, such as a folded one: a corridor from the box
+# to a cube of this half-width around the tip there.
+# funnel_m = 0.03
+# funnel_face = "x-"      # of the box; by default the one that pose is furthest beyond
 
 [safety.profiles.unboxed]
 max_velocity = 1.5

@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
+import subprocess
+
 import numpy as np
 import pytest
+from scipy.spatial import ConvexHull
+
+from chuck_dreamer.common.fk import FK
+
+from ..chuckd import ROOT, Chuckd
 
 BREACH_TOLERANCE = 0.003    # m, the daemon's default
 
@@ -78,3 +86,53 @@ def test_an_arm_found_outside_its_box_does_not_move(make_rig):
   rig.assert_never_moved(out)
   # Released for a tick, perhaps, but never free to move.
   assert rig.watch.trace().modes <= {"estop", "braked"}
+
+
+# -- a rest pose outside the box --------------------------------------------------------
+
+FOLDED = [0.0, -2.8, 0.5, 1.5, 0.0, 0.3]    # the tip is 0.1 m behind the box
+FUNNEL = 0.04
+
+
+def folded(**workspace):
+  return {"arm": {"home": FOLDED}, "safety": {"profiles": {"careful": {"workspace": workspace}}}}
+
+
+def outside_funnel(rig, tips):
+  """How far each tip is outside both the box and the corridor to the rest pose, m."""
+  box     = rig.profiles["careful"]["workspace"]
+  home    = FK(ROOT / "assets/urdf/SO101/so101_new_calib.urdf")(FOLDED[:5])
+  face    = [(box["lower"][0], y, z) for y in (box["lower"][1], box["upper"][1])
+             for z in (box["lower"][2], box["upper"][2])]
+  cube    = home + FUNNEL * np.array(list(itertools.product((-1, 1), repeat=3)))
+  walls   = ConvexHull(np.vstack([face, cube])).equations
+  funnel  = (tips @ walls[:, :3].T + walls[:, 3]).max(axis=1)
+  return np.minimum(rig.outside(tips), np.maximum(funnel, 0.0))
+
+
+def test_an_arm_that_rests_outside_its_box_gets_in_and_back(make_rig):
+  rig    = make_rig(at=FOLDED, **folded(funnel_m=FUNNEL))
+  inside = [0.0, -1.57, 1.57, 0.0, 0.0, 0.3]
+  assert rig.policy("reach", goals=[inside, FOLDED]).wait() == 0
+  tips = rig.watch.trace().tips()
+  assert rig.outside(tips).max() > 0.08 and (rig.outside(tips) == 0).any()
+  assert outside_funnel(rig, tips).max() <= BREACH_TOLERANCE
+
+
+@pytest.mark.parametrize("offsets", [dict(elbow=-0.6, wrist=-1.5), dict(lift=-0.4), dict(wrist=-3.0)],
+                         ids=["up", "back", "over"])
+def test_the_corridor_to_the_rest_pose_has_walls(make_rig, offsets):
+  rig = make_rig(at=FOLDED, **folded(funnel_m=FUNNEL))
+  assert rig.policy("lean", goal=rig.pose(**offsets), for_s=2.5).wait() == 0
+  trace = rig.watch.trace()
+  assert outside_funnel(rig, trace.tips()).max() <= BREACH_TOLERANCE
+  assert "estop" not in trace.modes
+  assert np.abs(trace.q[-1] - rig.home).max() > 0.02
+  assert rig.policy("reach", goals=[rig.home]).wait() == 0
+
+
+def test_a_rest_pose_outside_the_box_is_refused_without_a_funnel(binary, tmp_path):
+  chuckd = Chuckd(binary, tmp_path, folded())
+  run    = subprocess.run([str(binary), str(chuckd.file)], capture_output=True, text=True, timeout=10)
+  assert run.returncode == 1
+  assert "careful" in run.stderr and "funnel_m" in run.stderr, run.stderr

@@ -111,6 +111,9 @@ is told to end.
 - Every action names the observation it was computed from. If that is too old,
   or from before a pause, the action is refused.
 
+- The tip at `arm.home` has to be inside the box, or the daemon does not start.
+  For a rest pose elsewhere, `funnel_m` adds a corridor between the two.
+
 | Event | Arm | Session |
 |---|---|---|
 | No action for `policy_timeout_s`, counted from the first | brakes, holds | goes on with the next action |

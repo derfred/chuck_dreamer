@@ -1,13 +1,14 @@
 //! Cartesian workspace envelope: scales joint commands so the tip decelerates
 //! to a stop short of the wall, and reports when it is measured outside.
 //!
-//! The envelope is a union of convex pieces.
+//! The envelope is a union of convex pieces: a box, and maybe a corridor from
+//! one of its faces to a rest pose outside it.
 
 use nalgebra::{DVector, Matrix3x5, Vector3};
 use thiserror::Error;
 
 use crate::all_finite;
-use crate::fk::{JointVec, N_POSITIONING, TipModel};
+use crate::fk::{N_POSITIONING, TipModel, positioning};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum WorkspaceError {
@@ -40,6 +41,64 @@ impl Wall {
     }
 }
 
+/// One side of an axis-aligned box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Face {
+    axis: usize,
+    upper: bool,
+}
+
+/// By name, the floor last.
+const FACES: [(&str, Face); 6] = {
+    const fn face(axis: usize, upper: bool) -> Face {
+        Face { axis, upper }
+    }
+    [
+        ("x-", face(0, false)),
+        ("x+", face(0, true)),
+        ("y-", face(1, false)),
+        ("y+", face(1, true)),
+        ("z+", face(2, true)),
+        ("z-", face(2, false)),
+    ]
+};
+
+impl Face {
+    pub fn named(name: &str) -> Option<Self> {
+        FACES.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+    }
+
+    pub fn name(self) -> &'static str {
+        let named = FACES.iter().find(|(_, f)| *f == self);
+        named.map_or("", |(n, _)| n)
+    }
+
+    /// The face of the box that `p` is furthest beyond; the floor only if
+    /// there is no other. `None` when `p` is inside.
+    pub fn towards(lower: [f64; 3], upper: [f64; 3], p: &Vector3<f64>) -> Option<Self> {
+        let beyond = |f: &Face| f.wall(lower, upper).beyond(p);
+        let floor = FACES[5].1;
+        (FACES[..5].iter().map(|(_, f)| *f))
+            .filter(|f| beyond(f) > 0.0)
+            .max_by(|a, b| beyond(a).total_cmp(&beyond(b)))
+            .or((beyond(&floor) > 0.0).then_some(floor))
+    }
+
+    fn wall(self, lower: [f64; 3], upper: [f64; 3]) -> Wall {
+        let n = Vector3::ith(self.axis, 1.0);
+        let (normal, offset) = if self.upper {
+            (n, upper[self.axis])
+        } else {
+            (-n, -lower[self.axis])
+        };
+        Wall {
+            normal,
+            offset,
+            open: false,
+        }
+    }
+}
+
 /// One convex part of the envelope; never empty.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvexPiece {
@@ -67,19 +126,63 @@ impl ConvexPiece {
         if !lower.iter().zip(&upper).all(|(l, u)| l < u) {
             return Err(WorkspaceError::Config("the box has no volume"));
         }
-        let wall = |normal, offset| Wall {
-            normal,
-            offset,
-            open: false,
-        };
-        Self::new(
-            (0..3)
-                .flat_map(|axis| {
-                    let n = Vector3::ith(axis, 1.0);
-                    [wall(-n, -lower[axis]), wall(n, upper[axis])]
+        Self::new(FACES.map(|(_, f)| f.wall(lower, upper)).to_vec())
+    }
+
+    /// A box, and a corridor from one of its faces to a cube around the tip's
+    /// rest position, which lies beyond that face.
+    ///
+    /// The corridor is the convex hull of the face and the cube, cut at the
+    /// face, so it adds only space outside the box. The tip passes the face at
+    /// speed. The cube of half-width `radius_m` leaves room for the difference
+    /// between the measured and the configured rest pose, and for the arc of a
+    /// move that is straight in the joints.
+    pub fn box_with_corridor(
+        lower: [f64; 3],
+        upper: [f64; 3],
+        face: Face,
+        home: &Vector3<f64>,
+        radius_m: f64,
+    ) -> Result<Vec<Self>, WorkspaceError> {
+        let err = |msg| Err(WorkspaceError::Config(msg));
+        let mut inside = Self::from_box(lower, upper)?;
+        if !(radius_m.is_finite() && radius_m > 0.0) {
+            return err("the corridor needs a positive radius");
+        }
+        let entry = face.wall(lower, upper);
+        if home.iter().any(|x| x.is_nan()) || entry.beyond(home) <= 0.0 {
+            return err("the rest position is not beyond the corridor's face");
+        }
+        for w in &mut inside.walls {
+            w.open = w.normal == entry.normal;
+        }
+        let corners = |lower: [f64; 3], upper: [f64; 3]| {
+            (0..8).map(move |i| {
+                Vector3::from_fn(|axis, _| {
+                    if i >> axis & 1 == 1 {
+                        upper[axis]
+                    } else {
+                        lower[axis]
+                    }
                 })
-                .collect(),
-        )
+            })
+        };
+        let of_face = corners(lower, upper).filter(|p| entry.beyond(p).abs() < COPLANAR_M);
+        let cube = corners(
+            std::array::from_fn(|i| home[i] - radius_m),
+            std::array::from_fn(|i| home[i] + radius_m),
+        );
+        let points: Vec<_> = of_face.chain(cube).collect();
+        let cut = Wall {
+            normal: -entry.normal,
+            offset: -entry.offset,
+            open: true,
+        };
+        let mut walls: Vec<_> = (hull(&points).into_iter())
+            .filter(|w| !same_plane(w, &cut))
+            .collect();
+        walls.push(cut);
+        Ok(vec![inside, Self::new(walls)?])
     }
 
     /// The wall `p` is furthest beyond once closed walls are inset, and by how
@@ -99,6 +202,41 @@ impl ConvexPiece {
     fn outside_by(&self, p: &Vector3<f64>) -> f64 {
         self.worst(p, 0.0).0.max(0.0)
     }
+}
+
+/// Points closer than this to a plane are on it.
+const COPLANAR_M: f64 = 1e-9;
+
+fn same_plane(a: &Wall, b: &Wall) -> bool {
+    (a.normal - b.normal).norm() < 1e-6 && (a.offset - b.offset).abs() < 1e-6
+}
+
+/// The walls of the convex hull of a few points, by trying every plane through
+/// three of them.
+fn hull(points: &[Vector3<f64>]) -> Vec<Wall> {
+    let mut walls: Vec<Wall> = Vec::new();
+    for (i, a) in points.iter().enumerate() {
+        for (j, b) in points.iter().enumerate().skip(i + 1) {
+            for c in &points[j + 1..] {
+                let Some(normal) = (b - a).cross(&(c - a)).try_normalize(1e-12) else {
+                    continue;
+                };
+                for normal in [normal, -normal] {
+                    let wall = Wall {
+                        normal,
+                        offset: normal.dot(a),
+                        open: false,
+                    };
+                    if points.iter().all(|p| wall.beyond(p) < COPLANAR_M)
+                        && !walls.iter().any(|w| same_plane(w, &wall))
+                    {
+                        walls.push(wall);
+                    }
+                }
+            }
+        }
+    }
+    walls
 }
 
 /// What the limiter did to one tick's command.
@@ -309,11 +447,6 @@ fn min(values: impl Iterator<Item = f64>) -> f64 {
     values.fold(f64::INFINITY, f64::min)
 }
 
-/// The positioning joints of `q`, zero-padded if the arm reports fewer.
-fn positioning(q: &[f64]) -> JointVec {
-    std::array::from_fn(|i| q.get(i).copied().unwrap_or(0.0))
-}
-
 fn advance(q: &[f64], step: &[f64], scale: f64) -> Vec<f64> {
     q.iter().zip(step).map(|(q, d)| q + scale * d).collect()
 }
@@ -332,6 +465,7 @@ fn least_norm_step(j: &Matrix3x5<f64>, dp: &Vector3<f64>) -> Option<DVector<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fk::JointVec;
 
     /// The tip is the first three joints, so the Jacobian is the identity.
     struct Planar;
@@ -367,6 +501,55 @@ mod tests {
     fn a_box_needs_volume_and_real_corners() {
         assert!(ConvexPiece::from_box([0.0; 3], [1.0, 0.0, 1.0]).is_err());
         assert!(ConvexPiece::from_box([f64::NAN, 0.0, 0.0], [1.0; 3]).is_err());
+    }
+
+    /// A rest position left of the unit box and above its middle.
+    fn with_corridor() -> WorkspaceLimiter<Planar> {
+        let home = Vector3::new(-0.5, 0.5, 0.8);
+        let face = Face::towards([0.0; 3], [1.0; 3], &home).unwrap();
+        assert_eq!(face.name(), "x-");
+        let pieces = ConvexPiece::box_with_corridor([0.0; 3], [1.0; 3], face, &home, 0.05).unwrap();
+        WorkspaceLimiter::new(Planar, pieces, limiter().cfg).unwrap()
+    }
+
+    #[test]
+    fn the_corridor_joins_the_rest_position_and_adds_nothing_to_the_box() {
+        let l = with_corridor();
+        let outside = |x, y, z| l.outside_by(&Vector3::new(x, y, z));
+        assert_eq!(outside(-0.5, 0.5, 0.8), 0.0);
+        assert_eq!(outside(-0.55, 0.45, 0.85), 0.0);
+        assert!((outside(-0.56, 0.5, 0.8) - 0.01).abs() < 1e-9);
+        // Halfway it is half as wide as the face, and a little more.
+        assert_eq!(outside(-0.25, 0.27, 0.5), 0.0);
+        assert!(outside(-0.25, 0.2, 0.5) > 0.0);
+        // Next to the face, and beyond the other ones.
+        assert!(outside(-0.01, 1.01, 0.5) > 0.0);
+        assert!((outside(0.5, 0.5, 1.02) - 0.02).abs() < 1e-9);
+        assert!((outside(1.03, 0.5, 0.5) - 0.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_tip_passes_the_face_at_speed_and_nothing_else() {
+        let l = with_corridor();
+        let at = |x, y| [x, y, 0.7, 0.0, 0.0, 0.0];
+        let scale = |from: [f64; 6], to: [f64; 6]| l.limit(&from, &to).unwrap().1.scale;
+        assert_eq!(scale(at(0.01, 0.5), at(-0.01, 0.5)), 1.0);
+        assert_eq!(scale(at(-0.01, 0.5), at(0.01, 0.5)), 1.0);
+        assert!(scale(at(-0.2, 0.8), at(-0.2, 0.85)) < 0.1);
+        assert!(scale(at(0.99, 0.5), at(1.01, 0.5)) < 0.1);
+    }
+
+    #[test]
+    fn a_corridor_goes_out_by_the_floor_only_if_it_must() {
+        let face =
+            |x, z| Face::towards([0.0; 3], [1.0; 3], &Vector3::new(x, 0.5, z)).map(Face::name);
+        assert_eq!(face(0.5, 0.5), None);
+        assert_eq!(face(-0.1, -0.4), Some("x-"));
+        assert_eq!(face(0.5, -0.4), Some("z-"));
+        assert_eq!(face(1.2, 1.3), Some("z+"));
+        let up = Face::named("z+").unwrap();
+        let home = Vector3::new(-0.1, 0.5, 0.5);
+        assert!(ConvexPiece::box_with_corridor([0.0; 3], [1.0; 3], up, &home, 0.05).is_err());
     }
 
     #[test]
