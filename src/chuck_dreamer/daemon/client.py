@@ -150,6 +150,18 @@ class Daemon:
     """Have a limp arm hold the pose it is in."""
     return self.request("hold")
 
+  def reload(self) -> list[str]:
+    """Have the daemon read its config file again, and say what has changed.
+
+    It takes over safety profiles, timeouts and the recording directory. If
+    anything else has changed, or the file has a mistake, it takes over nothing
+    and this raises. The arm must not be moving: a policy has to be paused, and
+    goes on with the new limits.
+    """
+    changed   = self.request("reload")["changed"]
+    self.info = self.request("hello", protocol=protocol.VERSION)
+    return list(changed)
+
   def end_session(self, *, force: bool = False) -> None:
     """End the session; ``force``, also one that another connection holds."""
     self.request("session.end", force=force)

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use chuckd::config::{Config, Error};
 use chuckd::log::Log;
-use chuckd::recording::Recorder;
+use chuckd::recording::{CONFIG, Recorder};
 use chuckd::session::Daemon;
 use chuckd::{arm, camera, http, leader, server};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -42,7 +42,7 @@ fn run(config: &Path) -> Result<(), Error> {
     let leader = leader::open(&cfg)?;
     let backend = arm::open(&cfg.arm)?;
     let about = BTreeMap::from([
-        ("daemon_config".into(), std::fs::read_to_string(config)?),
+        (CONFIG.into(), cfg.text.clone()),
         ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
     ]);
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);

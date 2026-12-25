@@ -7,13 +7,13 @@
 //! one that should be over.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chuck_rt_core::channel::{Channel, Setpoint};
 use chuck_rt_core::clock;
-use chuck_rt_core::control::{Backend, ControlLoop};
+use chuck_rt_core::control::{Backend, ControlLoop, MotionLimits};
 use chuck_rt_core::fk::{ArmFk, positioning};
 use chuck_rt_core::ik::{Ik, Solution, TipTarget};
 use chuck_rt_core::mode::{ClearError, ControlMode, LimpError};
@@ -46,7 +46,8 @@ const TIP_TABLE: [&str; 2] = ["tip/table", "tip_quat/table"];
 const JOINT_POSITIONS: &str = "joints";
 
 pub struct Daemon {
-    cfg: Config,
+    /// Replaced as a whole by `reload`, while `state` is locked.
+    cfg: RwLock<Arc<Config>>,
     fk: ArmFk,
     ik: Ik,
     /// From arm to table coordinates.
@@ -74,6 +75,7 @@ struct State {
 struct Session {
     id: u64,
     client: String,
+    rate_hz: f64,
     since: f64,
     /// When its client last sent anything.
     heard: f64,
@@ -133,7 +135,7 @@ impl Daemon {
         control.modes().request_brake();
         control.start(backend)?;
         let daemon = Arc::new(Self {
-            cfg,
+            cfg: RwLock::new(Arc::new(cfg)),
             fk,
             ik,
             table,
@@ -164,8 +166,8 @@ impl Daemon {
         Ok(daemon)
     }
 
-    pub fn config(&self) -> &Config {
-        &self.cfg
+    fn cfg(&self) -> Arc<Config> {
+        Arc::clone(&self.cfg.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Bring the arm to rest and end the control loop; `false` if it is stuck.
@@ -188,7 +190,7 @@ impl Daemon {
             let silent = clock::monotonic() - session.heard;
             if let (ControlMode::Estop, Some(latch)) = self.control.modes().snapshot() {
                 self.end(&mut st, &format!("e-stop: {}", latch.reason));
-            } else if silent > self.cfg.server.idle_timeout_s {
+            } else if silent > self.cfg().server.idle_timeout_s {
                 self.end(&mut st, &format!("the client was silent for {silent:.1}s"));
             }
         }
@@ -235,8 +237,9 @@ impl Daemon {
     }
 
     fn discovery(&self) -> Discovery {
-        let (arm, safety) = (&self.cfg.arm, &self.cfg.safety);
-        let rate_hz = self.cfg.control.rate_hz;
+        let cfg = self.cfg();
+        let (arm, safety) = (&cfg.arm, &cfg.safety);
+        let rate_hz = cfg.control.rate_hz;
         let modality = |n, unit, frame, description: &str| Modality {
             dtype: Dtype::F64,
             shape: vec![n],
@@ -323,38 +326,62 @@ impl Daemon {
         Ok(())
     }
 
-    fn profile(&self, name: &str) -> Result<&Profile, Fault> {
-        self.cfg.safety.profiles.get(name).ok_or_else(|| {
-            let known: Vec<_> = self.cfg.safety.profiles.keys().cloned().collect();
+    /// A profile and its limits, for a policy with the given rate.
+    fn limits<'a>(
+        &self,
+        cfg: &'a Config,
+        name: &str,
+        rate: f64,
+    ) -> Result<(&'a Profile, MotionLimits), Fault> {
+        let profiles = &cfg.safety.profiles;
+        let profile = profiles.get(name).ok_or_else(|| {
+            let known: Vec<_> = profiles.keys().cloned().collect();
             let message = format!("no safety profile {name:?}; there are {}", known.join(", "));
             Fault::new(Code::UnknownProfile, message)
-        })
+        })?;
+        if 1.0 / rate >= profile.policy_timeout_s {
+            let timeout = profile.policy_timeout_s;
+            let message = format!("at {rate} Hz every action would miss the {timeout}s timeout");
+            return Err(Fault::new(Code::BadRequest, message));
+        }
+        let limits = (cfg.limits(name, 1.0 / rate, &self.fk))
+            .map_err(|e| Fault::new(Code::BadRequest, e.to_string()))?;
+        Ok((profile, limits))
+    }
+
+    fn check_inside(&self, name: &str, limits: &MotionLimits) -> Result<Vec<f64>, Fault> {
+        let q = self.measured()?.q.clone();
+        if limits.safety().breached_at(&q) {
+            let by = limits.safety().outside_by(&q);
+            let message = format!("the tip is {by:.3} m outside the box of profile {name:?}");
+            return Err(Fault::new(Code::OutsideWorkspace, message));
+        }
+        Ok(q)
     }
 
     fn start_session(&self, r: SessionStart) -> Result<SessionStarted, Fault> {
-        let name = r.profile.as_ref().unwrap_or(&self.cfg.safety.default);
-        let profile = self.profile(name)?;
+        let cfg = self.cfg();
+        let name = r.profile.as_ref().unwrap_or(&cfg.safety.default);
         self.check_modalities(&r.modalities)?;
         self.check_sources(&r.modalities)?;
         if !self.action_spaces().contains(&r.action_space) {
             let message = "the daemon does not know where the table is: arm.table is not set";
             return Err(Fault::new(Code::ActionSpaceUnavailable, message));
         }
-        let (rate, fastest) = (r.policy_rate_hz, self.cfg.control.rate_hz);
+        let (rate, fastest) = (r.policy_rate_hz, cfg.control.rate_hz);
         // Written so that NaN fails it.
         if !(rate > 0.0 && rate <= fastest) {
             let message = format!("policy_rate_hz must be in (0, {fastest}], not {rate}");
             return Err(Fault::new(Code::BadRequest, message));
         }
-        if 1.0 / rate >= profile.policy_timeout_s {
-            let timeout = profile.policy_timeout_s;
-            let message = format!("at {rate} Hz every action would miss the {timeout}s timeout");
-            return Err(Fault::new(Code::BadRequest, message));
-        }
-        let limits = (self.cfg.limits(name, 1.0 / rate, &self.fk))
-            .map_err(|e| Fault::new(Code::BadRequest, e.to_string()))?;
+        let (profile, limits) = self.limits(&cfg, name, rate)?;
 
         let mut st = self.state_at_rest()?;
+        if !Arc::ptr_eq(&cfg, &self.cfg()) {
+            // Reloaded in the meantime.
+            drop(st);
+            return self.start_session(r);
+        }
         if st.closing {
             let message = "the daemon is shutting down";
             return Err(Fault::new(Code::ShuttingDown, message));
@@ -371,12 +398,7 @@ impl Daemon {
             let message = "the arm is limp; hold it first";
             return Err(Fault::new(Code::Limp, message));
         }
-        let q = self.measured()?.q.clone();
-        if limits.safety().breached_at(&q) {
-            let by = limits.safety().outside_by(&q);
-            let message = format!("the tip is {by:.3} m outside the box of profile {name:?}");
-            return Err(Fault::new(Code::OutsideWorkspace, message));
-        }
+        let q = self.check_inside(name, &limits)?;
 
         let recording = if r.recording.enabled {
             let about = [
@@ -403,6 +425,7 @@ impl Daemon {
         st.session = Some(Session {
             id,
             client: r.client,
+            rate_hz: rate,
             since: now,
             heard: now,
             recording: recording.clone(),
@@ -419,7 +442,7 @@ impl Daemon {
             session: id,
             profile: name.clone(),
             q,
-            home: self.cfg.arm.home.to_vec(),
+            home: cfg.arm.home.to_vec(),
             recording,
         })
     }
@@ -546,6 +569,54 @@ impl Daemon {
             session.solved = None;
         }
         Ok(self.status())
+    }
+
+    /// Take over what has changed in the config file, all of it or nothing.
+    /// Returns the names of what has.
+    ///
+    /// The arm must not be moving. A paused session goes on with the new limits;
+    /// an e-stopped arm has them too, so that a box it was wrongly found outside
+    /// of can be put right.
+    fn reload(&self) -> Result<Vec<String>, Fault> {
+        let mut st = self.state_at_rest()?;
+        let old = self.cfg();
+        let invalid = |e: Error| Fault::new(Code::InvalidConfig, e.to_string());
+        let new = Config::load(&old.file).map_err(invalid)?;
+        let (changed, restart) = old.changes(&new);
+        if !restart.is_empty() {
+            let message = format!("nothing taken over: restart for {}", restart.join(", "));
+            return Err(Fault::new(Code::RestartNeeded, message));
+        }
+        let (name, rate) = match &st.session {
+            Some(s) if s.paused_at.is_none() => {
+                let message = format!("{} holds session {}: pause it first", s.client, s.id);
+                return Err(Fault::new(Code::Busy, message));
+            }
+            Some(s) => (st.profile.clone(), s.rate_hz),
+            // The one that was in force may be gone.
+            None => {
+                let kept = new.safety.profiles.contains_key(&st.profile);
+                let name = if kept {
+                    &st.profile
+                } else {
+                    &new.safety.default
+                };
+                (name.clone(), new.control.rate_hz)
+            }
+        };
+        let (profile, limits) = self.limits(&new, &name, rate)?;
+        if self.control.modes().mode() == ControlMode::Braked {
+            self.check_inside(&name, &limits)?;
+        }
+        (self.control.change_limits(limits)).map_err(|e| Fault::new(Code::Busy, e.to_string()))?;
+        if let Some(session) = &mut st.session {
+            session.max_observation_age_s = profile.max_observation_age_s;
+        }
+        st.profile = name;
+        (self.recorder).reconfigure(new.recording.dir.clone(), &new.text);
+        self.event("config_reloaded", changed.join(", "));
+        *self.cfg.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new);
+        Ok(changed)
     }
 
     pub fn estop(&self, r: Estop) -> Status {
@@ -774,6 +845,7 @@ impl Client {
             Request::Release(r) => d.release(r.estop).map(status),
             Request::Limp(r) => d.limp(r).map(status),
             Request::Hold => d.hold().map(status),
+            Request::Reload => d.reload().map(|changed| Reply::Reloaded { changed }),
             Request::Status => Ok(status(d.status())),
         }
     }
