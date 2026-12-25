@@ -9,6 +9,7 @@ import socket
 import struct
 from typing import Any
 
+import cv2
 import msgpack
 import numpy as np
 
@@ -56,7 +57,12 @@ def encode_array(value: Any) -> dict[str, Any]:
 
 
 def decode_array(message: dict[str, Any]) -> np.ndarray:
-  """The array, read-only."""
+  """The array, not to be written to. An image that came as a JPEG is RGB too."""
+  if "jpeg" in message:
+    image = cv2.imdecode(np.frombuffer(message["jpeg"], np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    if image is None:
+      raise ValueError("the daemon sent a damaged JPEG")
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
   return np.frombuffer(message["data"], _DTYPES[message["dtype"]]).reshape(message["shape"])
 
 

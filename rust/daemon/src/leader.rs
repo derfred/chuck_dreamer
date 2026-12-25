@@ -13,7 +13,7 @@ use chuck_rt_core::clock;
 use chuck_rt_core::serial::SerialBus;
 
 use crate::config::{self, Arm, Error, JOINTS};
-use crate::protocol::{Array, Dtype, Modality, Sample, SourceStatus};
+use crate::protocol::{Array, Dtype, Modality, Sample, Sent, SourceStatus};
 
 pub const MODALITY: &str = "leader";
 
@@ -104,7 +104,7 @@ impl Leader {
         let age_s = (now - at).max(0.0);
         (age_s <= self.cfg.stale_after_s).then(|| Sample {
             age_s,
-            value: Arc::new(Array::vector(q)),
+            value: Sent::Array(Arc::new(Array::vector(q))),
         })
     }
 

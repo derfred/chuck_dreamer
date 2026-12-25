@@ -78,6 +78,31 @@ and `image` if `required_modalities`, a perception module or `--camera` asks for
 one. A policy can also name what it needs in an attribute `requires`. While
 something needed is missing, the policy is not asked and the arm holds.
 
+## From another computer
+
+```toml
+[server]
+listen = "0.0.0.0:7447"
+token_file = "policy_token"    # at least 16 letters and digits: openssl rand -hex 16
+```
+
+```bash
+uv run python main.py drive --socket tcp://robot:7447 --token-file policy_token --policy sine_sweep
+CHUCKD_TOKEN=... uv run python -m chuck_dreamer.daemon --socket tcp://robot:7447 status
+```
+
+- The protocol is the same as on the socket, and so is what a client may do. The
+  token stands for the permissions of the socket's file.
+- **The connection is not encrypted**: whoever can listen in has the token. Use a
+  network you trust, a VPN, or leave `listen` out and forward the socket:
+  `ssh -L /tmp/chuckd.sock:/tmp/chuckd.sock robot`.
+- Images come as JPEG, as the camera made it if it did. `daemon.images: raw` (or
+  `Daemon(..., images="raw")`) has them exact, at ten times the size or more.
+- An observation and its action each take one round trip, and
+  `max_observation_age_s` includes the way there and back.
+- When the network fails, the arm brakes after `policy_timeout_s`, and after
+  `idle_timeout_s` another policy can have it. A policy does not reconnect.
+
 ## What an action says
 
 A policy picks an action space when it starts a session:

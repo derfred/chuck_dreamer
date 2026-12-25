@@ -3,6 +3,8 @@
 # The policy itself is under runtime: policy, policy_rate_hz, perception,
 # required_modalities, duration_s, and logging.enabled and logging.prefix.
 daemon:
-  socket: "/tmp/chuckd.sock"
+  socket: "/tmp/chuckd.sock"   # or tcp://host:port, on another computer
+  token_file: null        # for that; or put the token in $CHUCKD_TOKEN
+  images: null            # raw or jpeg; null: raw from a socket, jpeg over the network
   safety_profile: null    # one of the daemon's; null: its default
   camera: null            # which of its cameras is the modality `image`; null: the only one

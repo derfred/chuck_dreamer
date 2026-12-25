@@ -47,6 +47,9 @@ pub enum Request {
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub protocol: u32,
+    /// Needed over the network.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -92,6 +95,19 @@ pub struct Observe {
     /// `None`: those of the session, or all of them for an onlooker.
     #[serde(default)]
     pub modalities: Option<Vec<String>>,
+    /// How to send images.
+    #[serde(default)]
+    pub images: Images,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Images {
+    #[default]
+    Raw,
+    /// Smaller by a factor of ten or more, and not quite the same. What the
+    /// camera has compressed already is passed on as it is.
+    Jpeg,
 }
 
 /// A target: `q`, or `pos` with `jaw` and maybe `quat`, by action space.
@@ -317,7 +333,20 @@ pub struct Observation {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Sample {
     pub age_s: f64,
-    pub value: Arc<Array>,
+    pub value: Sent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Sent {
+    Array(Arc<Array>),
+    Jpeg(Arc<Jpeg>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Jpeg {
+    #[serde(with = "serde_bytes")]
+    pub jpeg: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -402,6 +431,8 @@ pub enum Code {
     BadRequest,
     UnknownOp,
     ProtocolMismatch,
+    /// Over the network the first request is a `hello` with the token.
+    Unauthorized,
     /// Another connection holds the session.
     Busy,
     Estopped,
@@ -655,7 +686,7 @@ mod tests {
                 "joints".into(),
                 Sample {
                     age_s: 0.0,
-                    value: Array::vector(&[1.0]).into(),
+                    value: Sent::Array(Array::vector(&[1.0]).into()),
                 },
             )]),
             missing: vec![],

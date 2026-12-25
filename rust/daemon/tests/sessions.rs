@@ -14,8 +14,8 @@ use chuck_rt_core::telemetry::{ControlRow, Event, Sink};
 use chuckd::camera::Cameras;
 use chuckd::config::Config;
 use chuckd::protocol::{
-    Act, ActResult, ActionSpace, Code, Estop, Fault, Hello, Observation, Observe, Recording,
-    Refusal, Release, Reply, Request, SessionEnd, SessionStart, SessionStarted, Status,
+    Act, ActResult, ActionSpace, Code, Estop, Fault, Hello, Images, Observation, Observe,
+    Recording, Refusal, Release, Reply, Request, SessionEnd, SessionStart, SessionStarted, Status,
 };
 use chuckd::recording::Recorder;
 use chuckd::session::{Client, Daemon};
@@ -135,7 +135,10 @@ impl Policy {
     }
 
     fn observe(&mut self) -> Observation {
-        match self.ask(Request::Observe(Observe { modalities: None })) {
+        match self.ask(Request::Observe(Observe {
+            modalities: None,
+            images: Images::Raw,
+        })) {
             Ok(Reply::Observe(o)) => o,
             other => panic!("{other:?}"),
         }
@@ -257,7 +260,10 @@ fn a_session_that_cannot_work_does_not_start() {
         spoil(&mut s);
         assert_eq!(c.refused(Request::SessionStart(s)), code, "case {i}");
     }
-    let hello = Request::Hello(Hello { protocol: 2 });
+    let hello = Request::Hello(Hello {
+        protocol: 2,
+        token: None,
+    });
     assert_eq!(c.refused(hello), Code::ProtocolMismatch);
 
     // Where the box of `careful` does not reach.
