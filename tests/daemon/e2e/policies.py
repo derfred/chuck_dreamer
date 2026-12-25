@@ -53,6 +53,19 @@ def sway(arm: Arm, *, joint: int, amplitude: float, hz: float, for_s: float) -> 
   return policy
 
 
+def follow(arm: Arm, *, camera: str, reach_rad: float) -> Policy:
+  """Pan towards the brightest column of an image, for ever. Without an image,
+  stay: the target is where the arm is."""
+  def policy(obs: Observation) -> np.ndarray:
+    q = arm.start_q.copy()
+    if camera in obs.missing:
+      return obs["joints"]
+    brightness = obs[camera].astype(float).sum(axis=(0, 2))
+    q[0] += reach_rad * (2 * brightness.argmax() / (len(brightness) - 1) - 1)
+    return q
+  return policy
+
+
 def crash(arm: Arm, *, goal: Sequence[float], after_s: float) -> Policy:
   """Head for a goal and fail on the way."""
   def policy(obs: Observation) -> np.ndarray:
@@ -62,7 +75,7 @@ def crash(arm: Arm, *, goal: Sequence[float], after_s: float) -> Policy:
   return policy
 
 
-POLICIES: dict[str, Callable[..., Policy]] = {f.__name__: f for f in (reach, lean, sway, crash)}
+POLICIES: dict[str, Callable[..., Policy]] = {f.__name__: f for f in (reach, lean, sway, follow, crash)}
 
 
 def main(
@@ -73,6 +86,7 @@ def main(
   rate_hz: float,
   profile: str | None,
   think_s: float,
+  modalities: Sequence[str] = ("joints",),
   **params: Any,
 ) -> int:
   with open(account, "w", buffering=1) as out:     # by line, to be read while we run
@@ -80,7 +94,8 @@ def main(
       out.write(json.dumps({"kind": kind, **fields}) + "\n")
 
     try:
-      with Daemon(socket) as daemon, daemon.session(policy, rate_hz=rate_hz, profile=profile) as arm:
+      with Daemon(socket) as daemon, daemon.session(
+          policy, rate_hz=rate_hz, profile=profile, modalities=modalities) as arm:
         note("session", id=arm.id, profile=arm.profile, start_q=arm.start_q.tolist())
         decide = POLICIES[policy](arm, **params)
         for obs in arm.steps():
@@ -90,7 +105,7 @@ def main(
           time.sleep(think_s)
           result = arm.act(obs, target)
           note("step", at=time.monotonic(), obs=obs.id, t=obs.t, q=obs["joints"].tolist(), target=target.tolist(),
-               accepted=result.accepted, reason=result.reason)
+               accepted=result.accepted, reason=result.reason, missing=obs.missing)
     except (DaemonError, OSError) as e:
       note("ended", code=getattr(e, "code", "disconnected"), message=str(e))
       return ENDED_BY_DAEMON

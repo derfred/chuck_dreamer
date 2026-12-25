@@ -19,6 +19,7 @@ use chuck_rt_core::mode::{ClearError, ControlMode};
 use chuck_rt_core::state::{ControlState, faults};
 use chuck_rt_core::telemetry::{Event, Sink};
 
+use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
 use crate::protocol::{
     Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
@@ -42,6 +43,7 @@ pub struct Daemon {
     fk: ArmFk,
     control: ControlLoop,
     channel: Arc<Channel>,
+    cameras: Cameras,
     sink: Arc<dyn Sink>,
     state: Mutex<State>,
 }
@@ -93,6 +95,7 @@ impl Daemon {
     pub fn start(
         cfg: Config,
         backend: Box<dyn Backend>,
+        cameras: Cameras,
         sink: Arc<dyn Sink>,
     ) -> Result<Arc<Self>, Error> {
         let fk = cfg.fk()?;
@@ -112,6 +115,7 @@ impl Daemon {
             fk,
             control,
             channel,
+            cameras,
             sink,
             state: Mutex::new(State {
                 session: None,
@@ -205,13 +209,13 @@ impl Daemon {
     fn discovery(&self) -> Discovery {
         let (arm, safety) = (&self.cfg.arm, &self.cfg.safety);
         let rate_hz = self.cfg.control.rate_hz;
-        let modality = |n, unit, frame, description| Modality {
+        let modality = |n, unit, frame, description: &str| Modality {
             dtype: Dtype::F64,
             shape: vec![n],
             unit,
             frame,
             rate_hz,
-            description,
+            description: description.into(),
         };
         let joints = modality(
             JOINTS.len(),
@@ -220,6 +224,9 @@ impl Daemon {
             "measured joint positions, in the order of arm.joints",
         );
         let tip = modality(3, "m", Some("arm"), "gripper tip, from the joints");
+        let mut modalities =
+            BTreeMap::from([(JOINT_POSITIONS.into(), joints), (TIP_ARM.into(), tip)]);
+        modalities.extend((self.cameras.iter()).map(|(name, c)| (name.clone(), c.modality())));
         Discovery {
             protocol: VERSION,
             version: env!("CARGO_PKG_VERSION"),
@@ -236,7 +243,7 @@ impl Daemon {
             safety_profiles: (safety.profiles.iter())
                 .map(|(name, p)| (name.clone(), p.info()))
                 .collect(),
-            modalities: BTreeMap::from([(JOINT_POSITIONS.into(), joints), (TIP_ARM.into(), tip)]),
+            modalities,
         }
     }
 
@@ -252,6 +259,20 @@ impl Daemon {
         }
     }
 
+    /// Refuse a session that could not see what it needs from the start.
+    fn check_cameras(&self, wanted: &[String]) -> Result<(), Fault> {
+        let now = clock::monotonic();
+        for (name, camera) in &self.cameras {
+            if wanted.contains(name) && camera.sample(now).is_none() {
+                let why = camera.status().trouble;
+                let why = why.unwrap_or_else(|| "its last one is too old".into());
+                let message = format!("{name} has no image: {why}");
+                return Err(Fault::new(Code::ModalityUnavailable, message));
+            }
+        }
+        Ok(())
+    }
+
     fn profile(&self, name: &str) -> Result<&Profile, Fault> {
         self.cfg.safety.profiles.get(name).ok_or_else(|| {
             let known: Vec<_> = self.cfg.safety.profiles.keys().cloned().collect();
@@ -264,6 +285,7 @@ impl Daemon {
         let name = r.profile.as_ref().unwrap_or(&self.cfg.safety.default);
         let profile = self.profile(name)?;
         self.check_modalities(&r.modalities)?;
+        self.check_cameras(&r.modalities)?;
         if r.action_space != ActionSpace::Joints {
             let message = "this daemon takes only the action space joints";
             return Err(Fault::new(Code::ActionSpaceUnavailable, message));
@@ -365,8 +387,9 @@ impl Daemon {
                 let q = std::array::from_fn(|i| state.q[i]);
                 Array::vector(self.fk.tip(&q).as_slice())
             }
-            _ => return None,
+            camera => return self.cameras.get(camera)?.sample(now),
         };
+        let value = Arc::new(value);
         let age_s = (now - state.now).max(0.0) + state.q_age;
         Some(Sample { age_s, value })
     }
@@ -403,6 +426,9 @@ impl Daemon {
                     outside_by_m: b.outside_by_m,
                 }),
             }),
+            cameras: (self.cameras.iter())
+                .map(|(name, c)| (name.clone(), c.status()))
+                .collect(),
             failure: self.control.failure(),
         }
     }

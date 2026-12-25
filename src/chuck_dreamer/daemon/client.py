@@ -28,7 +28,7 @@ class Observation:
   faults:  tuple[str, ...]
   data:    dict[str, np.ndarray]
   age_s:   dict[str, float]       # of each sample
-  missing: tuple[str, ...]        # modalities without a sample yet
+  missing: tuple[str, ...]        # modalities without a sample at present
 
   def __getitem__(self, modality: str) -> np.ndarray:
     return self.data[modality]
@@ -90,6 +90,10 @@ class Daemon:
     recording: Mapping[str, Any] | None = None,
   ) -> Arm:
     """Take control of the arm.
+
+    ``modalities`` are those of ``info["modalities"]`` that observations should
+    have. An image, ``camera/...``, is ``(height, width, 3)``, uint8, RGB. If its
+    camera is lost later on, observations have it in ``missing`` instead.
 
     ``client`` is a name for operators to see. ``profile`` is one of
     ``info["safety_profiles"]``, or ``None`` for the daemon's default.

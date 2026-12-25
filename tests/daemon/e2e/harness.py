@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -115,7 +116,7 @@ class Watch:
     try:
       while not self._stop.wait(0.004):
         t0  = time.monotonic()
-        obs = self._daemon.observe()
+        obs = self._daemon.observe(["joints"])
         t1  = time.monotonic()
         # Not known well enough when it was measured. The next is not far.
         if t1 - t0 > 0.004:
@@ -268,6 +269,7 @@ class Rig:
     rate_hz: float = 20.0,
     profile: str | None = None,
     think_s: float = 0.0,
+    modalities: Sequence[str] = ("joints",),
     **params: Any,
   ) -> PolicyProcess:
     """Start one of ``policies.py``. It thinks for ``think_s`` before each action."""
@@ -276,7 +278,8 @@ class Rig:
       params = {"tolerance": self.within, **params}
     params  = json.loads(json.dumps(params, default=np.ndarray.tolist))
     process = PolicyProcess(self.chuckd.sock, account, {
-      "policy": policy, "rate_hz": rate_hz, "profile": profile, "think_s": think_s, **params})
+      "policy": policy, "rate_hz": rate_hz, "profile": profile, "think_s": think_s,
+      "modalities": list(modalities), **params})
     self.policies.append(process)
     return process
 
