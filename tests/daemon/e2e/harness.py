@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -180,7 +180,7 @@ class Watch:
 class PolicyProcess:
   """A policy, running on its own."""
 
-  def __init__(self, sock: Path, account: Path, params: dict[str, Any]) -> None:
+  def __init__(self, sock: Path | str, account: Path, params: dict[str, Any]) -> None:
     self._account = account
     self._process = subprocess.Popen(
       [sys.executable, "-m", f"{__package__}.policies", str(sock), str(account), json.dumps(params)], cwd=ROOT)
@@ -240,7 +240,7 @@ class PolicyProcess:
 class Driving:
   """``main.py drive`` in a process of its own."""
 
-  def __init__(self, sock: Path, *args: str, options: Sequence[str] = (), config: Path | None = None) -> None:
+  def __init__(self, sock: Path | str, *args: str, options: Sequence[str] = (), config: Path | None = None) -> None:
     before   = [] if config is None else ["-c", str(config)]
     settings = [a for o in options for a in ("-o", o)]
     # A shell that runs the tests in the background has them ignore Ctrl-C, and
@@ -279,6 +279,8 @@ class Rig:
     self.lower    = np.array(chuckd.config["arm"]["lower"])
     self.upper    = np.array(chuckd.config["arm"]["upper"])
     self.profiles = chuckd.config["safety"]["profiles"]
+    #: Where policies find the daemon.
+    self.address: Path | str = chuckd.sock
     self.policies: list[PolicyProcess] = []
     self.driving: list[Driving] = []
     self._connect()
@@ -304,7 +306,7 @@ class Rig:
     if policy == "reach":
       params = {"tolerance": self.within, **params}
     params  = json.loads(json.dumps(params, default=np.ndarray.tolist))
-    process = PolicyProcess(self.chuckd.sock, account, {
+    process = PolicyProcess(self.address, account, {
       "policy": policy, "rate_hz": rate_hz, "profile": profile, "think_s": think_s,
       "modalities": list(modalities), "recording": recording, "action_space": action_space, **params})
     self.policies.append(process)
@@ -312,7 +314,7 @@ class Rig:
 
   def drive(self, *args: str, **more: Any) -> Driving:
     """Start ``main.py drive``."""
-    self.driving.append(Driving(self.chuckd.sock, *args, **more))
+    self.driving.append(Driving(self.address, *args, **more))
     return self.driving[-1]
 
   def pose(self, **offsets: float) -> np.ndarray:
@@ -331,7 +333,12 @@ class Rig:
   def motion(self) -> Trace:
     """What the arm did since it was switched on, as exactly as can be known."""
     if self.sim is None:
-      return self.watch.trace()
+      # The fake arm is where the tick before sent it, so that is the time its
+      # pose belongs to: a tick may come late. Further apart than this, and the
+      # watch has missed one.
+      seen = self.watch.trace().seen
+      return Trace([replace(s, at=before.at) for before, s in zip(seen, seen[1:]) if s.at - before.at < 0.03],
+                   self.window_s)
     real = self.sim.trace()
     return Trace([Seen(t, np.array(q), "", (), None) for t, q in zip(real["t"], real["q"])],
                  self.window_s)

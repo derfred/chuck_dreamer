@@ -14,12 +14,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::config::{self, Error, Token};
 use crate::protocol::{Code, Estop, Status};
+use crate::server::Until;
 use crate::session::Daemon;
 
 /// For a whole request, however it trickles in.
@@ -78,23 +79,9 @@ struct Head {
     length: u64,
 }
 
-/// Reads until a deadline rather than for a time per read.
-struct Until<'a>(&'a TcpStream, Instant);
-
-impl Read for Until<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.1.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        self.0.set_read_timeout(Some(left))?;
-        self.0.read(buf)
-    }
-}
-
 fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io::Result<()> {
     stream.set_write_timeout(Some(PATIENCE))?;
-    let mut input = BufReader::new(Until(&stream, Instant::now() + PATIENCE));
+    let mut input = BufReader::new(Until::after(PATIENCE, &stream));
     let (code, body) = match head(&mut input) {
         Ok(head) => {
             // Left unread, it would have the connection reset under our answer.
