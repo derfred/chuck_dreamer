@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, rust-runtime]
   pull_request:
-    branches: [main, rust-runtime]
+    branches: [main, rust-runtime, "t3/**"]   # t3/**: PRs stacked on another
 
 jobs:
   ci:
