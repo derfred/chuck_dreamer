@@ -52,23 +52,31 @@ pub struct Acted {
     pub refused: Option<String>,
 }
 
+/// The daemon's TOML file, among the metadata, and where it changes.
+pub const CONFIG: &str = "daemon_config";
+
 enum Entry {
     Row(Box<ControlRow>),
     Event(Event),
     Observed(Observed),
     Acted(Acted),
     Log(f64, Log),
+    Config(f64, String),
     End,
 }
 
 /// The telemetry's way to the log and to the recording in progress.
 pub struct Recorder {
     log: Arc<dyn Sink>,
+    config: Mutex<RecordingConfig>,
+    current: Mutex<Option<Arc<Recording>>>,
+    writers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct RecordingConfig {
     dir: Option<PathBuf>,
     /// The daemon's own, for every recording.
     metadata: BTreeMap<String, String>,
-    current: Mutex<Option<Arc<Recording>>>,
-    writers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 struct Recording {
@@ -91,8 +99,7 @@ impl Recorder {
     ) -> Self {
         Self {
             log,
-            dir,
-            metadata,
+            config: Mutex::new(RecordingConfig { dir, metadata }),
             current: Mutex::default(),
             writers: Mutex::default(),
         }
@@ -100,7 +107,8 @@ impl Recorder {
 
     /// Record from now on, and return the recording's name.
     pub fn start(&self, wanted: &Wanted, about: BTreeMap<String, String>) -> Result<String, Error> {
-        let dir = (self.dir.as_ref()).ok_or("the daemon's config has no recording.dir")?;
+        let config = lock(&self.config);
+        let dir = (config.dir.as_ref()).ok_or("the daemon's config has no recording.dir")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let (name, path) = unused(dir, &base_name(wanted.prefix.as_deref())?);
         let stream = RecordingStreamBuilder::new(APPLICATION)
@@ -109,10 +117,14 @@ impl Recorder {
             .save(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         // First in the file, so that it is there if the rest is cut short.
-        for (key, text) in (wanted.metadata.iter()).chain(&self.metadata).chain(&about) {
+        for (key, text) in (wanted.metadata.iter())
+            .chain(&config.metadata)
+            .chain(&about)
+        {
             stream.log_static(format!("metadata/{key}"), &TextDocument::new(text.as_str()))?;
         }
         stream.flush_blocking()?;
+        drop(config);
 
         let recording = Arc::new(Recording {
             queue: Queue::new(MAX_ENTRIES),
@@ -173,6 +185,14 @@ impl Recorder {
 
     pub fn acted(&self, acted: Acted) {
         self.push(|| Entry::Acted(acted));
+    }
+
+    /// The daemon has another config from now on, `text`.
+    pub fn reconfigure(&self, dir: Option<PathBuf>, text: &str) {
+        self.push(|| Entry::Config(clock::monotonic(), text.to_owned()));
+        let mut config = lock(&self.config);
+        config.dir = dir;
+        config.metadata.insert(CONFIG.into(), text.to_owned());
     }
 
     pub fn logged(&self, log: Log) {
@@ -335,6 +355,10 @@ impl Writer {
                 Ok(())
             }
             Entry::Log(t, log) => self.metrics(t, log),
+            Entry::Config(t, text) => {
+                self.at(t);
+                self.log(CONFIG, &TextDocument::new(text))
+            }
             Entry::End => Ok(()),
         }
     }

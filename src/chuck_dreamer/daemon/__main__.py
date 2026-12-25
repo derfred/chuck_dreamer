@@ -62,6 +62,7 @@ def parser() -> argparse.ArgumentParser:
   limp = sub.add_parser("limp", help="take the torque off, to move the arm by hand. IT DROPS: support it")
   limp.add_argument("estop", type=int, nargs="?", help="the number of the e-stop this clears, if there is one")
   sub.add_parser("hold", help="have a limp arm hold the pose it is in")
+  sub.add_parser("reload", help="read the config file again; pause the policy first, if there is one")
   return ap
 
 
@@ -74,6 +75,8 @@ def run(daemon: Daemon, args: argparse.Namespace) -> dict[str, Any]:
     case "end":
       daemon.end_session(force=True)
       return daemon.status()
+    case "reload":
+      return {"changed": daemon.reload()}
     case "release" | "limp":
       return dict(getattr(daemon, args.command)(args.estop))
     case simple:                     # status, pause, resume, hold
@@ -91,7 +94,12 @@ def main(argv: list[str] | None = None) -> int:
   except OSError as e:
     print(f"no daemon on {args.socket}: {e}", file=sys.stderr)
     return 2
-  print(json.dumps(answer, indent=2) if args.json or args.command == "info" else describe(answer))
+  if args.json or args.command == "info":
+    print(json.dumps(answer, indent=2))
+  elif args.command == "reload":
+    print("changed: " + (", ".join(answer["changed"]) or "nothing"))
+  else:
+    print(describe(answer))
   return 0
 
 
