@@ -1,6 +1,6 @@
 //! The daemon's TOML file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,7 +32,7 @@ pub type Joints = [f64; JOINTS.len()];
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
@@ -48,9 +48,14 @@ pub struct Config {
     /// Offered as the modality `leader`.
     pub leader: Option<Leader>,
     pub http: Option<Http>,
+    /// The file this is from.
+    #[serde(skip)]
+    pub file: PathBuf,
+    #[serde(skip)]
+    pub text: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     pub socket: PathBuf,
@@ -64,7 +69,7 @@ fn idle_timeout_s() -> f64 {
 }
 
 /// Angles in radians.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub driver: Driver,
@@ -103,7 +108,7 @@ impl Driver {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Servos {
     pub port: String,
@@ -243,7 +248,7 @@ impl Servos {
 }
 
 /// A second SO-101 that a person moves, for the first to follow.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Leader {
     pub port: String,
@@ -285,7 +290,7 @@ impl Leader {
 }
 
 /// The status for others to read, and buttons for those with the token.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Http {
     pub listen: SocketAddr,
@@ -402,7 +407,7 @@ impl Arm {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Control {
     pub rate_hz: f64,
@@ -424,7 +429,7 @@ impl Default for Control {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Safety {
     /// The profile in force until a session names another.
@@ -432,7 +437,7 @@ pub struct Safety {
     pub profiles: BTreeMap<String, Profile>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     /// rad/s
@@ -447,7 +452,7 @@ pub struct Profile {
     pub workspace: Workspace,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged, expecting = "a number, or one per joint")]
 pub enum PerJoint {
     All(f64),
@@ -463,7 +468,7 @@ impl PerJoint {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(
     untagged,
     expecting = "workspace is \"none\", or a table with lower and upper corners"
@@ -473,14 +478,14 @@ pub enum Workspace {
     Box(WorkspaceBox),
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unbounded {
     None,
 }
 
 /// What the tip may not leave. Arm frame, metres.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceBox {
     pub lower: [f64; 3],
@@ -567,14 +572,14 @@ fn positive(name: &str, v: f64) -> Result<(), Error> {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
     /// Where the sessions that ask for it are recorded; without it, none are.
     pub dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     pub driver: CameraDriver,
@@ -649,7 +654,10 @@ impl Config {
         let within = |e: Error| format!("{}: {e}", path.display());
         let text = std::fs::read_to_string(path).map_err(|e| within(e.into()))?;
         let dir = path.parent().unwrap_or(Path::new(""));
-        Self::parse(&text, dir).map_err(|e| within(e).into())
+        let mut cfg = Self::parse(&text, dir).map_err(within)?;
+        cfg.file = path.into();
+        cfg.text = text;
+        Ok(cfg)
     }
 
     pub fn parse(text: &str, dir: &Path) -> Result<Self, Error> {
@@ -722,6 +730,55 @@ impl Config {
                 .map_err(within)?;
         }
         Ok(())
+    }
+
+    /// What is different in `new`, by the names in the file: what a running
+    /// daemon can take over, and what it cannot.
+    pub fn changes(&self, new: &Self) -> (Vec<String>, Vec<String>) {
+        let (old, fixed) = (&self.control, |same: bool, name| {
+            (!same).then(|| String::from(name))
+        });
+        let needs_restart = [
+            fixed(self.server.socket == new.server.socket, "server.socket"),
+            fixed(self.arm == new.arm, "arm"),
+            fixed(self.cameras == new.cameras, "cameras"),
+            fixed(self.leader == new.leader, "leader"),
+            fixed(self.http == new.http, "http"),
+            fixed(old.rate_hz == new.control.rate_hz, "control.rate_hz"),
+            fixed(
+                old.read_budget_s == new.control.read_budget_s,
+                "control.read_budget_s",
+            ),
+        ];
+        let mut changed = Vec::new();
+        let mut live = |same: bool, name: &str| {
+            if !same {
+                changed.push(name.to_owned());
+            }
+        };
+        live(
+            self.server.idle_timeout_s == new.server.idle_timeout_s,
+            "server.idle_timeout_s",
+        );
+        live(
+            old.coast_to_stop_s == new.control.coast_to_stop_s,
+            "control.coast_to_stop_s",
+        );
+        live(
+            old.stale_hold_s == new.control.stale_hold_s,
+            "control.stale_hold_s",
+        );
+        live(self.recording == new.recording, "recording");
+        live(self.safety.default == new.safety.default, "safety.default");
+        let (was, is) = (&self.safety.profiles, &new.safety.profiles);
+        let names: BTreeSet<_> = was.keys().chain(is.keys()).collect();
+        for name in names {
+            live(
+                was.get(name) == is.get(name),
+                &format!("safety.profiles.{name}"),
+            );
+        }
+        (changed, needs_restart.into_iter().flatten().collect())
     }
 
     pub fn fk(&self) -> Result<ArmFk, Error> {
@@ -937,6 +994,52 @@ mod tests {
         }
         assert!(Token::new("short").is_err());
         assert!(Token::new("0123456789 abcdef").is_err());
+    }
+
+    #[test]
+    fn changes_are_told_by_name() {
+        let old = parse(SO101).unwrap();
+        let new = |from: &str, to: &str| {
+            assert!(SO101.contains(from), "{from}");
+            old.changes(&parse(&SO101.replacen(from, to, 1)).unwrap())
+        };
+        let none = Vec::<String>::new;
+        assert_eq!(old.changes(&old.clone()), (none(), none()));
+        for (from, to, name) in [
+            (
+                "max_velocity = 0.8",
+                "max_velocity = 0.7",
+                "safety.profiles.careful",
+            ),
+            (
+                "profiles.unboxed]",
+                "profiles.other]",
+                "safety.profiles.other",
+            ),
+            (
+                "idle_timeout_s = 30.0",
+                "idle_timeout_s = 3.0",
+                "server.idle_timeout_s",
+            ),
+            (
+                "stale_hold_s = 0.1",
+                "stale_hold_s = 0.2",
+                "control.stale_hold_s",
+            ),
+        ] {
+            let (changed, restart) = new(from, to);
+            assert!(
+                changed.contains(&name.into()) && restart.is_empty(),
+                "{name}"
+            );
+        }
+        for (from, to, name) in [
+            ("p_gain = 16", "p_gain = 17", "arm"),
+            ("fps    = 30.0", "fps    = 15.0", "cameras"),
+            ("rate_hz = 50.0", "rate_hz = 40.0", "control.rate_hz"),
+        ] {
+            assert_eq!(new(from, to), (none(), vec![name.into()]));
+        }
     }
 
     #[test]
