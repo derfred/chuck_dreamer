@@ -3,9 +3,9 @@ tested in ``rust/daemon/tests``; here it is that both speak the same protocol.""
 
 from __future__ import annotations
 
-import signal
 import socket
 import struct
+import subprocess
 import threading
 import time
 
@@ -14,12 +14,7 @@ import pytest
 
 from chuck_dreamer.daemon import Daemon, DaemonError, SessionEnded, protocol
 
-
-def wait_until(done, timeout: float = 5.0) -> None:
-  deadline = time.monotonic() + timeout
-  while not done():
-    assert time.monotonic() < deadline, "timed out"
-    time.sleep(0.005)
+from .chuckd import ROOT, wait_until
 
 
 def test_discovery_names_what_a_session_can_ask_for(sock):
@@ -41,8 +36,6 @@ def test_discovery_names_what_a_session_can_ask_for(sock):
 def test_the_reported_tip_is_the_one_of_the_python_model(sock):
   pytest.importorskip("pinocchio")
   from chuck_dreamer.common.fk import FK
-
-  from .conftest import ROOT
 
   with Daemon(sock) as daemon:
     obs = daemon.observe()
@@ -129,7 +122,7 @@ def test_hanging_up_ends_the_session(sock):
     daemon = Daemon(sock)
     daemon.session("test", rate_hz=20)
     daemon.close()
-    wait_until(lambda: operator.status()["session"] is None)
+    wait_until(lambda: operator.status()["session"] is None, "the session to end")
     assert "lost" in operator.status()["last_session"]["reason"]
 
 
@@ -156,16 +149,14 @@ def test_requests_may_be_sent_ahead_and_garbage_only_hurts_its_sender(sock):
   Daemon(sock).close()
 
 
-def test_the_daemon_ends_in_order_and_runs_once(start, chuckd):
-  import subprocess
-  sock, process = start()
-  second = subprocess.run([str(chuckd), str(sock.parent / "config.toml")], capture_output=True, text=True, timeout=10)
+def test_the_daemon_ends_in_order_and_runs_once(start):
+  chuckd = start()
+  second = subprocess.run([str(chuckd.binary), str(chuckd.file)], capture_output=True, text=True, timeout=10)
   assert second.returncode == 1 and "already answers" in second.stderr
-  with Daemon(sock) as daemon:
+  with chuckd.connect() as daemon:
     daemon.session("test", rate_hz=20)
-    process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 0
-    assert not sock.exists()
+    assert chuckd.stop() == 0
+    assert not chuckd.sock.exists()
     with pytest.raises(OSError):
       daemon.status()
 

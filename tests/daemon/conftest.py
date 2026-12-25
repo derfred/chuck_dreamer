@@ -2,61 +2,38 @@
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 import tempfile
-import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Callable, Iterator
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from .chuckd import Chuckd, build
 
 
 @pytest.fixture(scope="session")
-def chuckd() -> Path:
-  """The daemon, built from the sources as they are now."""
-  if shutil.which("cargo") is None:
-    pytest.skip("needs cargo to build chuckd")
-  subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "chuckd"], cwd=ROOT / "rust", check=True)
-  return ROOT / "rust/target/debug/chuckd"
+def binary() -> Path:
+  return build()
 
 
 @pytest.fixture
-def start(chuckd: Path) -> Iterator[Callable[..., tuple[Path, subprocess.Popen]]]:
-  """Start a daemon; keyword arguments replace text in its config."""
-  processes = []
+def start(binary: Path) -> Iterator[Callable[..., Chuckd]]:
+  """Start a daemon; keyword arguments are tables of its config, over the example's."""
+  daemons: list[Chuckd] = []
   # Not tmp_path: a socket's path may only have about 100 characters.
   with tempfile.TemporaryDirectory(prefix="chuckd-") as tmp:
-    def run(replace: dict[str, str] | None = None) -> tuple[Path, subprocess.Popen]:
-      sock   = Path(tmp) / "sock"
-      text   = (ROOT / "configs/daemon/fake.toml").read_text()
-      wanted = {
-        '"/tmp/chuckd.sock"': f'"{sock}"',
-        '"../../assets':      f'"{ROOT}/assets',
-        **(replace or {}),
-      }
-      for old, new in wanted.items():
-        assert old in text
-        text = text.replace(old, new)
-      config = Path(tmp) / "config.toml"
-      config.write_text(text)
-      process = subprocess.Popen([str(chuckd), str(config)])
-      processes.append(process)
-      deadline = time.monotonic() + 10
-      while not sock.exists():
-        assert process.poll() is None, "chuckd ended"
-        assert time.monotonic() < deadline, "chuckd does not get ready"
-        time.sleep(0.01)
-      return sock, process
+    def run(**overrides) -> Chuckd:
+      directory = Path(tmp) / str(len(daemons))
+      directory.mkdir()
+      daemons.append(Chuckd(binary, directory, overrides))
+      return daemons[-1].start()
 
     yield run
-    for process in processes:
-      process.terminate()
-      process.wait(timeout=10)
+    for daemon in daemons:
+      if daemon.running:
+        daemon.stop()
 
 
 @pytest.fixture
 def sock(start) -> Path:
-  return start()[0]
+  return start().sock

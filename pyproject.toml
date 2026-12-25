@@ -92,6 +92,9 @@ line_length = 160
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "e2e: runs the whole system in real time (tests/daemon/e2e)",
+]
 
 [tool.mypy]
 python_version = "3.12"
