@@ -22,6 +22,11 @@ wherever you leave it, unless you say ``--stay-limp``.
             box                 the box so far.
             q                   done: print the table for the daemon's config.
 
+          At the end it also writes poses to try the box with, next to --out:
+
+            python main.py -c bench_box_walls.yaml drive    # stops short of each
+            python main.py -c bench_box_reach.yaml drive    # gets to each
+
           Points are kept in --out (JSON) at once. The same --out goes on with
           them.
 
@@ -97,6 +102,35 @@ def report(points: list[dict[str, Any]], clearance: float, margin: float, funnel
   return "\n".join(out)
 
 
+def poses_to_try(points: list[dict[str, Any]]) -> dict[str, list[list[float]]]:
+  """The worst touch of each wall, where the box has to stop the arm short, and
+  the points it has to get to."""
+  walls = []
+  for tag, (axis, sign) in WALLS.items():
+    if touches := [p for p in points if p["tag"] == tag]:
+      walls.append((max if sign < 0 else min)(touches, key=lambda p: p["tip"][axis])["q"])
+  return {"walls": walls, "reach": [p["q"] for p in points if p["tag"] == "in"]}
+
+
+def write_poses(points: list[dict[str, Any]], out: Path) -> None:
+  for name, poses in poses_to_try(points).items():
+    if poses:
+      rows = "\n".join("        - [" + ", ".join(f"{v:.4f}" for v in q) + "]" for q in poses)
+      path = out.with_name(f"{out.stem}_{name}.yaml")
+      path.write_text(f"""# Joint poses found by probe_box.py, rad.
+runtime:
+  policy:
+    target: "chuck_dreamer.runtime.sources:PoseSequence"
+    params:
+      relative: false
+      move_s: 6.0
+      hold_s: 3.0
+      poses:
+{rows}
+""")
+      print(f"# {name}: {path}")
+
+
 # -- the arm -----------------------------------------------------------------------
 
 def measure(daemon: Daemon, for_s: float) -> tuple[np.ndarray, np.ndarray, float]:
@@ -163,6 +197,7 @@ def record(daemon: Daemon, args: argparse.Namespace) -> None:
       save()
       print(f"  {len(points)}: {tag} {note} {mm(tip)}")
   print(report(points, args.clearance, args.margin, args.funnel))
+  write_poses(points, out)
 
 
 def main() -> int:

@@ -110,7 +110,7 @@ class Daemon:
       "session.start", client=client, profile=profile, action_space=action_space,
       policy_rate_hz=rate_hz, modalities=list(modalities),
       recording=record)
-    return Arm(self, started, rate_hz)
+    return Arm(self, started, rate_hz, action_space)
 
   def observe(self, modalities: Sequence[str] | None = None) -> Observation:
     r = self.request("observe", modalities=None if modalities is None else list(modalities))
@@ -169,13 +169,15 @@ class Daemon:
 class Arm:
   """A running session, and with it control of the arm."""
 
-  def __init__(self, daemon: Daemon, started: dict[str, Any], rate_hz: float) -> None:
+  def __init__(self, daemon: Daemon, started: dict[str, Any], rate_hz: float,
+               action_space: str = "joints") -> None:
     self.daemon    = daemon
     self.id        = int(started["session"])
     self.profile   = str(started["profile"])
     self.start_q   = np.asarray(started["q"], dtype=np.float64)     # rad, where the arm is
     self.home_q    = np.asarray(started["home"], dtype=np.float64)  # rad, its rest pose
     self.recording = started["recording"]                           # its name, or None
+    self.action_space = action_space
     self._period   = 1.0 / rate_hz
 
   def steps(self) -> Iterator[Observation]:

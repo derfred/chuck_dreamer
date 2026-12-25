@@ -73,7 +73,7 @@ class Action:
   another ``obs.t``, which is why it is safe there.
   """
 
-  __slots__ = ("obs", "seq", "t_created", "_q", "_pos", "_quat", "_frame")
+  __slots__ = ("obs", "seq", "t_created", "jaw", "_q", "_pos", "_quat", "_frame")
 
   def __init__(
     self,
@@ -83,6 +83,7 @@ class Action:
     arm_pos=None,
     world_pos=None,
     quat=None,
+    jaw: float | None = None,
     seq: int | None = None,
     t_created: float | None = None,
   ) -> None:
@@ -105,6 +106,8 @@ class Action:
 
     if quat is not None and name == "q":
       raise ActionSpaceError("quat= only applies to a Cartesian target")
+    if jaw is not None and name == "q":
+      raise ActionSpaceError("jaw= only applies to a Cartesian target; q has the jaw already")
     if quat is None:
       orientation = None
     else:
@@ -117,6 +120,8 @@ class Action:
     self.obs       = obs
     self.seq       = _next_seq() if seq is None else int(seq)
     self.t_created = time.monotonic() if t_created is None else float(t_created)
+    #: Where the jaw goes with a Cartesian target, rad; None leaves it where it was sent.
+    self.jaw       = None if jaw is None else float(jaw)
     self._q        = vec if name == "q" else None
     self._pos      = None if name == "q" else vec
     self._quat     = orientation

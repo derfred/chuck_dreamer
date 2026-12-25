@@ -267,6 +267,9 @@ class FigureEight:
   the start pose -- it keeps the wrist where it began instead of wandering
   along the redundancy. The jaw holds its start value. Each solve is
   warm-started from the previous one.
+
+  With ``cartesian`` the policy solves nothing and sends the tip's position
+  instead, for the daemon to find the joints with its own model of the arm.
   """
 
   _AXES = {"yz": (1, 2), "xy": (0, 1), "xz": (0, 2)}
@@ -281,7 +284,9 @@ class FigureEight:
     ramp_s: float = 1.0,
     fk_model: str | None = None,
     dq_dir: str | None = None,
+    cartesian: bool = False,
   ) -> None:
+    self.action_space = "cartesian/arm" if cartesian else "joints"
     if plane not in self._AXES:
       raise ValueError(f"plane must be one of {sorted(self._AXES)}; got {plane!r}")
     if period_s <= 0 or width_m < 0 or height_m < 0 or ramp_s < 0:
@@ -297,6 +302,10 @@ class FigureEight:
     self._q  = np.zeros(0)
 
   def reset(self, scene_or_q0: Any) -> None:
+    self._center = self._center_cfg
+    if self.action_space != "joints":
+      return                         # around where the first observation has the tip
+
     from .workspace import build_ee_tracker
 
     if self._tracker is None:
@@ -340,4 +349,8 @@ class FigureEight:
     return self.solve(self.tip_at(t)).copy()
 
   def act(self, obs: RuntimeObservation) -> Action:
-    return Action(obs, q=self.target_at(obs.t))
+    if self.action_space == "joints":
+      return Action(obs, q=self.target_at(obs.t))
+    if self._center is None:
+      self._center = np.asarray(obs.modalities["tip/arm"], dtype=np.float64)
+    return Action(obs, arm_pos=self.tip_at(obs.t))
