@@ -36,7 +36,7 @@ with the fake arm and with simulated servos.
 | B3 | Units and jaw mapping, from lerobot's calibration file | daemon | done | all of them with servos; `servos`: `an_arm_that_is_not_the_calibrated_one_is_refused`; an inverted jaw only in unit tests |
 | B4 | Servo gains, torque on and off, limp on exit | daemon | done | `servos`: `an_arm_fresh_from_the_factory_is_set_up_without_a_jump`, `an_arm_is_set_up_over_a_bad_line`, `a_killed_daemon_leaves_the_arm_holding_and_the_next_takes_over`, `the_arm_goes_limp_on_an_orderly_exit_if_so_configured` |
 | B5 | Interactive calibration (lerobot) | separate Python tool | - | |
-| B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool | done; no longer writes poses to try the box with | `by_hand`: `the_box_is_found_by_touching_its_walls` |
+| B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool | done | `by_hand`: `the_box_is_found_by_touching_its_walls` |
 
 ## C. Sensors and perception
 
@@ -45,7 +45,7 @@ with the fake arm and with simulated servos.
 | C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test |
 | C2 | Leader arm, with age and health | daemon | open | |
 | C3 | Scripted and fake leaders | policy | open | |
-| C4 | Perception, including the SAM2 object localizer | policy | open | |
+| C4 | Perception, including the SAM2 object localizer | policy | done; the localizer itself has not run with the daemon | `drive`: `a_policy_acts_on_what_perception_finds` |
 | C5 | Pose of the end effector | daemon | done, in arm and table coordinates | `cartesian`: `the_pose_of_the_tip_is_told_in_both_frames` |
 | C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does`; `cameras`: `the_daemon_tells_what_its_cameras_offer`, `the_age_of_an_image_counts_from_when_it_was_taken` |
 
@@ -54,8 +54,8 @@ with the fake arm and with simulated servos.
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
 | D1 | Policy loop and pacing | policy, in the client | done | `motion`: `a_policy_takes_the_arm_through_its_goals`, `a_policy_runs_at_its_own_rate`, `a_policy_may_take_its_time_to_think` |
-| D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy | open: not adapted to the client | the tests bring policies of their own |
-| D3 | Loading policies by import path | policy | open | |
+| D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy, `main.py drive` | partly: all but teleop | `drive`: one test for each |
+| D3 | Loading policies by import path | policy, `main.py drive` | done | `drive`: all, `a_config_file_says_what_to_run_and_the_recording_keeps_it` |
 | D4 | Cartesian actions and IK, in arm or table coordinates | daemon; joints remain an option | done | `cartesian`: all |
 
 ## E. Simulation

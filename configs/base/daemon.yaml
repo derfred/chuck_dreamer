@@ -1,0 +1,8 @@
+# The daemon that has the arm, as a policy sees it (python main.py drive). Its
+# own config -- arm, cameras, safety -- is a TOML file (configs/daemon/).
+# The policy itself is under runtime: policy, policy_rate_hz, perception,
+# required_modalities, duration_s, and logging.enabled and logging.prefix.
+daemon:
+  socket: "/tmp/chuckd.sock"
+  safety_profile: null    # one of the daemon's; null: its default
+  camera: null            # which of its cameras is the modality `image`; null: the only one

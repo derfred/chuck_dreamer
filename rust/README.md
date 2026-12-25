@@ -47,7 +47,29 @@ until it holds again. This is also the way to bring back an arm that is e-stoppe
 outside its box: `limp` with the number of the e-stop, move it, `hold`.
 
 `scripts/lab/probe_box.py record` finds the box: touch the hazards with the limp
-arm, and it prints the table for the config.
+arm, and it prints the table for the config. It also writes poses to try the box
+with, for `main.py drive`.
+
+## Running a policy
+
+```bash
+uv run python main.py drive --policy sine --duration 10
+uv run python main.py -c bench_box_walls.yaml drive --safety careful
+uv run python main.py drive --policy my.module:MyPolicy --camera front -o runtime.policy.params.gain=2
+```
+
+A policy is a class with `reset(q)` and `act(obs) -> Action`
+(`src/chuck_dreamer/policy.py`). It is configured under `runtime:`, as for the
+in-process runtime: `policy`, `policy_rate_hz`, `perception`,
+`required_modalities`, `duration_s`, and `logging.enabled` and `.prefix`. The rest
+of `runtime:` does not apply: the daemon has the arm, the cameras and the
+safety limits. `configs/base/daemon.yaml` says which daemon, profile and camera.
+
+One that sends the tip's position instead of joints says so with an attribute
+`action_space`, as in the table below. Observations have the daemon's modalities
+that it needs, also by the names used in training: `q_meas`, `joints`, `ee`,
+and `image` if `required_modalities`, a perception module or `--camera` asks for
+one. While something needed is missing, the policy is not asked and the arm holds.
 
 ## What an action says
 

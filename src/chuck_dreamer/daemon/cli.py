@@ -1,0 +1,64 @@
+"""``main.py drive``: run a policy on the arm of a daemon."""
+
+from __future__ import annotations
+
+import logging
+
+import click
+
+from ..cli import config_args, override_option
+from ..config import load_composed
+from ..runtime.modalities import ModalityError
+from ..runtime.registry import POLICY_SHORTHANDS
+from .protocol import DaemonError
+
+logger = logging.getLogger(__name__)
+
+
+@click.command("drive")
+@click.option("--policy", default=None,
+              help=f"One of {', '.join(sorted(POLICY_SHORTHANDS))}, or an import path 'pkg.mod:Class' "
+                   "(alias for -o runtime.policy.target=...). Its parameters: -o runtime.policy.params.X=...")
+@click.option("--socket", default=None, help="Of the daemon (alias for -o daemon.socket=...).")
+@click.option("--safety", default=None, help="A safety profile of the daemon (alias for -o daemon.safety_profile=...).")
+@click.option("--camera", default=None, help="The daemon's camera that is the modality `image` (alias for -o daemon.camera=...).")
+@click.option("--rate", "rate_hz", default=None, type=float, help="Actions a second (alias for -o runtime.policy_rate_hz=...).")
+@click.option("--duration", "duration_s", default=None, type=float, help="Seconds until it ends. By default when the policy is done, or never.")
+@click.option("--log/--no-log", "log", default=None, help="Have the daemon record the session (default) or not.")
+@override_option
+@click.pass_context
+def drive_cmd(ctx, policy, socket, safety, camera, rate_hz, duration_s, log, overrides):
+  """Run a policy on the arm of a running daemon (rust/README.md)."""
+  from .client import Daemon
+  from .drive import from_config
+
+  cfg = load_composed(
+    **config_args(ctx),
+    overrides=overrides,
+    aliases={
+      "runtime.policy.target":   None if policy is None else POLICY_SHORTHANDS.get(policy, policy),
+      "daemon.socket":           socket,
+      "daemon.safety_profile":   safety,
+      "daemon.camera":           camera,
+      "runtime.policy_rate_hz":  rate_hz,
+      "runtime.duration_s":      duration_s,
+      "runtime.logging.enabled": log,
+    },
+  ).cfg
+  drive = from_config(cfg)
+  try:
+    daemon = Daemon(cfg.daemon.socket)
+  except OSError as e:
+    raise click.ClickException(f"no daemon on {cfg.daemon.socket}: {e}") from e
+  try:
+    with daemon:
+      drive.run(daemon)
+  except KeyboardInterrupt:
+    logger.info("stopped; the arm holds")
+  except DaemonError as e:
+    hint = " (or give --no-log)" if e.code == "recording_unavailable" else ""
+    raise click.ClickException(f"{e}{hint}") from e
+  except ModalityError as e:
+    raise click.ClickException(str(e)) from e
+  except ConnectionError as e:
+    raise click.ClickException(f"lost the daemon: {e}") from e
