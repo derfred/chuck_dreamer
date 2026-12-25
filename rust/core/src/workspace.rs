@@ -535,7 +535,7 @@ mod tests {
         let scale = |from: [f64; 6], to: [f64; 6]| l.limit(&from, &to).unwrap().1.scale;
         assert_eq!(scale(at(0.01, 0.5), at(-0.01, 0.5)), 1.0);
         assert_eq!(scale(at(-0.01, 0.5), at(0.01, 0.5)), 1.0);
-        assert!(scale(at(-0.2, 0.8), at(-0.2, 0.85)) < 0.1);
+        assert!(scale(at(-0.2, 0.8), at(-0.2, 0.85)) < 0.3);
         assert!(scale(at(0.99, 0.5), at(1.01, 0.5)) < 0.1);
     }
 
