@@ -22,7 +22,7 @@ describe("ArmStatus", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it.each(["braking", "braked"])("shows %s as a warning", (mode) => {
+  it.each(["braking", "braked", "limp"])("shows %s as a warning", (mode) => {
     render(<ArmStatus jetson={{ state: "paused", arm: { mode } }} />);
     expect(badge().textContent).toBe(mode.toUpperCase());
     expect(badge().dataset.level).toBe("warn");

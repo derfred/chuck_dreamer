@@ -108,9 +108,10 @@ export type Video = string | null;
  *
  * NORMAL tracks the policy; BRAKING/BRAKED are a deliberate coast-to-rest (the
  * Jetson `state` reads `paused`); ESTOP is a latched freeze that needs an
- * explicit release (`state` reads `stopped`).
+ * explicit release (`state` reads `stopped`); LIMP is without torque, to be
+ * moved by hand (`state` reads `paused`).
  */
-export type ArmMode = "normal" | "braking" | "braked" | "estop";
+export type ArmMode = "normal" | "braking" | "braked" | "estop" | "limp";
 export type Faults = string[];
 export type EePos = number[];
 export type OutsideByM = number;
@@ -379,7 +380,7 @@ export interface VersionState {
 }
 /**
  * Read-only safety/control view of the arm: the `arm` block of the Jetson's
- * GET /state (chuck_dreamer `runtime.status_server`).
+ * GET /state (chuckd's `[http]`, or chuck_dreamer `runtime.status_server`).
  *
  * Not a field of StateResponse: `jetson` stays an opaque pass-through, and the
  * dashboard validates `jetson.arm` against this model on its own, so a Jetson

@@ -18,6 +18,7 @@ const MODE_STYLE: Record<ArmMode, { color: string; level: "ok" | "warn" | "dange
   braking: { color: "#cc7000", level: "warn" },
   braked: { color: "#cc7000", level: "warn" },
   estop: { color: "#b22222", level: "danger" },
+  limp: { color: "#cc7000", level: "warn" },
 };
 
 // The validated `arm` block of the Jetson pass-through, or null when absent or
