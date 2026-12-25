@@ -11,7 +11,7 @@ use chuck_rt_core::safety::SafetyLimiter;
 use chuck_rt_core::serial::{Calibration, Gains, ServoCalibration};
 use chuck_rt_core::trajectory::TrajectoryConfig;
 use chuck_rt_core::workspace::{ConvexPiece, Face, LimiterConfig, WorkspaceLimiter};
-use nalgebra::Vector3;
+use nalgebra::{Isometry3, Matrix3, UnitQuaternion, Vector3};
 use serde::Deserialize;
 
 use crate::camera::DECODABLE;
@@ -72,6 +72,9 @@ pub struct Arm {
     /// Encoder-zero corrections of this arm's positioning joints.
     #[serde(default)]
     pub fk_dq: [f64; 5],
+    /// Where the table is: the file that `extract-table-to-arm` keeps, or one
+    /// like it. Without it there are no table coordinates.
+    pub table: Option<PathBuf>,
     /// Where the fake arm is when the daemon starts; home if not given.
     pub fake_start: Option<Joints>,
     /// For the driver `feetech`, and only for that.
@@ -259,7 +262,38 @@ fn parse_calibration(text: &str, arm: &Arm) -> Result<(Calibration, [i32; N_SERV
     ))
 }
 
+/// In spite of its name in Python, `table_to_arm`, this goes from the arm to
+/// the table: `p_table = R p_arm + t`, metres.
+#[derive(Debug, Deserialize)]
+struct TableFile {
+    #[serde(rename = "R")]
+    r: [[f64; 3]; 3],
+    t: [f64; 3],
+}
+
+fn parse_table(text: &str) -> Result<Isometry3<f64>, Error> {
+    let TableFile { r, t } = serde_json::from_str(text)?;
+    let r = Matrix3::from_fn(|row, column| r[row][column]);
+    // Written so that NaN fails it.
+    let turns = (r * r.transpose() - Matrix3::identity()).amax() < 1e-6 && r.determinant() > 0.0;
+    if !turns {
+        return Err("R is not a rotation".into());
+    }
+    let turn = UnitQuaternion::from_matrix(&r);
+    Ok(Isometry3::from_parts(t.into(), turn))
+}
+
 impl Arm {
+    /// From arm to table coordinates, if the daemon knows them.
+    pub fn table(&self) -> Result<Option<Isometry3<f64>>, Error> {
+        let Some(path) = &self.table else {
+            return Ok(None);
+        };
+        let within = |e: Error| format!("{}: {e}", path.display());
+        let text = std::fs::read_to_string(path).map_err(|e| within(e.into()))?;
+        Ok(Some(parse_table(&text).map_err(within)?))
+    }
+
     /// The servos to drive, if it has any.
     pub fn servos(&self) -> Result<Option<&Servos>, Error> {
         match (self.driver, &self.feetech, self.fake_start) {
@@ -529,6 +563,7 @@ impl Config {
         if let Some(servos) = &mut cfg.arm.feetech {
             servos.calibration = dir.join(&servos.calibration);
         }
+        cfg.arm.table = cfg.arm.table.map(|t| dir.join(t));
         cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
             camera.device = dir.join(&camera.device);
@@ -736,6 +771,22 @@ mod tests {
         }
         let nameless = format!("{EXAMPLE}\n{}", camera.replace("front", "\"a/b\""));
         assert!(parse(&nameless).unwrap_err().to_string().contains("a/b"));
+    }
+
+    #[test]
+    fn a_table_is_a_rotation_and_a_translation() {
+        let table = |r: &str| parse_table(&format!(r#"{{"R": {r}, "t": [0.1, 0, 0], "n": 5}}"#));
+        let turned = table("[[0, -1, 0], [1, 0, 0], [0, 0, 1]]").unwrap();
+        let p = turned.transform_point(&[0.2, 0.0, 0.3].into());
+        assert!((p - nalgebra::Point3::new(0.1, 0.2, 0.3)).norm() < 1e-12);
+        for bad in [
+            "[[1, 0, 0], [0, 1, 0], [0, 0, -1]]",
+            "[[1, 0, 0], [0, 2, 0], [0, 0, 1]]",
+        ] {
+            assert!(table(bad).unwrap_err().to_string().contains("rotation"));
+        }
+        let missing = EXAMPLE.replace("[recording]", "table = \"nowhere.json\"\n[recording]");
+        assert!(parse(&missing).unwrap().arm.table().is_err());
     }
 
     const SO101: &str = include_str!("../../../configs/daemon/so101.toml");

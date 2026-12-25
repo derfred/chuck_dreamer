@@ -39,6 +39,7 @@ class ActResult:
   accepted:   bool
   reason:     str | None     # "paused" or "stale_observation"
   ik_error_m: float | None   # from a Cartesian target to the point the arm goes to
+  ik_error_rad: float | None = None    # from the orientation asked for, if one was
 
 
 class Daemon:
@@ -94,6 +95,10 @@ class Daemon:
     ``modalities`` are those of ``info["modalities"]`` that observations should
     have. An image, ``camera/...``, is ``(height, width, 3)``, uint8, RGB. If its
     camera is lost later on, observations have it in ``missing`` instead.
+
+    ``action_space`` is one of ``info["action_spaces"]`` and says what
+    :meth:`Arm.act` takes: ``joints``, or the tip in the coordinates of the arm,
+    ``cartesian/arm``, or of the table, ``cartesian/table``.
 
     ``client`` is a name for operators to see. ``profile`` is one of
     ``info["safety_profiles"]``, or ``None`` for the daemon's default.
@@ -207,7 +212,11 @@ class Arm:
     """Head for a target computed from ``obs``.
 
     ``q``, rad, in the action space ``joints``. In a Cartesian one ``pos``, m,
-    and ``jaw``, rad, and optionally ``quat``, ``[w, x, y, z]``.
+    and ``jaw``, rad, and optionally ``quat``, ``[w, x, y, z]``, as in the
+    modality ``tip_quat/...``. The arm has five joints to place the tip: it goes
+    to ``pos`` and turns towards ``quat`` as far as it then can. A target out of
+    reach has it go to the nearest point it finds; ``ik_error_m`` says how far
+    off that is.
 
     An action that comes too late, or while paused, is not accepted, and the
     policy can go on with the next observation. An invalid one raises.
@@ -215,7 +224,8 @@ class Arm:
     r = self.daemon.request(
       "act", obs=obs.id, q=_floats(q), pos=_floats(pos), quat=_floats(quat),
       jaw=None if jaw is None else float(jaw))
-    return ActResult(accepted=r["accepted"], reason=r["reason"], ik_error_m=r["ik_error_m"])
+    return ActResult(accepted=r["accepted"], reason=r["reason"], ik_error_m=r["ik_error_m"],
+                     ik_error_rad=r["ik_error_rad"])
 
   def log(self, obs: Observation, **metrics: Any) -> None:
     """Add numbers, strings and arrays about ``obs`` to the recording.

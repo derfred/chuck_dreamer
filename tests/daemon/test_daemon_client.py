@@ -21,7 +21,7 @@ def test_discovery_names_what_a_session_can_ask_for(sock):
   with Daemon(sock) as daemon:
     info = daemon.info
     assert info["protocol"] == protocol.VERSION
-    assert info["action_spaces"] == ["joints"]
+    assert info["action_spaces"] == ["joints", "cartesian/arm"]
     assert info["default_profile"] == "careful"
     assert info["safety_profiles"]["careful"]["workspace"]["upper"] == [0.45, 0.20, 0.30]
     assert info["safety_profiles"]["unboxed"]["workspace"] is None

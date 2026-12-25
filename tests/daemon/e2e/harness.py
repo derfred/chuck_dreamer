@@ -271,6 +271,7 @@ class Rig:
     think_s: float = 0.0,
     modalities: Sequence[str] = ("joints",),
     recording: Any = False,
+    action_space: str = "joints",
     **params: Any,
   ) -> PolicyProcess:
     """Start one of ``policies.py``. It thinks for ``think_s`` before each action."""
@@ -280,7 +281,7 @@ class Rig:
     params  = json.loads(json.dumps(params, default=np.ndarray.tolist))
     process = PolicyProcess(self.chuckd.sock, account, {
       "policy": policy, "rate_hz": rate_hz, "profile": profile, "think_s": think_s,
-      "modalities": list(modalities), "recording": recording, **params})
+      "modalities": list(modalities), "recording": recording, "action_space": action_space, **params})
     self.policies.append(process)
     return process
 

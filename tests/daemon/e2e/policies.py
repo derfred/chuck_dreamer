@@ -22,8 +22,8 @@ from chuck_dreamer.daemon import Arm, Daemon, DaemonError, Observation
 
 ENDED_BY_DAEMON = 3
 
-# From an observation to a target, or None when done.
-Policy = Callable[[Observation], "np.ndarray | None"]
+# From an observation to joints, or the other arguments of `Arm.act`, or None when done.
+Policy = Callable[[Observation], "np.ndarray | dict[str, Any] | None"]
 
 
 def reach(arm: Arm, *, goals: Sequence[Sequence[float]], tolerance: float = 1e-3) -> Policy:
@@ -53,6 +53,29 @@ def sway(arm: Arm, *, joint: int, amplitude: float, hz: float, for_s: float) -> 
   return policy
 
 
+def visit(arm: Arm, *, points: Sequence[Sequence[float]], jaw: float, tip: str = "tip/arm",
+          quat: Sequence[float] | None = None, tolerance: float = 2e-3, for_s: float = 60.0) -> Policy:
+  """Take the tip to each point in turn; done at the last, or when time is up."""
+  left = [np.array(p) for p in points]
+
+  def policy(obs: Observation) -> dict[str, Any] | None:
+    while left and np.linalg.norm(obs[tip] - left[0]) < tolerance and abs(obs["joints"][5] - jaw) < 0.02:
+      left.pop(0)
+    if not left or (obs.t or 0.0) > for_s:
+      return None
+    return {"pos": left[0], "quat": quat, "jaw": jaw}
+  return policy
+
+
+def circle(arm: Arm, *, center: Sequence[float], radius: float, period_s: float, for_s: float) -> Policy:
+  """Take the tip round and round, a new target every step."""
+  def policy(obs: Observation) -> dict[str, Any] | None:
+    a = 2 * np.pi * (obs.t or 0.0) / period_s
+    p = np.array(center) + [0.0, radius * np.sin(a), radius * (1 - np.cos(a))]
+    return {"pos": p, "jaw": arm.start_q[5]} if (obs.t or 0.0) < for_s else None
+  return policy
+
+
 def follow(arm: Arm, *, camera: str, reach_rad: float) -> Policy:
   """Pan towards the brightest column of an image, for ever. Without an image,
   stay: the target is where the arm is."""
@@ -75,7 +98,7 @@ def crash(arm: Arm, *, goal: Sequence[float], after_s: float) -> Policy:
   return policy
 
 
-POLICIES: dict[str, Callable[..., Policy]] = {f.__name__: f for f in (reach, lean, sway, follow, crash)}
+POLICIES: dict[str, Callable[..., Policy]] = {f.__name__: f for f in (reach, lean, sway, visit, circle, follow, crash)}
 
 
 def main(
@@ -88,6 +111,7 @@ def main(
   think_s: float,
   modalities: Sequence[str] = ("joints",),
   recording: Any = False,
+  action_space: str = "joints",
   **params: Any,
 ) -> int:
   with open(account, "w", buffering=1) as out:     # by line, to be read while we run
@@ -97,7 +121,7 @@ def main(
     try:
       with Daemon(socket) as daemon, daemon.session(
           policy, rate_hz=rate_hz, profile=profile, modalities=modalities,
-          recording=recording) as arm:
+          recording=recording, action_space=action_space) as arm:
         note("session", id=arm.id, profile=arm.profile, start_q=arm.start_q.tolist(), recording=arm.recording)
         decide = POLICIES[policy](arm, **params)
         for obs in arm.steps():
@@ -105,11 +129,14 @@ def main(
           if target is None:
             break
           time.sleep(think_s)
-          result = arm.act(obs, target)
-          if recording:
-            arm.log(obs, distance=float(np.abs(target - obs["joints"]).max()), says="on my way",
+          fields = target if isinstance(target, dict) else {"q": target}
+          result = arm.act(obs, **fields)
+          if recording and "q" in fields:
+            arm.log(obs, distance=float(np.abs(fields["q"] - obs["joints"]).max()), says="on my way",
                     mask=np.eye(4, dtype=np.uint8))
-          note("step", at=time.monotonic(), obs=obs.id, t=obs.t, q=obs["joints"].tolist(), target=target.tolist(),
+          wanted = np.asarray(fields.get("q", fields.get("pos")))
+          note("step", at=time.monotonic(), obs=obs.id, t=obs.t, q=obs["joints"].tolist(), target=wanted.tolist(),
+               ik_error_m=result.ik_error_m, ik_error_rad=result.ik_error_rad,
                accepted=result.accepted, reason=result.reason, missing=obs.missing)
     except (DaemonError, OSError) as e:
       note("ended", code=getattr(e, "code", "disconnected"), message=str(e))

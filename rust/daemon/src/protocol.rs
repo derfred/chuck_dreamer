@@ -93,6 +93,7 @@ pub struct Observe {
 }
 
 /// A target: `q`, or `pos` with `jaw` and maybe `quat`, by action space.
+/// Metres and radians.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Act {
@@ -321,8 +322,10 @@ pub struct ActResult {
     pub accepted: bool,
     /// Why not. The policy may go on with a new observation.
     pub reason: Option<Refusal>,
-    /// How far the nearest reachable point is from a Cartesian target.
+    /// How far the nearest reachable point is from a Cartesian target, and how
+    /// far the tip is turned from the orientation asked for.
     pub ik_error_m: Option<f64>,
+    pub ik_error_rad: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -161,6 +161,22 @@ impl ArmFk {
         pose
     }
 
+    /// Where the tip is and how it is turned, arm frame, metres.
+    pub fn pose(&self, q: &JointVec) -> Isometry3<f64> {
+        self.walk(q, |_, _| {})
+    }
+
+    /// d(rotation of the tip)/d(q), in arm-frame axes: the joints' axes.
+    pub fn angular_jacobian(&self, q: &JointVec) -> Matrix3x5<f64> {
+        let mut axes = [Vector3::zeros(); N_POSITIONING];
+        self.walk(q, |m, pose| {
+            if !m.prismatic {
+                axes[m.slot] = pose.rotation * m.axis.into_inner();
+            }
+        });
+        Matrix3x5::from_columns(&axes)
+    }
+
     /// Positions of the joint frames and, last, the tip.
     pub fn joint_positions(&self, q: &JointVec) -> [Vector3<f64>; N_POSITIONING + 1] {
         let mut out = [Vector3::zeros(); N_POSITIONING + 1];
@@ -279,6 +295,10 @@ mod tests {
             hi[i] += h;
             lo[i] -= h;
             let d = (fk.tip(&hi) - fk.tip(&lo)) / (2.0 * h);
+            assert!((d - j.column(i)).norm() < 1e-8, "joint {i}");
+            let turn = fk.pose(&hi).rotation * fk.pose(&lo).rotation.inverse();
+            let d = turn.scaled_axis() / (2.0 * h);
+            let j = fk.angular_jacobian(&q);
             assert!((d - j.column(i)).norm() < 1e-8, "joint {i}");
         }
     }
