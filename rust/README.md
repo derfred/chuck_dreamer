@@ -11,6 +11,8 @@ It is being built up next to the in-process runtime of
 `src/chuck_dreamer/runtime/`, which it will replace. So far it drives only a
 fake arm, which lands on every command. It takes joint targets, offers the
 modalities `joints` and `tip/arm`, and drops what policies log.
+[FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
+and which end-to-end tests cover it.
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml -- configs/daemon/fake.toml

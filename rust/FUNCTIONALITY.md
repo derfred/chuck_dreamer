@@ -1,0 +1,90 @@
+# Functionality of the runtime
+
+What the runtime does, where each part goes in the split into daemon and
+policy, how far the port is, and which end-to-end test covers it. Update it
+along with the code.
+
+The daemon owns the hardware and everything that must still work when the policy
+is dead, slow or wrong. The policy process owns what needs Python or a GPU, or
+changes from one experiment to the next.
+
+**State:** `done`, `partly`, `open` (still to be ported), or `-` where the port
+has nothing to do. **Test:** in `tests/daemon/e2e/`, without the `test_` of file
+and function; empty where there is none.
+
+## A. Control and safety
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| A1 | Control loop at a fixed rate, overrun detection | daemon | done | all of them run on it; overruns are not tested |
+| A2 | Latest setpoint wins; sequence number and age of actions | daemon | done | `failing_policies`: `a_policy_too_slow_for_its_observations_moves_nothing` |
+| A3 | Trajectory planning within velocity and acceleration limits | daemon | partly: long moves exceed the speed limit | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`, `a_faster_policy_does_not_make_the_arm_faster` (expected to fail), `the_arm_follows_a_moving_target` |
+| A4 | Coast to a stop and hold when setpoints run out | daemon | done | `failing_policies`: `a_stalled_policy_stops_the_arm_and_may_go_on` |
+| A5 | Modes: normal, braking, braked, e-stop with latch and release | daemon | done | `operator`: `an_estop_freezes_the_arm_and_ends_the_policy` |
+| A6 | Joint limits; clamping when the measurement is stale | daemon | done | `safety`: `targets_beyond_the_joint_limits_end_at_the_limits`; stale measurements only in unit tests |
+| A7 | Workspace box: slowdown, inset, breach e-stop, home funnel | daemon | partly: no funnel | `safety`: `the_tip_stops_at_the_wall_and_comes_back`, `the_same_goal_is_reached_without_a_box` |
+| A8 | Forward kinematics from the URDF, with offsets per arm | daemon; policies may use the Python one | done | the box tests compute the tip with Pinocchio; offsets are not tested |
+| A9 | Checks at startup | daemon | partly: an arm outside its box e-stops, a home outside it is not noticed | `safety`: `an_arm_found_outside_its_box_does_not_move` |
+
+## B. Arm hardware
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| B1 | Feetech bus: block reads, position writes, read budget | daemon | open | |
+| B2 | Health flags: temperature, load, voltage, bus errors, stale position | daemon | open | |
+| B3 | Units and jaw mapping, from lerobot's calibration file | daemon | open | |
+| B4 | Servo gains, torque on and off, limp on exit | daemon | open | |
+| B5 | Interactive calibration (lerobot) | separate Python tool | - | |
+| B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool, needs G5 | open | |
+
+## C. Sensors and perception
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | open | |
+| C2 | Leader arm, with age and health | daemon | open | |
+| C3 | Scripted and fake leaders | policy | open | |
+| C4 | Perception, including the SAM2 object localizer | policy | open | |
+| C5 | Pose of the end effector | daemon | partly: position in the arm frame only | |
+| C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does` |
+
+## D. Policy
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| D1 | Policy loop and pacing | policy, in the client | done | `motion`: `a_policy_takes_the_arm_through_its_goals`, `a_policy_runs_at_its_own_rate`, `a_policy_may_take_its_time_to_think` |
+| D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy | open: not adapted to the client | the tests bring policies of their own |
+| D3 | Loading policies by import path | policy | open | |
+| D4 | Cartesian actions and IK, in arm or table coordinates | daemon; joints remain an option | open | |
+
+## E. Simulation
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| E1 | Fake arm that lands on every command | daemon | done | all of them use it |
+| E2 | Simulated SO-101 with servo and bus timing | behind a simulated serial port | open | |
+| E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | separate process, talks to the daemon | open | |
+
+## F. Operations
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| F1 | Telemetry of every tick, and events | daemon | partly: events are logged, the rest is dropped | |
+| F2 | Recordings: naming, metadata, flush on stop | daemon | open | |
+| F3 | Metrics from the policy in the recording | policy sends, daemon records | partly: checked, then dropped | |
+| F4 | HTTP status and buttons for fessel | daemon | open | |
+| F5 | Configuration of arm, cameras and safety | daemon, TOML | partly: what exists so far | |
+| F6 | Startup and shutdown in order | each its own | done | `lifecycle`: all; `failing_policies`: `ctrl_c_ends_a_policy_and_not_the_daemon` |
+
+## G. New with the daemon
+
+| # | Function | Where | State | Test |
+|---|---|---|---|---|
+| G1 | Sessions: one policy at a time; brake and hold when it is gone | daemon | done | `operator`: `the_arm_has_one_policy_at_a_time`; `failing_policies`: `a_killed_policy_leaves_the_arm_at_rest`, `a_policy_that_crashes_leaves_the_arm_at_rest`, `a_policy_silent_for_too_long_loses_the_arm`; `motion`: `policies_come_and_go` |
+| G2 | Policy timeout | daemon | done | see A4 |
+| G3 | Refusing invalid actions; an e-stop when the control loop fails | daemon | done | `failing_policies`: `a_policy_with_nonsense_for_actions_moves_nothing`; the failing loop only in `rust/daemon/tests` |
+| G4 | Pause, e-stop, release and taking the arm away, from any connection | daemon | partly: no command line tool | `operator`: `a_pause_holds_the_arm_until_it_is_resumed`, `an_operator_can_take_the_arm_away`, `onlookers_do_not_disturb_the_policy` |
+| G5 | Limp mode, to move the arm by hand | daemon | open | |
+| G6 | Changing the configuration while running | daemon | open | |
+| G7 | Network: transport, authentication, image compression | both | open | |
+| G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |
