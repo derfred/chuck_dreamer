@@ -9,8 +9,7 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 
 It is being built up next to the in-process runtime of
 `src/chuck_dreamer/runtime/`, which it will replace. So far it takes
-joint targets, offers the modalities `joints`, `tip/arm` and one per camera, and
-drops what policies log.
+joint targets, offers the modalities `joints`, `tip/arm` and one per camera.
 [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
 and which end-to-end tests cover it.
 
@@ -81,6 +80,27 @@ uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
   in `missing` instead, and no session that wants it starts. The arm does not
   stop for that: the policy decides. The daemon keeps trying to open the camera,
   and `status` says what is wrong.
+
+## Recordings
+
+A session that asks for it is recorded to one Rerun file in `recording.dir`:
+
+```python
+daemon.session("my_policy", rate_hz=10, recording={"prefix": "lift", "metadata": {"task": "cube"}})
+# lift-episode-20261225-201500.rrd
+```
+
+| Entity | |
+|---|---|
+| `control/...`, `world/ee_tip` | Every tick: measured and commanded joints, target, tip, mode, timing, servo health |
+| `events` | What happened: mode changes, e-stops, faults, refused actions |
+| `obs/...`, `camera/...` | What the policy was given. An image is kept as the camera sent it, and only once |
+| `policy/...` | Its actions, and how old the observation was each time |
+| `metrics/...` | What it passed to `arm.log` |
+| `metadata/...` | The daemon's config, the session, and what the policy gave |
+
+It goes on until the arm is at rest, also when the policy crashes or the daemon
+is told to end.
 
 ## What holds
 

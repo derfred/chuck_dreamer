@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
 use chuckd::config::{Config, Error};
 use chuckd::log::Log;
+use chuckd::recording::Recorder;
 use chuckd::session::Daemon;
 use chuckd::{arm, camera, server};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -35,7 +37,12 @@ fn run(config: &Path) -> Result<(), Error> {
     // touched the arm.
     let cameras = camera::open(&cfg.cameras)?;
     let backend = arm::open(&cfg.arm)?;
-    let daemon = Daemon::start(cfg, backend, cameras, Log::start()?)?;
+    let about = BTreeMap::from([
+        ("daemon_config".into(), std::fs::read_to_string(config)?),
+        ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
+    ]);
+    let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
+    let daemon = Daemon::start(cfg, backend, cameras, recorder)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
     eprintln!("chuckd: ready on {}", socket.display());
 

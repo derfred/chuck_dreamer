@@ -180,6 +180,24 @@ impl Array {
         }
     }
 
+    /// The elements, in order.
+    pub fn to_f64(&self) -> Vec<f64> {
+        let d = &self.data;
+        match self.dtype {
+            Dtype::Bool | Dtype::U8 => d.iter().map(|&x| x.into()).collect(),
+            Dtype::F32 => (d
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b).into()))
+            .collect(),
+            Dtype::I64 => (d.as_chunks().0.iter())
+                .map(|&b| i64::from_le_bytes(b) as f64)
+                .collect(),
+            Dtype::F64 => (d.as_chunks().0.iter().map(|&b| f64::from_le_bytes(b))).collect(),
+        }
+    }
+
     /// Whether `data` is as long as `shape` says.
     pub fn is_consistent(&self) -> bool {
         self.shape
@@ -333,6 +351,8 @@ pub struct SessionInfo {
     pub client: String,
     /// Since it started, pauses included.
     pub held_s: f64,
+    /// The name of its recording, if it has one.
+    pub recording: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -643,6 +663,19 @@ mod tests {
         for cut in [2, 5] {
             assert!(read_frame(&mut &wire[..cut], 3).is_err(), "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn an_arrays_elements_are_little_endian() {
+        let array = |dtype, data: &[u8]| Array {
+            dtype,
+            shape: vec![data.len() / Dtype::size(dtype)],
+            data: data.to_vec(),
+        };
+        assert_eq!(array(Dtype::Bool, &[1, 0]).to_f64(), [1.0, 0.0]);
+        assert_eq!(array(Dtype::F32, &1.5f32.to_le_bytes()).to_f64(), [1.5]);
+        assert_eq!(array(Dtype::I64, &(-2i64).to_le_bytes()).to_f64(), [-2.0]);
+        assert_eq!(Array::vector(&[0.1, 7.0]).to_f64(), [0.1, 7.0]);
     }
 
     #[test]

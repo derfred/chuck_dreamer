@@ -87,6 +87,7 @@ def main(
   profile: str | None,
   think_s: float,
   modalities: Sequence[str] = ("joints",),
+  recording: Any = False,
   **params: Any,
 ) -> int:
   with open(account, "w", buffering=1) as out:     # by line, to be read while we run
@@ -95,8 +96,9 @@ def main(
 
     try:
       with Daemon(socket) as daemon, daemon.session(
-          policy, rate_hz=rate_hz, profile=profile, modalities=modalities) as arm:
-        note("session", id=arm.id, profile=arm.profile, start_q=arm.start_q.tolist())
+          policy, rate_hz=rate_hz, profile=profile, modalities=modalities,
+          recording=recording) as arm:
+        note("session", id=arm.id, profile=arm.profile, start_q=arm.start_q.tolist(), recording=arm.recording)
         decide = POLICIES[policy](arm, **params)
         for obs in arm.steps():
           target = decide(obs)
@@ -104,6 +106,9 @@ def main(
             break
           time.sleep(think_s)
           result = arm.act(obs, target)
+          if recording:
+            arm.log(obs, distance=float(np.abs(target - obs["joints"]).max()), says="on my way",
+                    mask=np.eye(4, dtype=np.uint8))
           note("step", at=time.monotonic(), obs=obs.id, t=obs.t, q=obs["joints"].tolist(), target=target.tolist(),
                accepted=result.accepted, reason=result.reason, missing=obs.missing)
     except (DaemonError, OSError) as e:

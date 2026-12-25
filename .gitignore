@@ -115,3 +115,4 @@ store
 docs/
 .kanbots/
 tmp
+/runtime_logs/
