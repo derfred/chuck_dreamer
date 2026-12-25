@@ -289,24 +289,8 @@ class Runtime:
     if leader_cfg is None or not bool(leader_cfg.get("enabled")):
       return None
 
-    target               = str(leader_cfg.target)
-    params               = _params_dict(leader_cfg.get("params"))
-    lower, upper         = self.backend.joint_limits()
-    jaw_lo               = float(lower[-1])
-    jaw_hi               = float(upper[-1])
-    spec: dict[str, Any] = {"target": target, "params": params}
-
-    # One construction contract (LeaderReader docstring): the resolved jaw
-    # bounds are injected on *every* path, so a config-aware reader can never
-    # silently miss the safety envelope. from_config is preferred (it also
-    # absorbs params leaked from a previous target after a config merge);
-    # readers without one get a direct construct with the same injection.
-    factory     = import_symbol(target)
-    from_config = getattr(factory, "from_config", None)
-    if callable(from_config):
-      return cast("LeaderReader",
-                  from_config(self.cfg, jaw_lower=jaw_lo, jaw_upper=jaw_hi, **params))
-    return cast("LeaderReader", construct(spec, jaw_lower=jaw_lo, jaw_upper=jaw_hi))
+    lower, upper = self.backend.joint_limits()
+    return build_leader(self.cfg, float(lower[-1]), float(upper[-1]))
 
   def _build_sensors(self, rt: DictConfig) -> "list[Sensor]":
     """Construct the configured camera sensors (spec §3.1).
@@ -449,6 +433,25 @@ def _to_yaml(node) -> str:
   except Exception:                                      # noqa: BLE001
     # An interpolation that does not resolve yet must not cost the recording.
     return OmegaConf.to_yaml(node)
+
+
+def build_leader(cfg: DictConfig, jaw_lower: float, jaw_upper: float) -> "LeaderReader":
+  """The reader under ``runtime.leader``, whether enabled or not."""
+  leader_cfg           = cfg.runtime.leader
+  target               = str(leader_cfg.target)
+  params               = _params_dict(leader_cfg.get("params"))
+  spec: dict[str, Any] = {"target": target, "params": params}
+
+  # One construction contract (LeaderReader docstring): the resolved jaw
+  # bounds are injected on *every* path, so a config-aware reader can never
+  # silently miss the safety envelope. from_config is preferred (it also
+  # absorbs params leaked from a previous target after a config merge);
+  # readers without one get a direct construct with the same injection.
+  factory     = import_symbol(target)
+  from_config = getattr(factory, "from_config", None)
+  if callable(from_config):
+    return cast("LeaderReader", from_config(cfg, jaw_lower=jaw_lower, jaw_upper=jaw_upper, **params))
+  return cast("LeaderReader", construct(spec, jaw_lower=jaw_lower, jaw_upper=jaw_upper))
 
 
 def recording_metadata(cfg: DictConfig) -> dict[str, str]:

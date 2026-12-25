@@ -69,7 +69,8 @@ One that sends the tip's position instead of joints says so with an attribute
 `action_space`, as in the table below. Observations have the daemon's modalities
 that it needs, also by the names used in training: `q_meas`, `joints`, `ee`,
 and `image` if `required_modalities`, a perception module or `--camera` asks for
-one. While something needed is missing, the policy is not asked and the arm holds.
+one. A policy can also name what it needs in an attribute `requires`. While
+something needed is missing, the policy is not asked and the arm holds.
 
 ## What an action says
 
@@ -114,6 +115,20 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
   `stale_after_s` without a position it is `STALE_Q`, and the arm stops. After
   `lost_after_s` the control loop fails: there is no reconnecting, since servos
   that were without power have lost their torque and settings.
+
+## The leader arm
+
+A table `[leader]` with `port` and `calibration` (lerobot's file of the leader)
+is offered as the modality `leader`: joint positions, rad, with the gripper's
+range mapped onto that of the arm. The leader goes limp and stays so.
+`python main.py drive --policy manual` follows it.
+
+At the start, and after the leader was lost, the arm goes to where the leader is
+at the speed of the safety profile. A pose older than `stale_after_s` (0.2 s) is
+not given to policies, so the arm stops when the leader is unplugged. It is
+opened again until it is back.
+
+A leader on the computer of the policy goes under `runtime.leader`, as before.
 
 ## Cameras
 

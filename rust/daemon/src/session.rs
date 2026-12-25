@@ -24,6 +24,7 @@ use nalgebra::{Isometry3, Quaternion, UnitQuaternion};
 
 use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
+use crate::leader::{self, Leader};
 use crate::protocol::{
     Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
     Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Refusal, Reply, Request,
@@ -53,6 +54,7 @@ pub struct Daemon {
     control: ControlLoop,
     channel: Arc<Channel>,
     cameras: Cameras,
+    leader: Option<Arc<Leader>>,
     recorder: Arc<Recorder>,
     state: Mutex<State>,
 }
@@ -110,6 +112,7 @@ impl Daemon {
         cfg: Config,
         backend: Box<dyn Backend>,
         cameras: Cameras,
+        leader: Option<Arc<Leader>>,
         recorder: Recorder,
     ) -> Result<Arc<Self>, Error> {
         let recorder = Arc::new(recorder);
@@ -137,6 +140,7 @@ impl Daemon {
             control,
             channel,
             cameras,
+            leader,
             recorder,
             state: Mutex::new(State {
                 session: None,
@@ -257,6 +261,7 @@ impl Daemon {
             modalities.insert(orientation.into(), modality(4, "1", Some(frame), turn));
         }
         modalities.extend((self.cameras.iter()).map(|(name, c)| (name.clone(), c.modality())));
+        modalities.extend((self.leader.iter()).map(|l| (leader::MODALITY.into(), l.modality())));
         Discovery {
             protocol: VERSION,
             version: env!("CARGO_PKG_VERSION"),
@@ -296,7 +301,7 @@ impl Daemon {
     }
 
     /// Refuse a session that could not see what it needs from the start.
-    fn check_cameras(&self, wanted: &[String]) -> Result<(), Fault> {
+    fn check_sources(&self, wanted: &[String]) -> Result<(), Fault> {
         let now = clock::monotonic();
         for (name, camera) in &self.cameras {
             if wanted.contains(name) && camera.frame(now).is_none() {
@@ -305,6 +310,15 @@ impl Daemon {
                 let message = format!("{name} has no image: {why}");
                 return Err(Fault::new(Code::ModalityUnavailable, message));
             }
+        }
+        if let Some(leader) = &self.leader
+            && wanted.iter().any(|m| m == leader::MODALITY)
+            && leader.sample(now).is_none()
+        {
+            let why = leader.status().trouble;
+            let why = why.unwrap_or_else(|| "its last pose is too old".into());
+            let message = format!("the leader does not answer: {why}");
+            return Err(Fault::new(Code::ModalityUnavailable, message));
         }
         Ok(())
     }
@@ -321,7 +335,7 @@ impl Daemon {
         let name = r.profile.as_ref().unwrap_or(&self.cfg.safety.default);
         let profile = self.profile(name)?;
         self.check_modalities(&r.modalities)?;
-        self.check_cameras(&r.modalities)?;
+        self.check_sources(&r.modalities)?;
         if !self.action_spaces().contains(&r.action_space) {
             let message = "the daemon does not know where the table is: arm.table is not set";
             return Err(Fault::new(Code::ActionSpaceUnavailable, message));
@@ -436,6 +450,7 @@ impl Daemon {
     fn sample(&self, modality: &str, state: &ControlState, now: f64) -> Option<Sample> {
         let value = match modality {
             JOINT_POSITIONS => Array::vector(&state.q),
+            leader::MODALITY => return self.leader.as_ref()?.sample(now),
             _ => {
                 let of = |names: [&str; 2]| names.iter().position(|n| *n == modality);
                 let tip = self.fk.pose(&positioning(&state.q));
@@ -493,6 +508,7 @@ impl Daemon {
             cameras: (self.cameras.iter())
                 .map(|(name, c)| (name.clone(), c.status()))
                 .collect(),
+            leader: self.leader.as_ref().map(|l| l.status()),
             failure: self.control.failure(),
         }
     }

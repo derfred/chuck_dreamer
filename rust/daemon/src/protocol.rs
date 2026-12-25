@@ -348,14 +348,15 @@ pub struct Status {
     pub last_session: Option<EndedSession>,
     pub estop: Option<EstopInfo>,
     /// By modality.
-    pub cameras: BTreeMap<String, CameraStatus>,
+    pub cameras: BTreeMap<String, SourceStatus>,
+    pub leader: Option<SourceStatus>,
     /// Why the control loop has ended. Only a restart helps.
     pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CameraStatus {
-    /// Of the last frame, however old.
+pub struct SourceStatus {
+    /// Of the last frame or pose, however old.
     pub age_s: Option<f64>,
     /// What has gone wrong since.
     pub trouble: Option<String>,
