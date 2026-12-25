@@ -19,7 +19,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::config::{self, CameraDriver, Error};
-use crate::protocol::{Array, CameraStatus, Dtype, Modality, Sample};
+use crate::protocol::{Array, Dtype, Modality, Sample, SourceStatus};
 
 /// What `decode` reads, best first. MJPG lets a USB camera deliver large images
 /// at its full rate.
@@ -143,10 +143,10 @@ impl Camera {
         (frame.age(now) <= self.cfg.stale_after_s).then(|| Arc::clone(frame))
     }
 
-    pub fn status(&self) -> CameraStatus {
+    pub fn status(&self) -> SourceStatus {
         let latest = self.latest();
         let now = clock::monotonic();
-        CameraStatus {
+        SourceStatus {
             age_s: latest.frame.as_ref().map(|f| f.age(now)),
             trouble: latest.trouble.clone(),
         }

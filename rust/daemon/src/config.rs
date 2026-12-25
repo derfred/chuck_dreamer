@@ -44,6 +44,8 @@ pub struct Config {
     /// The camera `x` is offered as the modality `camera/x`.
     #[serde(default)]
     pub cameras: BTreeMap<String, Camera>,
+    /// Offered as the modality `leader`.
+    pub leader: Option<Leader>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -234,10 +236,58 @@ impl Servos {
 
     /// The arm's calibration, and the homing offsets its servos should have.
     pub fn calibration(&self, arm: &Arm) -> Result<(Calibration, [i32; N_SERVOS]), Error> {
-        let within = |e: Error| format!("{}: {e}", self.calibration.display());
-        let text = std::fs::read_to_string(&self.calibration).map_err(|e| within(e.into()))?;
-        parse_calibration(&text, arm).map_err(|e| within(e).into())
+        calibration(&self.calibration, arm)
     }
+}
+
+/// A second SO-101 that a person moves, for the first to follow.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leader {
+    pub port: String,
+    /// lerobot's calibration file of the leader. The range of its gripper is
+    /// mapped onto that of the arm's.
+    pub calibration: PathBuf,
+    #[serde(default = "baudrate")]
+    pub baudrate: u32,
+    #[serde(default = "timeout_s")]
+    pub timeout_s: f64,
+    #[serde(default = "leader_rate_hz")]
+    pub rate_hz: f64,
+    /// An older pose does not count as where it is.
+    #[serde(default = "leader_stale_after_s")]
+    pub stale_after_s: f64,
+}
+
+fn leader_rate_hz() -> f64 {
+    50.0
+}
+
+fn leader_stale_after_s() -> f64 {
+    0.2
+}
+
+impl Leader {
+    fn check(&self, arm: Option<&Servos>) -> Result<(), Error> {
+        positive("leader.timeout_s", self.timeout_s)?;
+        positive("leader.rate_hz", self.rate_hz)?;
+        positive("leader.stale_after_s", self.stale_after_s)?;
+        if self.stale_after_s <= 1.0 / self.rate_hz {
+            return Err("leader.stale_after_s is shorter than the time between two reads".into());
+        }
+        if arm.is_some_and(|a| a.port == self.port) {
+            return Err(format!("the leader and the arm are both on {}", self.port).into());
+        }
+        Ok(())
+    }
+}
+
+/// From lerobot's file, with the homing offsets the servos should have. The jaw
+/// has the range it has in `arm`.
+pub fn calibration(file: &Path, arm: &Arm) -> Result<(Calibration, [i32; N_SERVOS]), Error> {
+    let within = |e: Error| format!("{}: {e}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|e| within(e.into()))?;
+    parse_calibration(&text, arm).map_err(|e| within(e).into())
 }
 
 fn parse_calibration(text: &str, arm: &Arm) -> Result<(Calibration, [i32; N_SERVOS]), Error> {
@@ -563,6 +613,9 @@ impl Config {
         if let Some(servos) = &mut cfg.arm.feetech {
             servos.calibration = dir.join(&servos.calibration);
         }
+        if let Some(leader) = &mut cfg.leader {
+            leader.calibration = dir.join(&leader.calibration);
+        }
         cfg.arm.table = cfg.arm.table.map(|t| dir.join(t));
         cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
@@ -579,8 +632,12 @@ impl Config {
             positive("control.read_budget_s", budget)?;
         }
         let arm = &self.arm;
-        if let Some(servos) = arm.servos()? {
+        let servos = arm.servos()?;
+        if let Some(servos) = servos {
             servos.check()?;
+        }
+        if let Some(leader) = &self.leader {
+            leader.check(servos)?;
         }
         let poses = [
             ("home", Some(&arm.home)),
@@ -797,6 +854,24 @@ mod tests {
         assert!(cfg.arm.servos().unwrap().is_some());
         let bad = SO101.replace("\"feetech\"", "\"fake\"");
         assert!(parse(&bad).unwrap_err().to_string().contains("fake"));
+    }
+
+    #[test]
+    fn mistakes_about_the_leader_are_refused() {
+        let with = |more: &str| {
+            let leader = "[leader]\ncalibration = \"leader.json\"\n";
+            parse(&format!("{SO101}\n{leader}{more}"))
+        };
+        assert!(with("port = \"/dev/ttyACM1\"").is_ok());
+        for (more, about) in [
+            ("port = \"/dev/ttyACM0\"", "both on"),
+            ("port = \"/dev/x\"\nrate_hz = 2", "stale_after_s"),
+            ("port = \"/dev/x\"\nrate_hz = nan", "rate_hz"),
+            ("port = \"/dev/x\"\nhome = 1", "home"),
+        ] {
+            let e = with(more).unwrap_err().to_string();
+            assert!(e.contains(about), "{e}");
+        }
     }
 
     #[test]

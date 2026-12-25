@@ -43,6 +43,12 @@ fps    = 30.0
 stale_after_s = 0.5       # an older image is not given to policies
 description = "the table, from the front"
 
+# A second arm that a person moves, for this one to follow. Offered as `leader`.
+# [leader]
+# port = "/dev/ttyACM1"
+# calibration = "leader_calibration.json"   # of lerobot, .../teleoperators/so_leader/<id>.json
+# stale_after_s = 0.2     # an older pose is not given to policies
+
 [recording]
 dir = "../../runtime_logs/rrd"   # one .rrd per session that asks for it
 

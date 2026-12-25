@@ -43,8 +43,8 @@ with the fake arm and with simulated servos.
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
 | C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test |
-| C2 | Leader arm, with age and health | daemon | open | |
-| C3 | Scripted and fake leaders | policy | open | |
+| C2 | Leader arm, with age and health | daemon | done, but not yet run with a real leader | `leader`: `the_arm_follows_the_leader`, `a_lost_leader_stops_the_arm_until_it_is_back`, `only_who_needs_the_leader_is_refused_without_it`, `a_leader_that_is_not_the_calibrated_one_is_refused` |
+| C3 | Scripted and fake leaders | policy, `runtime.leader` | done | `leader`: `a_policy_can_bring_a_leader_of_its_own` |
 | C4 | Perception, including the SAM2 object localizer | policy | done; the localizer itself has not run with the daemon | `drive`: `a_policy_acts_on_what_perception_finds` |
 | C5 | Pose of the end effector | daemon | done, in arm and table coordinates | `cartesian`: `the_pose_of_the_tip_is_told_in_both_frames` |
 | C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does`; `cameras`: `the_daemon_tells_what_its_cameras_offer`, `the_age_of_an_image_counts_from_when_it_was_taken` |
@@ -54,7 +54,7 @@ with the fake arm and with simulated servos.
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
 | D1 | Policy loop and pacing | policy, in the client | done | `motion`: `a_policy_takes_the_arm_through_its_goals`, `a_policy_runs_at_its_own_rate`, `a_policy_may_take_its_time_to_think` |
-| D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy, `main.py drive` | partly: all but teleop | `drive`: one test for each |
+| D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy, `main.py drive` | done | `drive`: one test for each; teleop: `leader` |
 | D3 | Loading policies by import path | policy, `main.py drive` | done | `drive`: all, `a_config_file_says_what_to_run_and_the_recording_keeps_it` |
 | D4 | Cartesian actions and IK, in arm or table coordinates | daemon; joints remain an option | done | `cartesian`: all |
 

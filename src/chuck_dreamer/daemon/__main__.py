@@ -39,6 +39,8 @@ def describe(status: dict[str, Any]) -> str:
   for name, camera in status["cameras"].items():
     age = "no image yet" if camera["age_s"] is None else f"last image {camera['age_s']:.2f} s ago"
     lines.append((name, age + (f"; {camera['trouble']}" if camera["trouble"] else "")))
+  if leader := status["leader"]:
+    lines.append(("leader", f"last answer {leader['age_s']:.2f} s ago" + (f"; {leader['trouble']}" if leader["trouble"] else "")))
   return "\n".join(f"{what:<9} {text}" for what, text in lines)
 
 

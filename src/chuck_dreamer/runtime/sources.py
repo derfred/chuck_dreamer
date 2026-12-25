@@ -85,6 +85,9 @@ class ManualPolicy:
   scripted setpoint, so teleop respects the M1 envelope unchanged.
   """
 
+  #: What the daemon's runner must have before it asks this policy.
+  requires = ("leader_qpos",)
+
   def __init__(self) -> None:
     self._last_cmd: np.ndarray | None = None
 
