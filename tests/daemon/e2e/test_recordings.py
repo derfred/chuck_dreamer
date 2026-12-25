@@ -68,7 +68,7 @@ def test_a_recording_has_what_the_arm_did_and_what_the_policy_wanted(rig):
   np.testing.assert_allclose(measured[-1], goal, atol=2 * rig.within)
   # Every tick, on a clock that began with the session.
   times = np.sort(r.times("control/q_meas"))
-  assert 0 <= times[0] < 0.1 and np.median(np.diff(times)) == pytest.approx(0.02, abs=0.002)
+  assert abs(times[0]) < 0.1 and np.median(np.diff(times)) == pytest.approx(0.02, abs=0.002)
   np.testing.assert_allclose(r.values("control/ee_pos")[-1], rig.watch.trace().tips()[-1], atol=2e-3)
 
   steps = policy.steps
@@ -151,6 +151,8 @@ def test_the_images_a_policy_saw_are_recorded_once(make_rig, tmp_path, fourcc):
     camera.close()
   seconds = policy.steps[-1]["t"]
   assert 7 * seconds < len(r.rows["camera/front"]) < 11 * seconds + 2
+  # The first was taken before the session, and says so.
+  assert -0.3 < r.times("camera/front").min() < 0.0
   data = np.array(r.column("camera/front", "buffer" if fourcc == "RGB3" else "blob")[0], np.uint8).ravel()
   if fourcc == "MJPG":
     assert data.tobytes() == jpeg, "kept as the camera sent it"
