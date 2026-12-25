@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .chuckd import ROOT
+
 
 class SimArm:
   """A simulated arm in a process of its own, and what can happen to an arm."""
@@ -17,10 +19,12 @@ class SimArm:
     self.port        = directory / "so101"
     self.calibration = directory / "calibration.json"
     numbers = lambda flag, values: [flag, *(repr(float(v)) for v in values)]     # noqa: E731
+    self._run(["-m", "chuck_dreamer.sim_arm", "--port", str(self.port),
+               "--calibration", str(self.calibration), *numbers("--start", start), *numbers("--jaw", jaw)])
+
+  def _run(self, args: list[str]) -> None:
     self._process = subprocess.Popen(
-      [sys.executable, "-m", "chuck_dreamer.sim_arm", "--control", "--port", str(self.port),
-       "--calibration", str(self.calibration), *numbers("--start", start), *numbers("--jaw", jaw)],
-      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+      [sys.executable, *args, "--control"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     self._answer()                   # it is there
 
   def _answer(self) -> dict[str, Any]:
@@ -75,3 +79,19 @@ class SimArm:
     self._process.stdin.close()
     self._process.wait(timeout=10)
     self._process.stdout.close()
+
+
+class SimRobot(SimArm):
+  """The one of ``main.py simulate``: an arm with weight, a table and a camera."""
+
+  def __init__(self, directory: Path, start: Sequence[float], jaw: tuple[float, float], *options: str) -> None:
+    self.directory   = directory
+    self.port        = directory / "port"
+    self.calibration = directory / "calibration.json"
+    self.camera      = directory / "camera"
+    joined = lambda values: ",".join(repr(float(v)) for v in values)             # noqa: E731
+    self._run(["main.py", "simulate", "--dir", str(directory), "--start", joined(start), "--jaw", joined(jaw), *options])
+
+  def world(self) -> dict[str, Any]:
+    """Where the tip and the object really are, in the world, m."""
+    return self._ask("world")
