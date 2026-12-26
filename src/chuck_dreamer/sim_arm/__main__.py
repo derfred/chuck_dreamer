@@ -7,12 +7,13 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from ..runtime.sim_so101 import BusTiming
 from .port import SerialPort
-from .servos import Calibration, Servos
+from .servos import Calibration, Servos, WeightlessArm
 
 
 def obey(port: SerialPort, op: str, **args: Any) -> dict[str, Any]:
@@ -64,18 +65,30 @@ def main() -> None:
 
   if not args.calibration.exists():
     Calibration.write_example(args.calibration)
-  servos = Servos(Calibration.load(args.calibration, tuple(args.jaw)), args.start)
-  port   = SerialPort(args.port, servos, BusTiming())
-  print(json.dumps({"port": str(args.port), "calibration": str(args.calibration)}), flush=True)
-  stdin = sys.stdin.fileno() if args.control else None
+  calibration = Calibration.load(args.calibration, tuple(args.jaw))
+  servos      = Servos(calibration, WeightlessArm(calibration.to_counts(args.start)))
+  run(SerialPort(args.port, servos, BusTiming()), {"port": str(args.port), "calibration": str(args.calibration)}, args.control)
+
+
+def run(port: SerialPort, about: dict[str, Any], control: bool, tick: Callable[[], None] | None = None,
+        more: Mapping[str, Callable[[], dict[str, Any]]] | None = None) -> None:
+  """Serve the port until it ends. ``tick`` is called every few milliseconds;
+  ``more`` has further commands."""
+  print(json.dumps(about), flush=True)
+  stdin = sys.stdin.fileno() if control else None
   try:
     while True:
-      if port.serve(1.0, also=stdin):
+      asked = port.serve(1.0 if tick is None else 0.004, also=stdin)
+      if tick is not None:
+        tick()
+      if asked:
         # Commands come one at a time, each after the last one's answer.
         line = sys.stdin.readline()
         if not line:
           break
-        print(json.dumps(obey(port, **json.loads(line))), flush=True)
+        command = json.loads(line)
+        extra   = (more or {}).get(command["op"])
+        print(json.dumps(obey(port, **command) if extra is None else extra()), flush=True)
   except KeyboardInterrupt:
     pass
   finally:
