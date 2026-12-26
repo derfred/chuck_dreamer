@@ -11,8 +11,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ..runtime.sim_so101 import BusTiming
-from .port import SerialPort
+from .port import BusTiming, SerialPort
 from .servos import Calibration, Servos, WeightlessArm
 
 

@@ -24,7 +24,6 @@ from chuck_dreamer.sim.cli import generate_scenes_cmd, show_scene_cmd
 from chuck_dreamer.lerobot.cli import import_lerobot_cmd
 from chuck_dreamer.training.cli import train_cmd
 from chuck_dreamer.eval.cli import eval_cmd
-from chuck_dreamer.runtime.cli import run_cmd
 from chuck_dreamer.daemon.cli import drive_cmd
 from chuck_dreamer.sim_robot.cli import simulate_cmd
 from chuck_dreamer.config_cli import config_cmd
@@ -38,7 +37,6 @@ for _cmd in (
   import_lerobot_cmd,
   train_cmd,
   eval_cmd,
-  run_cmd,
   drive_cmd,
   simulate_cmd,
   config_cmd,

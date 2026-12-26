@@ -26,14 +26,9 @@ def _as_plain(value: Any) -> Any:
 # lerobot motor order, verified against the SO-101 leader's
 # lerobot.teleoperators.so_leader.so_leader and the SO-101 follower's
 # lerobot.robots.so_follower.so_follower (both share this bus.motors insertion
-# order). Shared by the leader reader (M2) and the FeetechBackend (M1 hardware).
+# order).
 _LEADER_MOTORS = (
   "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper",
-)
-# Follower envelope order (configs/base/runtime.yaml runtime.safety.joint_names). The
-# first five line up 1:1 with the leader's angular motors; the sixth is the jaw.
-_FOLLOWER_JOINTS = (
-  "Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll", "Jaw",
 )
 # Motors 0..4 are angular: MotorNormMode.DEGREES when use_degrees=True, so a
 # degree<->radian conversion applies. The gripper (index 5) is *always*
@@ -73,47 +68,6 @@ def leader_action_to_follower_qpos(
   return q
 
 
-def follower_qpos_to_action(
-  q: np.ndarray,
-  *,
-  jaw_lower: float,
-  jaw_upper: float,
-) -> dict[str, float]:
-  """Inverse of :func:`leader_action_to_follower_qpos`: radians -> lerobot action dict.
-
-  Maps a follower-ordered radian vector, shape ``(6,)``, to the
-  ``{"<motor>.pos": value}`` dict the lerobot SO-101 follower's ``send_action``
-  consumes (motors in :data:`_LEADER_MOTORS` order):
-
-  - joints 0..4: radians -> degrees via :func:`numpy.rad2deg`.
-  - joint 5 (Jaw -> gripper): radians in ``[jaw_lower, jaw_upper]`` -> a 0..100
-    percentage (clamped), the inverse of the leader's gripper mapping.
-
-  Used by :class:`~chuck_dreamer.runtime.feetech_backend.FeetechBackend` to send
-  the kernel's commanded joint setpoint to the real arm in the same convention
-  the leader reader maps the other way, so the two never disagree.
-
-  Raises:
-    ValueError: if ``q`` is not shape ``(6,)`` or ``jaw_upper == jaw_lower``
-      (no jaw range to map the percentage into).
-  """
-  q = np.asarray(q, dtype=np.float64)
-  if q.shape != (len(_LEADER_MOTORS),):
-    raise ValueError(
-      f"follower_qpos_to_action expects shape ({len(_LEADER_MOTORS)},); got {q.shape}")
-  span = jaw_upper - jaw_lower
-  if span == 0.0:
-    raise ValueError("jaw_upper must differ from jaw_lower")
-  action: dict[str, float] = {}
-  for i, motor in enumerate(_LEADER_MOTORS):
-    if i < _N_ANGULAR:
-      action[f"{motor}.pos"] = float(np.rad2deg(q[i]))
-    else:
-      frac = max(0.0, min(1.0, (q[i] - jaw_lower) / span))  # clamp into [0, 1]
-      action[f"{motor}.pos"] = frac * 100.0
-  return action
-
-
 @dataclass(frozen=True, slots=True)
 class LeaderState:
   q:   np.ndarray   # (n,) rad, follower order
@@ -145,8 +99,8 @@ class LerobotLeaderReader:
   """Real SO-101 leader, read synchronously by whoever calls :meth:`latest`.
 
   ``jaw_lower`` / ``jaw_upper`` are the follower jaw bounds (radians) the gripper
-  percentage maps into; the runtime injects them from the resolved safety
-  envelope so the mapping always agrees with the kernel's clamp.
+  percentage maps into; they come from the daemon, so the mapping always agrees
+  with its limits.
   """
 
   def __init__(
@@ -187,7 +141,7 @@ class LerobotLeaderReader:
         sorted(ignored))
     if not port:
       raise ValueError(
-        "LerobotLeaderReader needs runtime.leader.params.port (or --leader-port)")
+        "LerobotLeaderReader needs runtime.leader.params.port")
     return cls(
       port=port, jaw_lower=jaw_lower, jaw_upper=jaw_upper,
       calibration_id=calibration_id, use_degrees=use_degrees,
@@ -256,10 +210,10 @@ class ScriptedLeaderReader:
   default) or restarts the script from the beginning (``loop=True``). A
   single-waypoint script is a constant pose, i.e. :class:`FakeLeaderReader`.
 
-  The interpolation is deliberately position-only and unsmoothed: the control
-  kernel's slew and clamp shape and bound the motion, the same as for a human
+  The interpolation is deliberately position-only and unsmoothed: the
+  daemon's limits shape and bound the motion, the same as for a human
   leader, so a script may name poses outside the safety envelope and the
-  kernel's clamp is what holds the boundary.
+  daemon's clamp is what holds the boundary.
   """
 
   def __init__(

@@ -64,7 +64,7 @@ def load_composed(
 
   Afterwards ``cfg.training.data.warmup_source`` and ``cfg.eval.source`` are
   ``list[dict]`` with ``path``, ``format``, ``num_episodes`` per entry, and
-  ``runtime.sensors`` / ``runtime.perception`` are ordered lists.
+  ``runtime.perception`` is an ordered list.
   """
   if config_path is None:
     configs: list[str] = []
@@ -98,7 +98,7 @@ def load_config(
   """The composed, normalized config; see :func:`load_composed` for the layers.
 
   Notebooks and scripts select a profile or variants the same way the CLI
-  does: ``load_config(profile="bench", groups=["safety=lab_box"])``.
+  does: ``load_config(profile="bench", groups=["machine=h200"])``.
   """
   return load_composed(
     config_path, overrides, aliases,

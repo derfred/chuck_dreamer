@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from ..runtime.sim_so101 import IdealArm, ServoDynamics
+from .motion import Servo, ServoDynamics
 
 JOINTS    = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 MAX_COUNT = 4095
@@ -99,26 +99,32 @@ class WeightlessArm:
   """Goes where it is sent, and stays where it is let go of."""
 
   def __init__(self, counts: np.ndarray, dynamics: ServoDynamics | None = None) -> None:
-    self._ideal = IdealArm(
-      counts, dynamics or ServoDynamics(),
-      lower=np.zeros(6), upper=np.full(6, MAX_COUNT), t0=time.monotonic(), trace_window_s=0)
+    self._dyn    = dynamics or ServoDynamics()
+    self._servos = [Servo(p, V=self._dyn.max_speed, A=self._dyn.acceleration) for p in np.clip(counts, 0, MAX_COUNT)]
+    self._t      = time.monotonic()
 
   def sample(self, t: float) -> dict[str, np.ndarray]:
-    s, dyn = self._ideal.sample(t), self._ideal.dyn
-    return {"pos": s["pos"], "vel": s["vel"],
-            "load": np.clip(s["acc"] / dyn.acceleration * dyn.load_at_max_accel, -1, 1)}
+    self.advance(t)
+    acc = np.array([s.acc for s in self._servos])
+    return {"pos": np.array([s.pos for s in self._servos]), "vel": np.array([s.vel for s in self._servos]),
+            "load": np.clip(acc / self._dyn.acceleration * self._dyn.load_at_max_accel, -1, 1)}
 
   def set_goal(self, counts: np.ndarray, t: float) -> None:
-    self._ideal.set_goal(counts, t)
+    self.advance(t)
+    for servo, goal in zip(self._servos, np.clip(counts, 0, MAX_COUNT)):
+      servo.goal = float(goal)
 
   def hold(self, joints: list[bool]) -> None:
     pass                             # `Servos` sends those without torque to where they are
 
   def advance(self, t: float) -> None:
-    self._ideal.advance(t)
+    if t > self._t:
+      for servo in self._servos:
+        servo.advance(t - self._t)
+      self._t = t
 
   def place(self, counts: np.ndarray) -> None:
-    for servo, position in zip(self._ideal.servos, counts):
+    for servo, position in zip(self._servos, counts):
       servo.pos, servo.vel = float(position), 0.0
 
 
