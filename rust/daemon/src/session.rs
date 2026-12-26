@@ -284,6 +284,7 @@ impl Daemon {
             frame,
             rate_hz,
             description: description.into(),
+            trouble: None,
         };
         let joints = modality(
             JOINTS.len(),
@@ -345,19 +346,17 @@ impl Daemon {
     fn check_sources(&self, wanted: &[String]) -> Result<(), Fault> {
         let now = clock::monotonic();
         for (name, camera) in &self.cameras {
-            if wanted.contains(name) && camera.frame(now).is_none() {
-                let why = camera.status().trouble;
-                let why = why.unwrap_or_else(|| "its last one is too old".into());
+            if wanted.contains(name)
+                && let Some(why) = camera.trouble(now)
+            {
                 let message = format!("{name} has no image: {why}");
                 return Err(Fault::new(Code::ModalityUnavailable, message));
             }
         }
         if let Some(leader) = &self.leader
             && wanted.iter().any(|m| m == leader::MODALITY)
-            && leader.sample(now).is_none()
+            && let Some(why) = leader.trouble(now)
         {
-            let why = leader.status().trouble;
-            let why = why.unwrap_or_else(|| "its last pose is too old".into());
             let message = format!("the leader does not answer: {why}");
             return Err(Fault::new(Code::ModalityUnavailable, message));
         }

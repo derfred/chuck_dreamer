@@ -110,7 +110,9 @@ def test_the_arm_can_be_stopped_from_a_shell(rig):
   assert json.loads(shell(rig, "--json", "release", "1").stdout)["estop"] is None
   assert "limp" in shell(rig, "limp").stdout
   assert "braked" in shell(rig, "hold").stdout
-  assert "careful" in json.loads(shell(rig, "info").stdout)["safety_profiles"]
+  assert "careful" in json.loads(shell(rig, "--json", "info").stdout)["safety_profiles"]
+  offers = shell(rig, "info").stdout
+  assert "careful *" in offers and "slow, inside the box" in offers and "tip/arm" in offers and "shoulder_pan" in offers
 
   policy = rig.policy("lean", goal=rig.pose(roll=2.5))
   rig.watch.wait_for_motion(0.2)

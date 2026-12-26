@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from chuck_dreamer.policies import Unsupported
 from chuck_dreamer.policy import Action
 
 
@@ -40,6 +41,22 @@ class LookAtBar:
     q = self.start.copy()
     q[0] += self.gain * float(obs.modalities["bar"][0])
     return Action(obs, q=q)
+
+
+class Settler(LookAtBar):
+  """Goes, by what the robot offers, to the middle of the box, or not at all."""
+
+  def setup(self, robot) -> None:
+    if robot.profile.workspace is None:
+      raise Unsupported(f"not without a box, and {robot.profile.name} has none")
+    self.requires     = ("tip/arm",)
+    self.action_space = "cartesian/arm"
+    self.middle       = (robot.profile.workspace.lower + robot.profile.workspace.upper) / 2
+    self.jaw          = robot.arm.upper[-1] / 2
+
+  def act(self, obs) -> Action:
+    assert "tip/arm" in obs.modalities
+    return Action(obs, arm_pos=self.middle, jaw=self.jaw)
 
 
 class Mislabelled(LookAtBar):

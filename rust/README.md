@@ -91,6 +91,23 @@ uv run python examples/go_to_pose.py 0 -0.6 0.6 1.2 0 0.3 --duration 10 --no-log
   the daemon, `image` for the only or the chosen camera, or what a module in
   `run(..., perception=[...])` makes. While something needed is missing, the policy
   is not asked and the arm holds.
+- `setup(robot)`, if it has that, is called once before the session starts, with what
+  the daemon offers:
+
+  ```python
+  def setup(self, robot):
+    if "cartesian/table" not in robot.action_spaces:
+      raise Unsupported("I need to know where the table is")
+    self.action_space = "cartesian/table"
+    self.requires     = ("tip/table", "camera/front")
+    self.open_jaw     = robot.arm.upper[-1]
+  ```
+
+  `robot` has `arm` (joints, limits, home, ready), `modalities` (shape, unit, frame,
+  rate, and `trouble` if there is none at the moment), `cameras`, `action_spaces`,
+  `profiles`, and the `profile` in force. A policy may refuse a profile, but cannot
+  choose one: that is for the script and `--safety`.
+  `python -m chuck_dreamer.daemon info` shows the same.
 - The recording has the script and its command line.
 
 ## From another computer

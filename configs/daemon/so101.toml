@@ -73,6 +73,7 @@ default = "careful"       # in force until a session names another
 return_velocity = 0.2     # rad/s, when the arm goes home or to its ready pose by itself
 
 [safety.profiles.careful]
+description = "slow, inside the box"      # for those who choose a profile
 max_velocity = 0.8        # rad/s, one number or one per joint
 max_acceleration = 2.0    # rad/s^2
 policy_timeout_s = 0.5    # brake and hold when no action comes for this long
@@ -89,6 +90,7 @@ upper = [0.45, 0.20, 0.30]
 # funnel_face = "x-"      # of the box; by default the one that pose is furthest beyond
 
 [safety.profiles.unboxed]
+description = "faster, and nothing keeps the tip off the table"
 max_velocity = 1.5
 max_acceleration = 3.0
 policy_timeout_s = 0.5

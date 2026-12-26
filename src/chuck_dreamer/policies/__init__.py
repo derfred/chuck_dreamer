@@ -14,6 +14,7 @@ from .drive import Drive, arguments, run
 from .modalities import (
   ModalityError,
   RuntimeObservation,
+  Unsupported,
   check_required,
   compose_modalities,
 )
@@ -32,6 +33,7 @@ __all__ = [
   "Drive",
   "RuntimeObservation",
   "ModalityError",
+  "Unsupported",
   "compose_modalities",
   "check_required",
   "PerceptionModule",
