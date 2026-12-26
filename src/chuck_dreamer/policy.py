@@ -62,7 +62,7 @@ class Action:
   joint vector are still distinct commands. Actions are immutable.
 
   ``obs`` is whatever the producing loop hands its policy -- a
-  ``RuntimeObservation`` in the runtime, a component dict in sim -- and is kept
+  ``RuntimeObservation`` on the arm, a component dict in sim -- and is kept
   only so a consumer can relate the action back to what it answers (the
   trajectory planner reads ``obs.t``). It is deliberately not narrowed here.
 
@@ -244,7 +244,7 @@ class Policy(Protocol):
   ``reset`` takes whatever anchors the policy for the episode ahead, and the
   type is deliberately open: sim hands over a ``SceneConfig``, the runner of
   the daemon a joint vector (the arm's home pose). Implementations accept the forms
-  they support -- see ``runtime.sources._start_qpos``, which takes either.
+  they support -- see ``policies.sources._start_qpos``, which takes either.
   """
   def reset(self, start: Any) -> None: ...
   def act(self, obs: Any) -> "Action": ...

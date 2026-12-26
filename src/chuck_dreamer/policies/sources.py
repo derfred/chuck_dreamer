@@ -22,7 +22,7 @@ def _start_qpos(scene_or_q0: Any) -> np.ndarray:
 def _param(value: Any) -> Any:
   """Normalize one registry ``params`` value: unwrap OmegaConf, keep scalars.
 
-  These policies are constructed straight from ``runtime.policy.params``, so a
+  These policies are constructed straight from ``policies.policy.params``, so a
   per-joint YAML list arrives as a ``ListConfig`` rather than a sequence numpy
   understands. Scalars pass through untouched so the broadcast-to-joint-count
   path in :class:`SineSweep` still works.
@@ -74,7 +74,7 @@ class GoToPose:
 class ManualPolicy:
   """Pass-through teleop: command the leader joints carried on the observation.
 
-  The leader-reader (:mod:`chuck_dreamer.runtime.teleop`) feeds
+  The leader-reader (:mod:`chuck_dreamer.policies.teleop`) feeds
   ``obs.leader_qpos``, or the daemon does — :class:`ManualPolicy` does *not* own
   the reader. :meth:`act` returns that reading
   as the joint-space action. When the leader reading is absent (no leader

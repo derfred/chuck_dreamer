@@ -133,7 +133,7 @@ def test_drive_works_over_the_network(make_remote, make_scene, token_file, monke
   scene = make_scene(bar(WIDTH, HEIGHT, 1.0))
   rig   = make_remote(cameras=table(scene.camera.device))
   args  = ("--policy", f"{EYES}:LookAtBar", "--duration", "2.5", "--no-log")
-  look  = "runtime.perception={bar: {target: '" + EYES + ":BarFinder'}}"
+  look  = "policies.perception={bar: {target: '" + EYES + ":BarFinder'}}"
   assert "token" in rig.drive(*args, options=[look]).ends(1)
   assert "no token" in rig.drive(*args, "--token-file", str(token_file) + "x", options=[look]).ends(1)
   rig.assert_never_moved(rig.home)
