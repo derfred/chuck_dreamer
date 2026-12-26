@@ -313,6 +313,11 @@ impl ControlLoop {
         }
     }
 
+    /// Those in force for policies.
+    pub fn limits(&self) -> Arc<MotionLimits> {
+        Arc::clone(&lock(&self.shared.limits))
+    }
+
     /// Have the arm go limp. `estop` is the e-stop this clears, if there is one.
     pub fn request_limp(&self, estop: Option<u64>) -> Result<(), LimpError> {
         self.shared.modes.may_limp(estop)?;
