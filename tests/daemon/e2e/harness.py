@@ -237,6 +237,30 @@ class PolicyProcess:
     self._process.wait()
 
 
+class Driving:
+  """``main.py drive`` in a process of its own."""
+
+  def __init__(self, sock: Path, *args: str, options: Sequence[str] = (), config: Path | None = None) -> None:
+    before   = [] if config is None else ["-c", str(config)]
+    settings = [a for o in options for a in ("-o", o)]
+    # A shell that runs the tests in the background has them ignore Ctrl-C, and
+    # a child inherits that, but not a handler.
+    before_us = signal.signal(signal.SIGINT, signal.default_int_handler)
+    self.process = subprocess.Popen(
+      [sys.executable, "main.py", *before, "drive", "--socket", str(sock), *args, *settings],
+      cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    signal.signal(signal.SIGINT, before_us)
+
+  def interrupt(self) -> None:
+    self.process.send_signal(signal.SIGINT)
+
+  def ends(self, code: int = 0) -> str:
+    """What it said, once it has ended with this exit code."""
+    said, _ = self.process.communicate(timeout=30)
+    assert self.process.returncode == code, said
+    return said
+
+
 class Rig:
   """A daemon, somebody watching the arm, an operator, and room for policies."""
 
@@ -256,6 +280,7 @@ class Rig:
     self.upper    = np.array(chuckd.config["arm"]["upper"])
     self.profiles = chuckd.config["safety"]["profiles"]
     self.policies: list[PolicyProcess] = []
+    self.driving: list[Driving] = []
     self._connect()
 
   def _connect(self) -> None:
@@ -284,6 +309,11 @@ class Rig:
       "modalities": list(modalities), "recording": recording, "action_space": action_space, **params})
     self.policies.append(process)
     return process
+
+  def drive(self, *args: str, **more: Any) -> Driving:
+    """Start ``main.py drive``."""
+    self.driving.append(Driving(self.chuckd.sock, *args, **more))
+    return self.driving[-1]
 
   def pose(self, **offsets: float) -> np.ndarray:
     """Home, with some joints moved by so many radians."""
@@ -348,6 +378,9 @@ class Rig:
   def close(self) -> None:
     for policy in self.policies:
       policy.kill()
+    for driving in self.driving:
+      driving.process.kill()
+      driving.process.communicate()
     self._disconnect()
     if self.chuckd.running:
       assert self.chuckd.stop() == 0, "chuckd did not end in order"

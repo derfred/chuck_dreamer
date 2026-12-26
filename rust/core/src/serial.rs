@@ -239,6 +239,25 @@ impl SerialBus {
         Ok(true)
     }
 
+    /// Let go of a leader arm, which a person moves, and have its servos answer
+    /// as the follower's do.
+    pub fn configure_leader(&mut self) -> Result<(), BusError> {
+        self.torque(false)?;
+        let mut changes = Vec::new();
+        for id in self.ids {
+            self.collect_changes(id, common_settings(), &mut changes)?;
+        }
+        self.write_settings(&changes)
+    }
+
+    /// Where the joints are, rad. Takes its time: not for the control loop.
+    pub fn positions(&mut self) -> Result<Vec<f64>, BusError> {
+        let counts: Vec<_> = (self.read_positions()?.into_iter())
+            .map(|count| count as i32)
+            .collect();
+        Ok(self.calibration.to_radians(&counts))
+    }
+
     /// Where the servos are, if they can hold there.
     fn goals_from_here(&mut self) -> Result<Vec<i64>, BusError> {
         // Moved by hand past its zero, a servo counts on, and under torque it

@@ -6,7 +6,7 @@ use chuckd::config::{Config, Error};
 use chuckd::log::Log;
 use chuckd::recording::Recorder;
 use chuckd::session::Daemon;
-use chuckd::{arm, camera, server};
+use chuckd::{arm, camera, leader, server};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -36,13 +36,14 @@ fn run(config: &Path) -> Result<(), Error> {
     // Those first: a mistake in their part of the config is no reason to have
     // touched the arm.
     let cameras = camera::open(&cfg.cameras)?;
+    let leader = leader::open(&cfg)?;
     let backend = arm::open(&cfg.arm)?;
     let about = BTreeMap::from([
         ("daemon_config".into(), std::fs::read_to_string(config)?),
         ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
     ]);
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
-    let daemon = Daemon::start(cfg, backend, cameras, recorder)?;
+    let daemon = Daemon::start(cfg, backend, cameras, leader, recorder)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
     eprintln!("chuckd: ready on {}", socket.display());
 

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -20,13 +21,14 @@ import numpy as np
 from omegaconf import DictConfig
 
 from ..policy import Action, ActionSpaceError, Policy
-from ..runtime.harness import _accepted_params, _params_dict, _registry_spec, recording_metadata
+from ..runtime.harness import _accepted_params, _params_dict, _registry_spec, build_leader, recording_metadata
 from ..runtime.modalities import (
-  EE, IMAGE, JOINTS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
+  EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
 )
 from ..runtime.perception import PerceptionModule, PerceptionPipeline
 from ..runtime.recording import component_name
 from ..runtime.registry import POLICY_SHORTHANDS, construct, import_symbol
+from ..runtime.teleop import LeaderReader, LeaderState
 from .client import ActResult, Arm, Daemon, Observation
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
   Q_MEAS: ("joints",), JOINTS: ("joints",), PROPRIO: ("joints",), EE: ("tip/arm", "tip_quat/arm"),
 }
 CAMERA = "camera/"
+LEADER = "leader"
 
 
 @dataclass(frozen=True)
@@ -58,7 +61,7 @@ class Translation:
     """All there is this time: a camera may be lost for a while."""
     data = dict(obs.data)
     for name in self.names - set(data):
-      sources = (self.camera,) if name == IMAGE else SOURCES[name]
+      sources = (self.camera,) if name == IMAGE else (LEADER,) if name == LEADER_QPOS else SOURCES[name]
       if all(s in obs.data for s in sources):
         data[name] = np.concatenate([obs[s] for s in sources]) if len(sources) > 1 else obs[cast(str, sources[0])]
     return data
@@ -67,7 +70,8 @@ class Translation:
 def translation(offered: Iterable[str], needed: Iterable[str], camera: str | None = None) -> Translation:
   """What to ask the daemon for, so that there is what is ``needed``.
 
-  An image is only asked for if something needs one, or ``camera`` names it.
+  An image is only asked for if something needs one, or ``camera`` names it, and
+  the leader only if something needs that.
   Whatever the daemon calls by the same name is passed on as it is.
   """
   offered, needed = set(offered), set(needed)
@@ -86,6 +90,9 @@ def translation(offered: Iterable[str], needed: Iterable[str], camera: str | Non
   if chosen is not None:
     names.add(IMAGE)
     want.add(chosen)
+  if LEADER_QPOS in needed and LEADER in offered:
+    names.add(LEADER_QPOS)
+    want.add(LEADER)
   return Translation(sorted(want), chosen, names, needed & (names | offered))
 
 
@@ -102,23 +109,45 @@ class Drive:
   camera:        str | None               = None
   duration_s:    float | None             = None           # None: the policy's own, or for ever
   recording:     bool | Mapping[str, Any] = False
+  #: Makes a leader that is read here rather than by the daemon, given the jaw's
+  #: lower and upper limit.
+  leader:        Callable[[float, float], LeaderReader] | None = None
 
   def run(self, daemon: Daemon) -> None:
     """Until the policy is done or the time is up. Raises when the daemon ends it."""
-    needed    = self.required | {c for m in self.perception for c in m.consumes}
+    required  = self.required | set(getattr(self.policy, "requires", ()))
+    needed    = required | {c for m in self.perception for c in m.consumes}
     made      = {e for m in self.perception for e in m.emits}
+    if self.leader is not None:
+      made.add(LEADER_QPOS)
     translate = translation(daemon.info["modalities"], needed - made, self.camera)
     offer     = _Offer(tuple({T, *translate.names, *translate.wanted}))
-    check_required(self.required, compose_modalities([cast(Any, offer)], self.perception))
+    if self.leader is None and LEADER_QPOS in needed - translate.names:
+      raise ModalityError("a leader is needed: the daemon has none, and runtime.leader.enabled is not set")
+    check_required(required, compose_modalities(
+      [cast(Any, offer)], self.perception, leader_present=self.leader is not None))
+    if self.leader is None:
+      self._session(daemon, translate, None)
+      return
+    limits = daemon.info["arm"]
+    leader = self.leader(limits["lower"][-1], limits["upper"][-1])
+    translate.needed.update({LEADER_QPOS} & needed)
+    try:
+      leader.start()
+      self._session(daemon, translate, leader)
+    finally:
+      leader.stop()
+
+  def _session(self, daemon: Daemon, translate: Translation, leader: LeaderReader | None) -> None:
 
     space = str(getattr(self.policy, "action_space", JOINTS))
     with daemon.session(self.name, rate_hz=self.rate_hz, modalities=translate.wanted, action_space=space,
                         profile=self.profile, recording=self.recording) as arm:
       if arm.recording:
         logger.info("the daemon records this as %s", arm.recording)
-      self._steps(arm, translate)
+      self._steps(arm, translate, leader)
 
-  def _steps(self, arm: Arm, translate: Translation) -> None:
+  def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None) -> None:
     pipeline = PerceptionPipeline(self.perception)
     pipeline.reset()
     self.policy.reset(arm.home_q)
@@ -132,15 +161,19 @@ class Drive:
       if until is not None and t >= until:
         break
       data: dict[str, Any] = {T: t, **translate(obs)}
+      seen  = set(data)
+      state = _leader_state(leader, obs)
+      if state is not None:
+        data[LEADER_QPOS] = state.q
       if gone := translate.needed - set(data):
         if not blind:
           logger.warning("waiting for %s", ", ".join(sorted(gone)))
         blind = True
         continue
       blind = False
-      seen = set(data)
       data = pipeline.run(data, t=t)
-      action = self.policy.act(RuntimeObservation(t=t, q_meas=obs["joints"], modalities=data))
+      action = self.policy.act(RuntimeObservation(
+        t=t, q_meas=obs["joints"], leader_qpos=None if state is None else state.q, modalities=data, leader=state))
       jaw    = jaw if action.jaw is None else action.jaw
       result = send(arm, obs, action, jaw)
       if not result.accepted:
@@ -151,6 +184,17 @@ class Drive:
       made = {name: value for name, value in data.items() if name not in seen}
       if made and arm.recording:
         arm.log(obs, **made)
+
+
+def _leader_state(leader: LeaderReader | None, obs: Observation) -> LeaderState | None:
+  """Where the leader is, whoever reads it, unless it has fallen silent."""
+  if leader is not None:
+    state = leader.latest()
+    return state if state is not None and state.ok else None
+  if LEADER not in obs.data:
+    return None
+  age = obs.age_s[LEADER]
+  return LeaderState(q=obs[LEADER], now=time.monotonic() - age, age=age)
 
 
 def send(arm: Arm, obs: Observation, action: Action, jaw: float) -> ActResult:
@@ -185,6 +229,7 @@ def from_config(cfg: DictConfig) -> Drive:
     profile=cfg.daemon.safety_profile,
     camera=cfg.daemon.camera,
     duration_s=None if rt.duration_s is None else float(rt.duration_s),
+    leader=(lambda lower, upper: build_leader(cfg, lower, upper)) if rt.leader.enabled else None,
     recording=recording if rt.logging.enabled else False,
   )
 
