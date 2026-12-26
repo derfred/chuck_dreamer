@@ -15,20 +15,21 @@ use std::time::{Duration, Instant};
 use chuck_rt_core::channel::{Channel, Setpoint};
 use chuck_rt_core::clock;
 use chuck_rt_core::control::{Backend, ControlLoop, MotionLimits, Return};
-use chuck_rt_core::fk::{ArmFk, positioning};
+use chuck_rt_core::fk::{ArmFk, TipModel as _, positioning};
 use chuck_rt_core::ik::{Ik, Solution, TipTarget};
 use chuck_rt_core::mode::{ClearError, ControlMode, LimpError, ReturnError};
 use chuck_rt_core::state::{ControlState, faults};
 use chuck_rt_core::telemetry::{Event, Sink as _};
 
 use nalgebra::{Isometry3, Quaternion, UnitQuaternion};
+use serde::Serialize;
 
 use crate::camera::Cameras;
-use crate::config::{Config, Error, JOINTS, Profile};
+use crate::config::{Config, Error, JOINTS, Joints, Profile};
 use crate::leader::{self, Leader};
 use crate::protocol::{
-    self, Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype,
-    EndedSession, Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Pose,
+    self, Act, ActResult, ActionSpace, ArmInfo, Array, BoxInfo, BreachInfo, Code, Discovery, Dtype,
+    EndedSession, Estop, EstopInfo, Fault, Jpeg, Limp, Log, Modality, Observation, Observe, Pose,
     Refusal, Reply, Request, Sample, Sent, SessionInfo, SessionStart, SessionStarted, Status,
     VERSION,
 };
@@ -46,6 +47,37 @@ const OBSERVATIONS: usize = 256;
 const TIP_ARM: [&str; 2] = ["tip/arm", "tip_quat/arm"];
 const TIP_TABLE: [&str; 2] = ["tip/table", "tip_quat/table"];
 const JOINT_POSITIONS: &str = "joints";
+
+/// What the operator's page shows. Radians, metres.
+#[derive(Serialize)]
+pub struct View {
+    t: f64,
+    rate_hz: f64,
+    joints: [&'static str; JOINTS.len()],
+    lower: Joints,
+    upper: Joints,
+    home: Joints,
+    ready: Joints,
+    q: Vec<f64>,
+    load: Option<Vec<f64>>,
+    temp: Option<Vec<f64>>,
+    volt: Option<Vec<f64>>,
+    tip: [f64; 3],
+    r#box: Option<BoxInfo>,
+    outside_m: f64,
+    /// Whether that is enough for an e-stop.
+    breached: bool,
+    status: Status,
+    events: Vec<Happened>,
+}
+
+#[derive(Serialize)]
+struct Happened {
+    /// Seconds since 1970.
+    t: f64,
+    name: &'static str,
+    detail: String,
+}
 
 pub struct Daemon {
     /// Replaced as a whole by `reload`, while `state` is locked.
@@ -547,6 +579,47 @@ impl Daemon {
         }
     }
 
+    /// All that the operator's page shows.
+    pub fn view(&self) -> Result<View, Fault> {
+        let status = self.status();
+        let state = self.measured()?;
+        let cfg = self.cfg();
+        let limits = self.control.limits();
+        let profile = cfg.safety.profiles.get(&status.profile);
+        Ok(View {
+            t: clock::monotonic(),
+            rate_hz: cfg.control.rate_hz,
+            joints: JOINTS,
+            lower: cfg.arm.lower,
+            upper: cfg.arm.upper,
+            home: cfg.arm.home,
+            ready: cfg.arm.ready,
+            q: state.q.clone(),
+            load: state.load.clone(),
+            temp: state.temp.clone(),
+            volt: state.volt.clone(),
+            tip: self.fk.tip(&positioning(&state.q)).into(),
+            r#box: profile.and_then(|p| p.info().workspace),
+            outside_m: limits.safety().outside_by(&state.q),
+            breached: limits.safety().breached_at(&state.q),
+            events: (self.recorder.recent().into_iter())
+                .map(|e| Happened {
+                    t: e.t_wall,
+                    name: e.name,
+                    detail: e.detail,
+                })
+                .collect(),
+            status,
+        })
+    }
+
+    /// The latest image of a camera, by its modality.
+    pub fn picture(&self, camera: &str) -> Result<Arc<Jpeg>, String> {
+        let camera = self.cameras.get(camera).ok_or("no such camera")?;
+        let frame = camera.frame(clock::monotonic()).ok_or("no recent image")?;
+        Ok(frame.compressed().ok_or("too large for a JPEG")?)
+    }
+
     pub fn pause(&self) -> Result<Status, Fault> {
         {
             let mut st = self.state();
@@ -643,7 +716,7 @@ impl Daemon {
         self.status()
     }
 
-    fn release(&self, id: u64) -> Result<Status, Fault> {
+    pub fn release(&self, id: u64) -> Result<Status, Fault> {
         let deadline = Instant::now() + SETTLE;
         loop {
             // Ends the session first, which the e-stop has made void.
@@ -680,7 +753,7 @@ fn returning(st: &State) -> Fault {
 
 impl Daemon {
     /// Have the arm go to one of its own poses, whatever it is doing.
-    fn return_to(&self, r: &protocol::Return) -> Result<Status, Fault> {
+    pub fn return_to(&self, r: &protocol::Return) -> Result<Status, Fault> {
         let deadline = Instant::now() + SETTLE;
         loop {
             let mut st = self.state();
@@ -727,7 +800,7 @@ impl Daemon {
     }
 
     /// Take the torque off the arm, for somebody to move it.
-    fn limp(&self, r: Limp) -> Result<Status, Fault> {
+    pub fn limp(&self, r: Limp) -> Result<Status, Fault> {
         {
             let st = self.state_at_rest()?;
             if let Some(s) = &st.session {
@@ -757,7 +830,7 @@ impl Daemon {
 
     /// Have an arm that is limp, or going somewhere by itself, hold where it is.
     /// One that holds already goes on.
-    fn hold(&self) -> Result<Status, Fault> {
+    pub fn hold(&self) -> Result<Status, Fault> {
         {
             let _st = self.state();
             if self.control.modes().mode() == ControlMode::Returning {

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arm</title>
+<style>
+:root{color-scheme:light dark;--fg:#1b1d20;--mut:#62676e;--bg:#eef0f2;--card:#fff;--line:#d8dce0;--track:#e4e7ea;
+--ok:#15803d;--info:#1d5fc4;--warn:#b45309;--bad:#c62828}
+@media(prefers-color-scheme:dark){:root{--fg:#eceef0;--mut:#9ba1a8;--bg:#131517;--card:#1d2023;--line:#33383d;--track:#33383d;
+--ok:#4ade80;--info:#7fb0ff;--warn:#fbbf24;--bad:#ff7b72}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+button{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible{outline:3px solid var(--info);outline-offset:2px}
+main{max-width:1080px;margin:0 auto;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:clip;--c:var(--mut)}
+main.ok{--c:var(--ok)}main.info{--c:var(--info)}main.warn{--c:var(--warn)}main.bad{--c:var(--bad)}
+.band{display:flex;gap:16px;align-items:center;padding:16px 20px;min-height:112px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--c) 14%,var(--card));position:sticky;top:0;z-index:1}
+.band>div{flex:1;min-width:0}
+h1{font-size:28px;font-weight:650;line-height:1.2;margin:0;display:flex;align-items:center;gap:10px}
+h1:before{content:"";width:16px;height:16px;border-radius:50%;background:var(--c);flex:none}
+#next{margin:4px 0 0;max-width:68ch}
+#stop{background:#c62828;color:#fff;border:0;border-radius:10px;font-weight:700;font-size:22px;padding:0 34px;min-height:72px;flex:none}
+#stop:active{background:#8e1b1b}
+#acts{display:flex;flex-wrap:wrap;gap:10px;padding:14px 20px;border-bottom:1px solid var(--line);align-items:center;min-height:75px}
+.b{border:1px solid var(--line);background:var(--track);border-radius:8px;padding:0 16px;min-height:46px;font-weight:550}
+.b.pri{background:var(--fg);color:var(--card);border-color:var(--fg)}
+.b[disabled]{opacity:.4;cursor:default}
+#acts p{flex:1 1 320px;margin:0;font-weight:600}
+#said{color:var(--bad);padding:10px 20px;border-bottom:1px solid var(--line);margin:0}
+.two{display:grid;grid-template-columns:1.1fr 1fr}
+.two>section{padding:16px 20px;min-width:0}
+.two>section+section{border-left:1px solid var(--line)}
+h2{font-size:14px;font-weight:600;margin:0 0 8px}
+h2:not(:first-child){margin-top:18px}
+table{border-collapse:collapse;width:100%}
+th{font-weight:400;font-size:13px;color:var(--mut);text-align:right;padding:0 0 4px 12px}
+td{padding:5px 0 5px 12px;text-align:right;white-space:nowrap}
+td:first-child{text-align:left;padding-left:0}
+td.w{width:55%}
+.bar{height:8px;border-radius:4px;background:var(--track);position:relative}
+.bar i{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:var(--fg);margin-left:-2px}
+.bar u{position:absolute;top:-2px;width:2px;height:12px;background:var(--mut);margin-left:-1px}
+.hint{font-size:13px;color:var(--mut)}
+svg{display:block;width:100%;height:auto}
+svg text{font:17px system-ui,sans-serif;fill:var(--mut)}
+#cam{margin-top:16px}
+#cam img{display:block;width:100%;border-radius:8px;background:var(--track);min-height:80px}
+#cam.lost img{opacity:.3}
+#cams{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+#cams button{border:1px solid var(--line);background:none;border-radius:6px;padding:4px 10px;font-size:13px}
+#cams button[aria-pressed=true]{background:var(--fg);color:var(--card)}
+#events{list-style:none;margin:0;padding:0;font-size:14px}
+#events li{display:flex;gap:12px;padding:2px 0;overflow-wrap:anywhere}
+#events span{color:var(--mut);flex:none}
+footer{display:flex;flex-wrap:wrap;gap:6px 22px;padding:12px 20px;border-top:1px solid var(--line);font-size:14px}
+footer .y:before{content:"✓ ";color:var(--ok);font-weight:700}
+footer .n{color:var(--bad);font-weight:600}
+footer .n:before{content:"! "}
+.off .two,.off footer{opacity:.35}
+@media(max-width:700px){body{padding:0}main{border:0;border-radius:0}.two{grid-template-columns:1fr}
+.two>section+section{border-left:0;border-top:1px solid var(--line)}h1{font-size:22px}
+.band{padding:12px 16px}#stop{padding:0 20px}}
+</style>
+</head>
+<body>
+<main class="off">
+<div class="band"><div><h1 id="word" role="status">Connecting</h1><p id="next"></p></div><button id="stop">STOP</button></div>
+<div id="acts"></div>
+<p id="said" role="alert" hidden></p>
+<div class="two">
+<section>
+<h2>Joints</h2><table id="joints"></table><div class="hint" id="marks"></div>
+<h2>Recent</h2><ul id="events"></ul>
+</section>
+<section>
+<h2>Tip in its box</h2><div id="box"></div><div id="near"></div>
+<div id="cam" hidden><div id="cams"></div><img alt="Camera image"><div class="hint" id="camsaid"></div></div>
+</section>
+</div>
+<footer id="health"></footer>
+</main>
+<script>
+"use strict";
+const POLL_MS = 200, PATIENCE_MS = 1500, NEAR = 0.05;
+const $ = id => document.getElementById(id), main = document.querySelector("main");
+const DEG = 180 / Math.PI;
+const JOINTS = {shoulder_pan: "Pan", shoulder_lift: "Lift", elbow_flex: "Elbow", wrist_flex: "Wrist", wrist_roll: "Roll", gripper: "Jaw"};
+const FAULTS = {
+  STALE_Q: "no fresh joint positions", READ_STARVED: "no time to read the servos", BUS_ERROR: "servo cable: bad answers",
+  SLOW_DEFERRED: "servo diagnostics are late", OVER_TEMP: "a servo is too hot", OVER_LOAD: "a servo is overloaded",
+  UNDER_VOLT: "the supply voltage is low", POLICY_TIMEOUT: "the policy is silent"};
+const EVENTS = {
+  estop: "E-stop", workspace_breach: "Outside the box", released: "Released", session_start: "Session", session_end: "Session over",
+  policy_timeout: "Policy silent", torque_failed: "Torque failed", control_failed: "Control loop failed",
+  config_reloaded: "Config reloaded", return: "Sent", bad_setpoint: "Bad action", finish_failed: "Going limp failed"};
+
+// Text may come from anybody who can connect, such as the name of a policy.
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+// Only what has changed, so that a button is not replaced while it is pressed.
+const shown = new Map();
+function put(id, html) {
+  if (shown.get(id) === html) return false;
+  shown.set(id, html);
+  $(id).innerHTML = html;
+  return true;
+}
+const mm = m => `${Math.round(m * 1000)} mm`;
+const time = s => s < 90 ? `${Math.floor(s)} s` : `${Math.floor(s / 60)} min`;
+
+let state = null, ask = null, asked = 0, camera = null, ticks = [];
+
+const at = (q, pose) => q.every((x, i) => Math.abs(x - pose[i]) < NEAR);
+
+// What the arm is doing, in a word, and what to do about it.
+function tell(s) {
+  const st = s.status, ses = st.session, stop = st.estop;
+  if (st.failure) return ["bad", "Control loop failed", `${st.failure}. The servos hold the arm if they can. Restart the daemon.`];
+  if (stop) {
+    const why = `E-stop ${stop.id}: ${stop.reason}.`;
+    return s.breached
+      ? ["bad", "Stopped: outside the box", `${why} The tip is ${mm(s.outside_m)} outside, so releasing would stop it again. Return to ready, which ignores the box, or go limp and move it by hand.`]
+      : ["bad", "Stopped", `${why} The arm holds. When the reason is dealt with, release it: that does not move the arm. Or return to ready.`];
+  }
+  const who = ses && `${ses.client} is driving, for ${time(ses.held_s)}. ${ses.recording ? "Recording." : "Not recorded."}`;
+  switch (st.mode) {
+    case "returning": return ["info", `Returning to ${st.returning}`, "The arm moves by itself, slowly, also outside the box. Watch it."];
+    case "limp": return ["warn", "Limp", "No torque. Move the arm by hand, then have it hold."];
+    case "braking": return ["warn", "Stopping", ""];
+    case "normal": return st.faults.includes("POLICY_TIMEOUT")
+      ? ["warn", "Waiting for the policy", `${ses ? ses.client : "The policy"} has sent nothing for a while. The arm holds until it does.`]
+      : ["info", "Running", who || ""];
+  }
+  if (st.paused) return ["warn", "Paused", `The arm holds. ${ses ? ses.client : "The policy"} goes on when you resume.`];
+  if (at(s.q, s.ready)) return ["ok", "Ready", "Holding at the ready position. A policy can start."];
+  if (at(s.q, s.home)) return ["ok", "At home", "Holding at the rest position. A policy can start from here."];
+  return ["warn", "Holding", "The arm is away from its ready position. A policy can start from here."];
+}
+
+// [label, action, enabled, the obvious one, question first]
+function actions(s) {
+  const st = s.status, id = st.estop && st.estop.id, up = !st.failure, m = st.mode;
+  const rest = m === "braked" && !st.session;
+  const ends = st.session ? ` This ends the session of ${st.session.client}.` : "";
+  const clears = id ? ` This clears e-stop ${id}.` : "";
+  const go = where => `The arm will move by itself, slowly, and ignores the box. Is the way clear?${ends}${clears}`;
+  return [
+    st.paused ? ["Resume", "resume", up && m === "braked", true] : ["Pause", "pause", m === "normal", m === "normal"],
+    ["Release e-stop", "release", up && !!id && !s.breached, !!id && !s.breached],
+    ["Return to ready", "ready", up && st.returning !== "ready", s.breached && !!id || rest && !at(s.q, s.ready), go("ready")],
+    ["Return home", "home", up && st.returning !== "home", false, go("home")],
+    m === "limp" || m === "returning" ? ["Hold here", "hold", up, true]
+      : ["Go limp", "limp", up && (rest || !!id), false, `The arm drops when the torque goes off. Are you supporting it?${clears}`],
+  ];
+}
+
+function drawActions(s) {
+  const all = actions(s);
+  // The question was about another situation.
+  if (ask && !(all.find(a => a[1] === ask.action && a[2]) && ask.estop === (s.status.estop || {}).id)) ask = null;
+  const html = ask
+    ? `<p>${esc(all.find(a => a[1] === ask.action)[4])}</p><button class="b" data-no>Cancel</button><button class="b pri" data-yes>${ask.action === "limp" ? "Let it go limp" : "Move the arm"}</button>`
+    : all.map((a, i) => `<button class="b${a[3] ? " pri" : ""}" data-act="${a[1]}" ${a[2] ? "" : "disabled"}>${a[0]}</button>`).join("");
+  if (put("acts", html)) asked = performance.now();
+}
+
+function drawJoints(s) {
+  const cell = (values, i, unit, scale = 1) => values ? `${Math.round(Math.abs(values[i]) * scale)}${unit}` : "–";
+  const pc = (i, q) => Math.max(0, Math.min(100, 100 * (q - s.lower[i]) / (s.upper[i] - s.lower[i])));
+  put("joints", `<tr><th></th><th></th><th>Angle</th><th>Temp.</th><th>Load</th></tr>` + s.joints.map((name, i) =>
+    `<tr><td>${esc(JOINTS[name] || name)}</td><td class="w"><div class="bar"><u style="left:${pc(i, s.ready[i]).toFixed(1)}%"></u><i style="left:${pc(i, s.q[i]).toFixed(1)}%"></i></div></td>` +
+    `<td>${Math.round(s.q[i] * DEG)}°</td><td>${cell(s.temp, i, " °C")}</td><td>${cell(s.load, i, " %", 100)}</td></tr>`).join(""));
+  put("marks", "Each bar is the joint's range; the thin mark is the ready position.");
+}
+
+function drawBox(s) {
+  const b = s.box, [x, y, z] = s.tip;
+  if (!b) {
+    put("box", "");
+    put("near", `The profile ${esc(s.status.profile)} has no box. Tip at x ${mm(x)}, y ${mm(y)}, z ${mm(z)}.`);
+    return;
+  }
+  const [lo, hi] = [b.lower, b.upper], pad = 0.05, k = 520;
+  const X = [Math.min(0, lo[0]) - 0.03, hi[0] + pad], Y = [lo[1] - pad, hi[1] + pad], Z = [Math.min(0, lo[2]) - 0.02, hi[2] + pad];
+  const clamp = (v, [a, c]) => Math.max(a + 0.012, Math.min(c - 0.012, v));
+  const [H, W1, W2, top] = [(X[1] - X[0]) * k, (Y[1] - Y[0]) * k, (X[1] - X[0]) * k, 22];
+  // From above, looking along the arm: its left is ours.
+  const u = v => (Y[1] - v) * k, v = w => top + (X[1] - w) * k;
+  const gap = W1 + 24, side = w => gap + (w - X[0]) * k, up = w => top + (Z[1] - w) * k;
+  const dot = (cx, cy) => `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8" fill="var(--c)"/>`;
+  const arm = (cx, cy) => `<path d="M${cx - 9} ${cy + 7}h18l-9-15z" fill="var(--mut)"/>`;
+  put("box", `<svg viewBox="0 0 ${(gap + W2).toFixed(0)} ${(top + H).toFixed(0)}" role="img" aria-label="The tip in its box, from above and from the side">
+<text x="0" y="15">From above</text><text x="${gap}" y="15">From the side</text>
+<g fill="none" stroke="var(--fg)" stroke-width="1.5"><rect x="${u(hi[1])}" y="${v(hi[0])}" width="${(hi[1] - lo[1]) * k}" height="${(hi[0] - lo[0]) * k}"/>
+<rect x="${side(lo[0])}" y="${up(hi[2])}" width="${(hi[0] - lo[0]) * k}" height="${(hi[2] - lo[2]) * k}"/></g>
+<path d="M${gap} ${up(0)}h${W2}" stroke="var(--line)"/>${arm(u(0), v(0))}${arm(side(0), up(0) - 7)}
+${dot(u(clamp(y, Y)), v(clamp(x, X)))}${dot(side(clamp(x, X)), up(clamp(z, Z)))}</svg>`);
+  const walls = [["front", hi[0] - x], ["back", x - lo[0]], ["left", hi[1] - y], ["right", y - lo[1]], ["top", hi[2] - z], ["bottom", z - lo[2]]];
+  const [wall, far] = walls.reduce((a, c) => c[1] < a[1] ? c : a);
+  put("near", far >= 0 ? `${mm(far)} to the nearest wall (${wall})`
+    : s.outside_m > 0 ? `<b>${mm(-far)} past the ${wall} wall</b>`
+    : "In the corridor between the box and the rest position");
+}
+
+function drawHealth(s) {
+  const out = [], good = t => out.push(`<span class="y">${t}</span>`), bad = t => out.push(`<span class="n">${t}</span>`);
+  const faults = s.status.faults.filter(f => f !== "POLICY_TIMEOUT");
+  const servos = [s.volt && `${Math.min(...s.volt).toFixed(1)} V`, s.temp && `warmest ${Math.round(Math.max(...s.temp))} °C`].filter(Boolean).join(", ");
+  if (faults.length) bad(faults.map(f => FAULTS[f] || esc(f)).join(", ") + (servos && ` (${servos})`));
+  else good("Servos" + (servos && ` ${servos}`));
+  for (const [name, c] of Object.entries(s.status.cameras)) {
+    const label = `Camera ${esc(name.replace("camera/", ""))}`;
+    c.trouble ? bad(`${label}: ${esc(c.trouble)}`) : good(label);
+  }
+  if (s.status.leader) s.status.leader.trouble ? bad(`Leader: ${esc(s.status.leader.trouble)}`) : good("Leader");
+  // Over a few seconds, so that one late answer does not show.
+  ticks.push([s.t, s.status.ticks]);
+  while (s.t - ticks[0][0] > 3) ticks.shift();
+  const [t0, n0] = ticks[0];
+  if (s.t - t0 > 1) {
+    const hz = (s.status.ticks - n0) / (s.t - t0), label = `Control loop ${hz.toFixed(0)} Hz`;
+    hz > 0.9 * s.rate_hz ? good(label) : bad(`${label} instead of ${s.rate_hz}`);
+  }
+  out.push(`<span>Profile ${esc(s.status.profile)}</span>`);
+  put("health", out.join(""));
+}
+
+function drawEvents(s) {
+  put("events", s.events.slice(-6).reverse().map(e =>
+    `<li><span>${new Date(e.t * 1000).toLocaleTimeString()}</span>${EVENTS[e.name] || esc(e.name)}: ${esc(e.detail)}</li>`).join("") || `<li>Nothing yet</li>`);
+}
+
+function drawCameras(s) {
+  const names = Object.keys(s.status.cameras);
+  $("cam").hidden = !names.length;
+  if (!names.includes(camera)) camera = names[0] || null;
+  if (!camera) return;
+  put("cams", names.length < 2 ? "" : names.map(n => `<button data-cam="${esc(n)}" aria-pressed="${n === camera}">${esc(n.replace("camera/", ""))}</button>`).join(""));
+  const c = s.status.cameras[camera];
+  $("cam").classList.toggle("lost", !!c.trouble);
+  put("camsaid", c.trouble ? `<b>No new image${c.age_s === null ? "" : ` for ${time(c.age_s)}`}: ${esc(c.trouble)}</b>` : "");
+}
+
+function draw(s) {
+  const [level, word, next] = tell(s);
+  main.className = level;
+  document.title = `${word} · Arm`;
+  put("word", esc(word));
+  put("next", esc(next));
+  drawActions(s); drawJoints(s); drawBox(s); drawHealth(s); drawEvents(s); drawCameras(s);
+}
+
+function lost(why) {
+  state = null; ask = null; ticks = [];
+  main.className = "bad off";
+  document.title = "No connection · Arm";
+  put("word", "No connection");
+  put("next", `The daemon does not answer (${esc(why)}). What is below is old. <b>STOP on this page may not work: use the switch of the power supply.</b>`);
+  put("acts", "");
+}
+
+const patient = () => AbortSignal.timeout(PATIENCE_MS);
+
+async function poll() {
+  let s;
+  try {
+    const r = await fetch("ui/state", {signal: patient(), cache: "no-store"});
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    s = await r.json();
+  } catch (e) {
+    lost(e.name === "TimeoutError" ? "no answer in time" : e.message);
+    setTimeout(poll, 500);
+    return;
+  }
+  state = s;
+  try { draw(s); } finally { setTimeout(poll, POLL_MS); }
+}
+
+function complain(text) {
+  $("said").hidden = !text;
+  $("said").textContent = text || "";
+}
+
+async function send(action, estop) {
+  complain("");
+  try {
+    const r = await fetch(`ui/${action}${estop ? `?estop=${estop}` : ""}`, {method: "POST", signal: AbortSignal.timeout(5000)});
+    if (!r.ok) complain(`Not done: ${(await r.json()).error}`);
+  } catch (e) {
+    complain(action === "stop" ? "STOP DID NOT GET THROUGH. Use the switch of the power supply." : `Not done: ${e.message}`);
+  }
+}
+
+$("stop").addEventListener("click", () => { ask = null; send("stop"); });
+$("acts").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  // The second click of a double click must not answer the question.
+  if (!b || !state || performance.now() - asked < 400) return;
+  const estop = (state.status.estop || {}).id;
+  if (b.dataset.act) {
+    const action = b.dataset.act;
+    if (actions(state).find(a => a[1] === action)[4]) ask = {action, estop};
+    else send(action, estop);
+  } else if ("yes" in b.dataset && ask) {
+    send(ask.action, ask.estop);
+    ask = null;
+  } else {
+    ask = null;
+  }
+  drawActions(state);
+});
+$("cams").addEventListener("click", e => { if (e.target.dataset.cam) { camera = e.target.dataset.cam; if (state) drawCameras(state); } });
+
+const image = document.querySelector("#cam img");
+function look() {
+  if (camera && state && !document.hidden) image.src = `ui/${camera}?${Date.now()}`;
+  else setTimeout(look, 500);
+}
+image.addEventListener("load", () => setTimeout(look, POLL_MS));
+image.addEventListener("error", () => setTimeout(look, 1000));
+poll();
+look();
+</script>
+</body>
+</html>

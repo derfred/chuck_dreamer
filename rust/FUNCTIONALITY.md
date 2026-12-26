@@ -89,4 +89,5 @@ with the fake arm and with simulated servos.
 | G6 | Changing the configuration while running | daemon: `reload` | done for safety, timeouts and recordings; the rest needs a restart | `reload`: all |
 | G7 | Network: transport, authentication, image compression | both | done, not encrypted | `network`: all |
 | G9 | Going home, or to a separate ready pose, slowly from any state | daemon | done | `return`: all |
+| G10 | A page for the operator: state, basic actions | daemon | done, no login | `page`: all |
 | G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |

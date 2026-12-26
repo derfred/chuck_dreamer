@@ -1,12 +1,18 @@
-//! The status over HTTP, and three buttons: what fessel's supervisor asks of the
-//! computer at the arm.
+//! What the daemon offers over HTTP.
 //!
+//! For the operator, in a browser, with neither login nor encryption:
+//! - `GET /`: a page with what the arm is doing, and buttons
+//! - `GET /ui/state`, `GET /ui/camera/<name>`: what it shows
+//! - `POST /ui/<button>`, maybe with `?estop=<number>`: only from that page, not
+//!   from others that are open in the same browser
+//!
+//! For fessel's supervisor:
 //! - `GET /state`: `{"state": "active" | "paused" | "stopped", "arm": {...}}`
 //! - `GET /healthz`
 //! - `POST /control/pause`, `/control/stop`, an e-stop, and `/control/resume`,
 //!   which ends a pause but never an e-stop
 //!
-//! The buttons are there if the config names a file with a token, which they
+//! Those buttons are there if the config names a file with a token, which they
 //! then want to see: `Authorization: Bearer ...`.
 
 use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
@@ -19,7 +25,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::config::{self, Error, Token};
-use crate::protocol::{Code, Estop, Status};
+use crate::protocol::{Code, Estop, Fault, Limp, Pose, Return, Status};
 use crate::server::Until;
 use crate::session::Daemon;
 
@@ -28,6 +34,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const MAX_HEAD: u64 = 8 * 1024;
 const MAX_BODY: u64 = 64 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+
+const PAGE: &str = include_str!("page.html");
 
 /// Before the daemon starts, so that a port that is taken touches nothing.
 pub fn bind(cfg: &config::Http) -> Result<TcpListener, Error> {
@@ -74,22 +82,43 @@ pub fn serve(
 struct Head {
     method: String,
     path: String,
+    query: String,
     token: Option<String>,
-    from_a_page: bool,
+    host: Option<String>,
+    /// What a browser says of every page that posts something: where it is from.
+    origin: Option<String>,
     length: u64,
+}
+
+struct Answer {
+    code: u16,
+    kind: &'static str,
+    body: Vec<u8>,
+}
+
+impl From<(u16, Value)> for Answer {
+    fn from((code, body): (u16, Value)) -> Self {
+        Self {
+            code,
+            kind: "application/json",
+            body: body.to_string().into(),
+        }
+    }
 }
 
 fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io::Result<()> {
     stream.set_write_timeout(Some(PATIENCE))?;
     let mut input = BufReader::new(Until::after(PATIENCE, &stream));
-    let (code, body) = match head(&mut input) {
+    let Answer { code, kind, body } = match head(&mut input) {
         Ok(head) => {
             // Left unread, it would have the connection reset under our answer.
             let body = (&mut input).take(head.length.min(MAX_BODY));
             std::io::copy(&mut { body }, &mut std::io::sink())?;
             respond(daemon, token, &head)
         }
-        Err(e) if e.kind() == ErrorKind::InvalidData => (400, json!({"error": "bad request"})),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            (400, json!({"error": "bad request"})).into()
+        }
         Err(e) => return Err(e),
     };
     let reason = match code {
@@ -99,15 +128,17 @@ fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io:
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        503 => "Service Unavailable",
         _ => "Bad Request",
     };
-    let body = body.to_string();
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\
+         X-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\r\n",
         body.len()
     );
-    (&stream).write_all((head + &body).as_bytes())
+    (&stream).write_all(&[head.as_bytes(), &body].concat())
 }
 
 fn head(input: &mut impl BufRead) -> std::io::Result<Head> {
@@ -122,11 +153,14 @@ fn head(input: &mut impl BufRead) -> std::io::Result<Head> {
     if !version.starts_with("HTTP/1.") {
         return Err(bad());
     }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut head = Head {
         method: method.into(),
-        path: target.split('?').next().unwrap_or_default().into(),
+        path: path.into(),
+        query: query.into(),
         token: None,
-        from_a_page: false,
+        host: None,
+        origin: None,
         length: 0,
     };
     loop {
@@ -140,14 +174,75 @@ fn head(input: &mut impl BufRead) -> std::io::Result<Head> {
         match name.to_ascii_lowercase().as_str() {
             "authorization" => head.token = value.strip_prefix("Bearer ").map(str::to_owned),
             "content-length" => head.length = value.parse().map_err(|_| bad())?,
-            // What a browser says of every page that posts something.
-            "origin" => head.from_a_page = true,
+            "host" => head.host = Some(value.into()),
+            "origin" => head.origin = Some(value.into()),
             _ => {}
         }
     }
 }
 
-fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u16, Value) {
+impl Head {
+    /// Whether a browser sent this from a page of ours.
+    fn is_from_our_page(&self) -> bool {
+        let origin = self.origin.as_deref().and_then(|o| o.split_once("://"));
+        origin.is_some_and(|(_, from)| Some(from) == self.host.as_deref())
+    }
+}
+
+fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> Answer {
+    let path = head.path.as_str();
+    match (head.method.as_str(), path.strip_prefix("/ui/")) {
+        ("GET", None) if path == "/" => Answer {
+            code: 200,
+            kind: "text/html; charset=utf-8",
+            body: PAGE.into(),
+        },
+        ("GET", Some("state")) => match daemon.view() {
+            Ok(view) => (200, json!(view)).into(),
+            Err(e) => (503, json!({"error": e.message})).into(),
+        },
+        ("GET", Some(camera)) if camera.starts_with("camera/") => match daemon.picture(camera) {
+            Ok(image) => Answer {
+                code: 200,
+                kind: "image/jpeg",
+                body: image.jpeg.clone(),
+            },
+            Err(e) => (503, json!({"error": e})).into(),
+        },
+        ("POST", Some(_)) if !head.is_from_our_page() => {
+            (403, json!({"error": "only from the daemon's own page"})).into()
+        }
+        ("POST", Some(button)) => match operate(daemon, button, &head.query) {
+            Some(Ok(_)) => (200, json!({})).into(),
+            Some(Err(e)) => (409, json!({"error": e.message, "code": e.code})).into(),
+            None => (404, json!({"error": "not found"})).into(),
+        },
+        _ => respond_to_fessel(daemon, token, head).into(),
+    }
+}
+
+/// A button of the operator's page; `None` if there is no such button.
+fn operate(daemon: &Daemon, button: &str, query: &str) -> Option<Result<Status, Fault>> {
+    // The e-stop the page showed: nobody clears one they have not seen.
+    let estop = query.strip_prefix("estop=").and_then(|n| n.parse().ok());
+    let go = |to| daemon.return_to(&Return { to, estop });
+    Some(match button {
+        "stop" => Ok(daemon.estop(Estop {
+            reason: Some("the stop button of the operator's page".into()),
+        })),
+        "pause" => daemon.pause(),
+        "resume" => daemon.resume(),
+        // There is no number 0.
+        "release" => daemon.release(estop.unwrap_or(0)),
+        "limp" => daemon.limp(Limp { estop }),
+        "hold" => daemon.hold(),
+        "home" => go(Pose::Home),
+        "ready" => go(Pose::Ready),
+        _ => return None,
+    })
+}
+
+fn respond_to_fessel(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u16, Value) {
     let error = |code, message: &str| (code, json!({"error": message}));
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/healthz") => (200, json!({"status": "ok"})),
@@ -156,7 +251,7 @@ fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u16, Value) 
             let Some(token) = token else {
                 return error(403, "the daemon's config has no http.token_file");
             };
-            if head.from_a_page {
+            if head.origin.is_some() {
                 return error(403, "not from a web page");
             }
             if !head.token.as_ref().is_some_and(|t| token.is(t)) {
@@ -229,7 +324,14 @@ mod tests {
             ("POST", "/control/stop")
         );
         assert_eq!((h.token.as_deref(), h.length), (Some("abc"), 2));
-        assert!(!h.from_a_page);
+        assert_eq!((h.query.as_str(), h.host.as_deref()), ("now", Some("x")));
+        assert!(!h.is_from_our_page());
+        for (origin, ours) in [("http://x", true), ("http://y", false), ("null", false)] {
+            let h = read(&format!(
+                "POST /ui/stop HTTP/1.1\r\nHost: x\r\nOrigin: {origin}\r\n\r\n"
+            ));
+            assert_eq!(h.unwrap().is_from_our_page(), ours, "{origin}");
+        }
         for bad in [
             "",
             "GET\r\n\r\n",
