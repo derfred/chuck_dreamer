@@ -73,7 +73,7 @@ with the fake arm and with simulated servos.
 | F1 | Telemetry of every tick, and events | daemon | done | `recordings`: `a_recording_has_what_the_arm_did_and_what_the_policy_wanted` |
 | F2 | Recordings: naming, metadata, flush on stop | daemon | done, as `.rrd` | `recordings`: all |
 | F3 | Metrics from the policy in the recording | policy sends, daemon records | done | `recordings`: `a_recording_has_what_the_arm_did_and_what_the_policy_wanted` |
-| F4 | HTTP status and buttons for fessel | daemon | open | |
+| F4 | HTTP status and buttons for fessel | daemon, `[http]` | done; the buttons need a token | `http`: all |
 | F5 | Configuration of arm, cameras and safety | daemon, TOML | partly: what exists so far | |
 | F6 | Startup and shutdown in order | each its own | done | `lifecycle`: all; `failing_policies`: `ctrl_c_ends_a_policy_and_not_the_daemon` |
 

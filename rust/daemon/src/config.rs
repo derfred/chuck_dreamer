@@ -1,6 +1,7 @@
 //! The daemon's TOML file.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ pub struct Config {
     pub cameras: BTreeMap<String, Camera>,
     /// Offered as the modality `leader`.
     pub leader: Option<Leader>,
+    pub http: Option<Http>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -279,6 +281,50 @@ impl Leader {
             return Err(format!("the leader and the arm are both on {}", self.port).into());
         }
         Ok(())
+    }
+}
+
+/// The status for others to read, and buttons for those with the token.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http {
+    pub listen: SocketAddr,
+    /// Not the token itself, since the config goes into every recording.
+    pub token_file: Option<PathBuf>,
+}
+
+impl Http {
+    pub fn token(&self) -> Result<Option<Token>, Error> {
+        self.token_file.as_deref().map(Token::read).transpose()
+    }
+}
+
+/// A secret shared with those who may use something.
+pub struct Token(String);
+
+const MIN_TOKEN: usize = 16;
+
+impl Token {
+    /// The content of a file, but for space around it.
+    pub fn read(file: &Path) -> Result<Self, Error> {
+        let within = |e: Error| format!("{}: {e}", file.display());
+        let text = std::fs::read_to_string(file).map_err(|e| within(e.into()))?;
+        Ok(Self::new(text.trim()).map_err(within)?)
+    }
+
+    fn new(token: &str) -> Result<Self, Error> {
+        let printable = token.bytes().all(|b| b.is_ascii_graphic());
+        if token.len() < MIN_TOKEN || !printable {
+            return Err(format!("a token has at least {MIN_TOKEN} letters and digits").into());
+        }
+        Ok(Self(token.into()))
+    }
+
+    /// Takes as long whether the first letter is wrong or the last.
+    pub fn is(&self, given: &str) -> bool {
+        let differ = |(a, b): (u8, u8)| a ^ b;
+        let pairs = self.0.bytes().zip(given.bytes());
+        self.0.len() == given.len() && pairs.map(differ).fold(0, |all, d| all | d) == 0
     }
 }
 
@@ -616,6 +662,9 @@ impl Config {
         if let Some(leader) = &mut cfg.leader {
             leader.calibration = dir.join(&leader.calibration);
         }
+        if let Some(http) = &mut cfg.http {
+            http.token_file = http.token_file.as_ref().map(|f| dir.join(f));
+        }
         cfg.arm.table = cfg.arm.table.map(|t| dir.join(t));
         cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
@@ -872,6 +921,22 @@ mod tests {
             let e = with(more).unwrap_err().to_string();
             assert!(e.contains(about), "{e}");
         }
+    }
+
+    #[test]
+    fn a_token_is_long_and_compared_whole() {
+        let token = Token::new("0123456789abcdef").unwrap();
+        assert!(token.is("0123456789abcdef"));
+        for wrong in [
+            "",
+            "0123456789abcdeF",
+            "0123456789abcde",
+            "0123456789abcdef0",
+        ] {
+            assert!(!token.is(wrong), "{wrong}");
+        }
+        assert!(Token::new("short").is_err());
+        assert!(Token::new("0123456789 abcdef").is_err());
     }
 
     #[test]

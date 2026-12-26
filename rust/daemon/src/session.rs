@@ -480,7 +480,7 @@ impl Daemon {
         names
     }
 
-    fn status(&self) -> Status {
+    pub fn status(&self) -> Status {
         let st = self.state();
         let (mode, latch) = self.control.modes().snapshot();
         let now = clock::monotonic();
@@ -513,7 +513,7 @@ impl Daemon {
         }
     }
 
-    fn pause(&self) -> Result<Status, Fault> {
+    pub fn pause(&self) -> Result<Status, Fault> {
         {
             let mut st = self.state();
             let Some(session) = &mut st.session else {
@@ -528,7 +528,7 @@ impl Daemon {
         Ok(self.status())
     }
 
-    fn resume(&self) -> Result<Status, Fault> {
+    pub fn resume(&self) -> Result<Status, Fault> {
         {
             let mut st = self.state_at_rest()?;
             let Some(session) = &mut st.session else {
@@ -548,7 +548,7 @@ impl Daemon {
         Ok(self.status())
     }
 
-    fn estop(&self, r: Estop) -> Status {
+    pub fn estop(&self, r: Estop) -> Status {
         let reason = r.reason.unwrap_or_else(|| "requested".into());
         if self.control.modes().latch_estop(&reason, None) {
             self.event("estop", reason);

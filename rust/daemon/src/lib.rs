@@ -7,6 +7,7 @@
 pub mod arm;
 pub mod camera;
 pub mod config;
+pub mod http;
 pub mod leader;
 pub mod log;
 pub mod protocol;
