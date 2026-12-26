@@ -21,9 +21,9 @@ declared required modality is produced by nobody never starts.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -117,6 +117,18 @@ class RuntimeObservation:
 
   leader: "LeaderState | None" = None
   """The leader reading behind :attr:`leader_qpos`, with its ``age`` and ``ok``."""
+
+  metrics: dict[str, Any] = field(default_factory=dict, repr=False)
+  """What :meth:`log` has been given."""
+
+  def log(self, values: Mapping[str, Any] | None = None, /, **metrics: Any) -> None:
+    """Have numbers, strings and arrays about this step recorded, as ``metrics/<name>``.
+
+    ``values`` is for names such as ``plan/cost``. They are sent once ``act`` has
+    returned and its action is on its way, and nowhere if nobody records. For
+    messages use ``logging``: they are recorded too, from INFO up.
+    """
+    self.metrics.update(values or {}, **metrics)
 
   # -- introspection (spec §5) ----------------------------------------------
 

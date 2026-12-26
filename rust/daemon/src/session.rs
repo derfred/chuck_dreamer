@@ -1192,17 +1192,29 @@ impl Client {
     /// Into the recording, if there is one.
     fn log(&self, r: Log) -> Result<(), Fault> {
         let mut st = self.daemon.state();
-        if self.holds(&mut st).is_none() {
+        let issued = st.observations;
+        let Some(session) = self.holds(&mut st) else {
             return Err(self.holds_nothing(&st));
-        }
-        if r.obs > st.observations {
+        };
+        // Of one that is forgotten by now it is not known.
+        let about = (session.observed.iter().find(|o| o.id == r.obs))
+            .map_or_else(clock::monotonic, |o| o.at);
+        if r.obs > issued {
             let message = format!("there is no observation {}", r.obs);
+            return Err(Fault::new(Code::BadRequest, message));
+        }
+        if !r
+            .lines
+            .iter()
+            .all(|l| l.age_s >= 0.0 && l.age_s.is_finite())
+        {
+            let message = "a line's age_s is a time in seconds, not negative";
             return Err(Fault::new(Code::BadRequest, message));
         }
         match r.arrays.iter().find(|(_, a)| !a.is_consistent()) {
             None => {
                 drop(st);
-                self.daemon.recorder.logged(r);
+                self.daemon.recorder.logged(about, r);
                 Ok(())
             }
             Some((name, _)) => {

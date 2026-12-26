@@ -281,23 +281,19 @@ class Arm:
     return ActResult(accepted=r["accepted"], reason=r["reason"], ik_error_m=r["ik_error_m"],
                      ik_error_rad=r["ik_error_rad"])
 
-  def log(self, obs: Observation, **metrics: Any) -> None:
+  def log(self, obs: Observation, values: Mapping[str, Any] | None = None, /, **metrics: Any) -> None:
     """Add numbers, strings and arrays about ``obs`` to the recording.
 
-    They appear there as ``metrics/<name>``: vectors as curves, ``(height, width,
-    3)`` of ``uint8`` as an image, other arrays as tensors.
+    They appear there as ``metrics/<name>``, at the time of ``obs``: vectors as
+    curves, ``(height, width, 3)`` of ``uint8`` as an image, other arrays as
+    tensors. ``values`` is for names such as ``plan/cost``.
     """
-    scalars: dict[str, float] = {}
-    text:    dict[str, str]   = {}
-    arrays:  dict[str, Any]   = {}
-    for name, value in metrics.items():
-      if isinstance(value, str):
-        text[name] = value
-      elif np.ndim(value) == 0:
-        scalars[name] = float(value)
-      else:
-        arrays[name] = protocol.encode_array(value)
-    self.daemon.request("log", obs=obs.id, scalars=scalars, text=text, arrays=arrays)
+    self.record(obs, {**(values or {}), **metrics})
+
+  def record(self, obs: Observation, metrics: Mapping[str, Any], lines: Sequence[Mapping[str, Any]] = ()) -> None:
+    """The same, together with ``lines`` of text: ``level`` (info, warn or error),
+    ``text``, and ``age_s``, how long ago that was. Those appear as ``policy/log``."""
+    self.daemon.request("log", obs=obs.id, lines=list(lines), **encode_metrics(metrics))
 
   def end(self) -> None:
     """Brake, hold, and give up control. Fine if the session is already over."""
@@ -322,6 +318,21 @@ class Arm:
       # brought us here, if anything did.
       if exc is None:
         raise
+
+
+def encode_metrics(metrics: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+  """By their kind, as in the request ``log``. Raises for what cannot be sent."""
+  scalars: dict[str, float] = {}
+  text:    dict[str, str]   = {}
+  arrays:  dict[str, Any]   = {}
+  for name, value in metrics.items():
+    if isinstance(value, str):
+      text[name] = value
+    elif np.ndim(value) == 0:
+      scalars[name] = float(value)
+    else:
+      arrays[name] = protocol.encode_array(value)
+  return {"scalars": scalars, "text": text, "arrays": arrays}
 
 
 def _host_and_port(address: str) -> tuple[str, int] | None:

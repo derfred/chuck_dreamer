@@ -97,6 +97,25 @@ def test_the_recording_keeps_the_script_and_its_options(rig):
   assert "--duration 1" in recording.text("metadata/command")[0]
 
 
+def test_the_recording_has_what_a_policy_says_about_itself(rig):
+  said = rig.drive("run(Talker(), name='talk', metadata={'checkpoint': 7})").ends(1)
+  assert said.count("cannot record junk") == 1 and "lost the thread" in said
+  time.sleep(0.5)                                  # the arm comes to rest, and the file is written
+  file, = (rig.chuckd.file.parent / "recordings").glob("talk-*.rrd")
+  r     = Recording(file)
+  assert r.text("metadata/checkpoint") == ["7"]
+  assert set(r.values("metrics/plan/cost").ravel()) == {2.5} and set(r.text("metrics/phase")) == {"approach"}
+  np.testing.assert_array_equal(r.values("metrics/counts")[0], [0, 1, 2])
+  assert "metrics/junk" not in r.rows
+  # At the time of the observation, not when it came.
+  n = len(r.rows["metrics/t"])
+  assert n >= 4
+  np.testing.assert_allclose(np.sort(r.times("metrics/t")), np.sort(r.times("obs/joints"))[:n], atol=1e-6)
+  log = r.text("policy/log")
+  assert any("cannot record junk" in line for line in log)
+  assert "talker: half way" in log and "RuntimeError: lost the thread" in log[-1]
+
+
 def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
   camera = SimCamera(tmp_path / "camera")
   shown  = {"at": 1.0}

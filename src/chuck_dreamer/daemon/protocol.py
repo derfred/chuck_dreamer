@@ -51,6 +51,10 @@ def error(fault: dict[str, Any]) -> DaemonError:
 
 def encode_array(value: Any) -> dict[str, Any]:
   array = np.asarray(value)
+  if array.dtype.newbyteorder("<") not in _NAMES:
+    # Whatever holds all its values, such as i64 for an int32.
+    array = next((array.astype(t) for t in (_DTYPES["i64"], _DTYPES["f32"], _DTYPES["f64"])
+                  if array.dtype.kind in "iuf" and np.can_cast(array.dtype, t, "safe")), array)
   name = _NAMES.get(array.dtype.newbyteorder("<"))
   if name is None:
     raise TypeError(f"cannot send an array of {array.dtype}; use one of {', '.join(_DTYPES)}")

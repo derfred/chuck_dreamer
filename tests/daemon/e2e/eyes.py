@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 
 from chuck_dreamer.policies import Unsupported
@@ -57,6 +59,19 @@ class Settler(LookAtBar):
   def act(self, obs) -> Action:
     assert "tip/arm" in obs.modalities
     return Action(obs, arm_pos=self.middle, jaw=self.jaw)
+
+
+class Talker(LookAtBar):
+  """Says all sorts of things about itself, and then fails."""
+
+  requires = ()
+
+  def act(self, obs) -> Action:
+    obs.log({"plan/cost": 2.5}, t=obs.t, counts=np.arange(3, dtype=np.int32), phase="approach", junk=object())
+    if obs.t > 0.5:
+      logging.getLogger("talker").warning("half way")
+      raise RuntimeError("lost the thread")
+    return Action(obs, q=self.start)
 
 
 class Mislabelled(LookAtBar):

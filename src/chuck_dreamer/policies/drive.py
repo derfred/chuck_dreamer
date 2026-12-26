@@ -30,6 +30,7 @@ from ..daemon.client import ActResult, Arm, Daemon, Observation
 from ..daemon.protocol import SOCKET, DaemonError
 from ..daemon.robot import CAMERA
 from ..policy import Action, ActionSpaceError, Policy
+from .journal import Journal
 from .modalities import (
   EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, Unsupported, check_required, compose_modalities,
 )
@@ -145,9 +146,10 @@ class Drive:
                         profile=self.profile, recording=self.recording) as arm:
       if arm.recording:
         logger.info("the daemon records this as %s", arm.recording)
-      self._steps(arm, translate, leader)
+      with Journal(arm) as journal:
+        self._steps(arm, translate, leader, journal)
 
-  def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None) -> None:
+  def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None, journal: Journal) -> None:
     pipeline = PerceptionPipeline(list(self.perception))
     pipeline.reset()
     self.policy.reset(arm.home_q)
@@ -169,11 +171,13 @@ class Drive:
         if not blind:
           logger.warning("waiting for %s", ", ".join(sorted(gone)))
         blind = True
+        journal.send(obs, {})
         continue
       blind = False
       data = pipeline.run(data, t=t)
-      action = self.policy.act(RuntimeObservation(
-        t=t, q_meas=obs["joints"], leader_qpos=None if state is None else state.q, modalities=data, leader=state))
+      given  = RuntimeObservation(
+        t=t, q_meas=obs["joints"], leader_qpos=None if state is None else state.q, modalities=data, leader=state)
+      action = self.policy.act(given)
       jaw    = jaw if action.jaw is None else action.jaw
       result = send(arm, obs, action, jaw)
       if not result.accepted:
@@ -182,8 +186,7 @@ class Drive:
           logger.warning("%d actions refused so far, the last as %s: is the policy too slow for %g Hz?",
                          refused, result.reason, self.rate_hz)
       made = {name: value for name, value in data.items() if name not in seen}
-      if made and arm.recording:
-        arm.log(obs, **made)
+      journal.send(obs, {**made, **given.metrics})
 
 
 def _leader_state(leader: LeaderReader | None, obs: Observation) -> LeaderState | None:
@@ -235,6 +238,7 @@ def run(
   perception: Sequence[PerceptionModule] = (),
   leader: LeaderReader | None = None,
   record: bool = True,
+  metadata: Mapping[str, Any] | None = None,
   args: argparse.Namespace | None = None,
 ) -> None:
   """Run ``policy`` on the daemon's arm, until it is done or Ctrl-C.
@@ -248,16 +252,18 @@ def run(
   ``safety`` is one of the daemon's profiles, by default the daemon's default.
   ``camera`` is only needed to choose one of several. ``perception`` runs in
   this order before every action. ``leader`` stands in for the daemon's.
+  ``metadata`` are facts about this run for the recording, such as the checkpoint.
   """
   args = arguments().parse_args() if args is None else args
   logging.basicConfig(level=logging.INFO)
   either = lambda option, given: given if option is None else option      # noqa: E731
   name   = name or snake_case(type(policy).__name__)
+  about  = {**recording_metadata(), **{key: str(value) for key, value in (metadata or {}).items()}}
   drive  = Drive(
     policy, rate_hz=either(args.rate, rate_hz), perception=perception, name=name,
     profile=either(args.safety, safety), camera=either(args.camera, camera),
     duration_s=either(args.duration, duration_s), leader=leader,
-    recording={"prefix": name, "metadata": recording_metadata()} if record and not args.no_log else False)
+    recording={"prefix": name, "metadata": about} if record and not args.no_log else False)
   try:
     token = args.token_file.expanduser().read_text().strip() if args.token_file else None
   except OSError as e:
