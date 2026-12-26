@@ -46,6 +46,8 @@ pub struct Acted {
     pub latency_s: f64,
     /// What it asked for, by name.
     pub target: Vec<(&'static str, Vec<f64>)>,
+    /// The joints that brings about, and by how much they miss it.
+    pub solved: Option<(Vec<f64>, f64)>,
     /// Why it was refused, if it was.
     pub refused: Option<String>,
 }
@@ -320,6 +322,10 @@ impl Writer {
                 self.stream.set_time_sequence("obs", a.obs as i64);
                 for (name, values) in &a.target {
                     self.vector(&format!("policy/action_{name}"), values)?;
+                }
+                if let Some((q, error_m)) = &a.solved {
+                    self.vector("policy/ik_q", q)?;
+                    self.scalar("policy/ik_error_m", *error_m)?;
                 }
                 self.scalar("policy/latency_s", a.latency_s)?;
                 if let Some(why) = a.refused {

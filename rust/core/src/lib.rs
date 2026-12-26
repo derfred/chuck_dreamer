@@ -10,6 +10,7 @@ pub mod clock;
 pub mod control;
 pub mod feetech;
 pub mod fk;
+pub mod ik;
 pub mod mode;
 pub mod safety;
 pub mod serial;

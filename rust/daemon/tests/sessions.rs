@@ -241,7 +241,7 @@ fn a_session_that_cannot_work_does_not_start() {
             Code::ModalityUnavailable,
         ),
         (
-            |s| s.action_space = ActionSpace::CartesianArm,
+            |s| s.action_space = ActionSpace::CartesianTable,
             Code::ActionSpaceUnavailable,
         ),
         (|s| s.recording.enabled = true, Code::RecordingUnavailable),

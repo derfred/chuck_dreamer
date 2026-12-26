@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 use chuck_rt_core::channel::{Channel, Setpoint};
 use chuck_rt_core::clock;
 use chuck_rt_core::control::{Backend, ControlLoop};
-use chuck_rt_core::fk::{ArmFk, TipModel};
+use chuck_rt_core::fk::{ArmFk, positioning};
+use chuck_rt_core::ik::{Ik, Solution, TipTarget};
 use chuck_rt_core::mode::{ClearError, ControlMode, LimpError};
 use chuck_rt_core::state::{ControlState, faults};
 use chuck_rt_core::telemetry::{Event, Sink as _};
+
+use nalgebra::{Isometry3, Quaternion, UnitQuaternion};
 
 use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
@@ -36,12 +39,17 @@ const WATCH: Duration = Duration::from_millis(50);
 /// Observations an action may still name: over a second at any policy rate.
 const OBSERVATIONS: usize = 256;
 
-const TIP_ARM: &str = "tip/arm";
+/// Where the tip is, and how it is turned, by frame.
+const TIP_ARM: [&str; 2] = ["tip/arm", "tip_quat/arm"];
+const TIP_TABLE: [&str; 2] = ["tip/table", "tip_quat/table"];
 const JOINT_POSITIONS: &str = "joints";
 
 pub struct Daemon {
     cfg: Config,
     fk: ArmFk,
+    ik: Ik,
+    /// From arm to table coordinates.
+    table: Option<Isometry3<f64>>,
     control: ControlLoop,
     channel: Arc<Channel>,
     cameras: Cameras,
@@ -70,6 +78,10 @@ struct Session {
     recording: Option<String>,
     modalities: Vec<String>,
     max_observation_age_s: f64,
+    action_space: ActionSpace,
+    /// The joints the last Cartesian action came to, where the next search
+    /// starts; `None` to start from where the arm is.
+    solved: Option<Vec<f64>>,
     paused_at: Option<f64>,
     /// Length of the pauses that are over.
     paused_s: f64,
@@ -102,6 +114,10 @@ impl Daemon {
     ) -> Result<Arc<Self>, Error> {
         let recorder = Arc::new(recorder);
         let fk = cfg.fk()?;
+        let table = cfg.arm.table()?;
+        let [lower, upper, home] =
+            [&cfg.arm.lower, &cfg.arm.upper, &cfg.arm.home].map(|q| positioning(q));
+        let ik = Ik::new(fk.clone(), lower, upper, home);
         let profile = cfg.safety.default.clone();
         let limits = cfg.limits(&profile, 1.0 / cfg.control.rate_hz, &fk)?;
         let channel = Arc::new(Channel::default());
@@ -116,6 +132,8 @@ impl Daemon {
         let daemon = Arc::new(Self {
             cfg,
             fk,
+            ik,
+            table,
             control,
             channel,
             cameras,
@@ -229,9 +247,15 @@ impl Daemon {
             None,
             "measured joint positions, in the order of arm.joints",
         );
-        let tip = modality(3, "m", Some("arm"), "gripper tip, from the joints");
-        let mut modalities =
-            BTreeMap::from([(JOINT_POSITIONS.into(), joints), (TIP_ARM.into(), tip)]);
+        let mut modalities = BTreeMap::from([(JOINT_POSITIONS.into(), joints)]);
+        let mut frames = vec![(TIP_ARM, "arm")];
+        frames.extend(self.table.map(|_| (TIP_TABLE, "table")));
+        for ([position, orientation], frame) in frames {
+            let tip = modality(3, "m", Some(frame), "gripper tip, from the joints");
+            let turn = "how the gripper is turned, a unit quaternion [w, x, y, z]";
+            modalities.insert(position.into(), tip);
+            modalities.insert(orientation.into(), modality(4, "1", Some(frame), turn));
+        }
         modalities.extend((self.cameras.iter()).map(|(name, c)| (name.clone(), c.modality())));
         Discovery {
             protocol: VERSION,
@@ -244,13 +268,19 @@ impl Daemon {
                 home: arm.home.to_vec(),
                 control_rate_hz: rate_hz,
             },
-            action_spaces: vec![ActionSpace::Joints],
+            action_spaces: self.action_spaces(),
             default_profile: safety.default.clone(),
             safety_profiles: (safety.profiles.iter())
                 .map(|(name, p)| (name.clone(), p.info()))
                 .collect(),
             modalities,
         }
+    }
+
+    fn action_spaces(&self) -> Vec<ActionSpace> {
+        let mut spaces = vec![ActionSpace::Joints, ActionSpace::CartesianArm];
+        spaces.extend(self.table.map(|_| ActionSpace::CartesianTable));
+        spaces
     }
 
     fn check_modalities(&self, wanted: &[String]) -> Result<(), Fault> {
@@ -292,8 +322,8 @@ impl Daemon {
         let profile = self.profile(name)?;
         self.check_modalities(&r.modalities)?;
         self.check_cameras(&r.modalities)?;
-        if r.action_space != ActionSpace::Joints {
-            let message = "this daemon takes only the action space joints";
+        if !self.action_spaces().contains(&r.action_space) {
+            let message = "the daemon does not know where the table is: arm.table is not set";
             return Err(Fault::new(Code::ActionSpaceUnavailable, message));
         }
         let (rate, fastest) = (r.policy_rate_hz, self.cfg.control.rate_hz);
@@ -364,6 +394,8 @@ impl Daemon {
             recording: recording.clone(),
             modalities: r.modalities,
             max_observation_age_s: profile.max_observation_age_s,
+            action_space: r.action_space,
+            solved: None,
             paused_at: None,
             paused_s: 0.0,
             observed: VecDeque::new(),
@@ -404,11 +436,21 @@ impl Daemon {
     fn sample(&self, modality: &str, state: &ControlState, now: f64) -> Option<Sample> {
         let value = match modality {
             JOINT_POSITIONS => Array::vector(&state.q),
-            TIP_ARM => {
-                let q = std::array::from_fn(|i| state.q[i]);
-                Array::vector(self.fk.tip(&q).as_slice())
+            _ => {
+                let of = |names: [&str; 2]| names.iter().position(|n| *n == modality);
+                let tip = self.fk.pose(&positioning(&state.q));
+                let (what, tip) = match (of(TIP_ARM), of(TIP_TABLE), &self.table) {
+                    (Some(what), ..) => (what, tip),
+                    (_, Some(what), Some(table)) => (what, table * tip),
+                    _ => return None,
+                };
+                if what == 0 {
+                    Array::vector(tip.translation.vector.as_slice())
+                } else {
+                    let q = tip.rotation;
+                    Array::vector(&[q.w, q.i, q.j, q.k])
+                }
             }
-            _ => return None,
         };
         let value = Arc::new(value);
         let age_s = (now - state.now).max(0.0) + state.q_age;
@@ -485,6 +527,7 @@ impl Daemon {
             session.paused_at = None;
             // The scene may have changed: nothing seen before counts.
             session.observed.clear();
+            session.solved = None;
         }
         Ok(self.status())
     }
@@ -569,6 +612,84 @@ impl Daemon {
             Some(Err(e)) => Err(Fault::new(Code::TorqueFailed, e)),
             None => Err(control_failed("it does not respond")),
         }
+    }
+}
+
+/// What became of an action.
+struct Answer {
+    result: ActResult,
+    /// When the observation was made that it answers, if that is known.
+    at: Option<f64>,
+    /// The joints it comes to, if it was accepted.
+    q: Option<Vec<f64>>,
+}
+
+/// What an action asks for, in the coordinates of its action space.
+enum Target {
+    Joints(Vec<f64>),
+    /// The tip, and the jaw.
+    Tip(TipTarget, f64),
+}
+
+impl Target {
+    fn read(space: ActionSpace, r: &Act) -> Result<Self, Fault> {
+        let numbers = [r.q.as_deref(), r.pos.as_ref().map(|p| &p[..])];
+        let numbers = numbers.into_iter().chain([r.quat.as_ref().map(|q| &q[..])]);
+        let mut numbers = numbers.flatten().flatten().chain(r.jaw.as_ref());
+        if !numbers.all(|x| x.is_finite()) {
+            return Err(invalid("the target contains a non-finite value"));
+        }
+        if space == ActionSpace::Joints {
+            if r.pos.is_some() || r.quat.is_some() || r.jaw.is_some() {
+                return Err(invalid("in the action space joints an action has only q"));
+            }
+            let q = r.q.clone().ok_or_else(|| invalid("an action needs q"))?;
+            if q.len() != JOINTS.len() {
+                let message = format!("q has {} joints, the arm {}", q.len(), JOINTS.len());
+                return Err(invalid(message));
+            }
+            return Ok(Self::Joints(q));
+        }
+        let (Some(pos), Some(jaw), None) = (r.pos, r.jaw, &r.q) else {
+            let message =
+                "in a Cartesian action space an action has pos and jaw, maybe quat, but no q";
+            return Err(invalid(message));
+        };
+        let orientation = match r.quat {
+            None => None,
+            Some([w, x, y, z]) => {
+                let q = Quaternion::new(w, x, y, z);
+                if (q.norm() - 1.0).abs() > 0.01 {
+                    return Err(invalid("quat is not a unit quaternion"));
+                }
+                Some(UnitQuaternion::from_quaternion(q))
+            }
+        };
+        let tip = TipTarget {
+            position: pos.into(),
+            orientation,
+        };
+        Ok(Self::Tip(tip, jaw))
+    }
+}
+
+impl Daemon {
+    /// The joints for a tip in the coordinates of `space`.
+    fn joints_for(
+        &self,
+        space: ActionSpace,
+        mut tip: TipTarget,
+        jaw: f64,
+        seed: &[f64],
+    ) -> (Vec<f64>, Solution) {
+        if let (ActionSpace::CartesianTable, Some(table)) = (space, &self.table) {
+            tip.position = table.inverse_transform_point(&tip.position.into()).coords;
+            tip.orientation = (tip.orientation).map(|o| table.rotation.inverse() * o);
+        }
+        let solution = self.ik.solve(&tip, &positioning(seed));
+        let mut q = solution.q.to_vec();
+        q.push(jaw);
+        (q, solution)
     }
 }
 
@@ -735,8 +856,14 @@ impl Client {
     }
 
     fn act(&self, r: Act) -> Result<ActResult, Fault> {
-        let (obs, target) = (r.obs, [("q", r.q.clone())]);
-        let (result, at) = self.act_on(r)?;
+        let obs = r.obs;
+        let target = [
+            ("q", r.q.clone()),
+            ("pos", r.pos.map(Vec::from)),
+            ("quat", r.quat.map(Vec::from)),
+            ("jaw", r.jaw.map(|j| vec![j])),
+        ];
+        let Answer { result, at, q } = self.act_on(r)?;
         let now = clock::monotonic();
         let refused = result.reason.map(|r| format!("{r:?}"));
         self.daemon.recorder.acted(Acted {
@@ -746,40 +873,35 @@ impl Client {
             target: (target.into_iter())
                 .filter_map(|(name, v)| Some((name, v?)))
                 .collect(),
+            solved: q.zip(result.ik_error_m),
             refused,
         });
         Ok(result)
     }
 
-    /// Also when the observation was made that it answers, if that is known.
-    fn act_on(&self, r: Act) -> Result<(ActResult, Option<f64>), Fault> {
+    fn act_on(&self, r: Act) -> Result<Answer, Fault> {
         let mut st = self.daemon.state();
         let (issued, seq) = (st.observations, st.setpoints + 1);
         let Some(session) = self.holds(&mut st) else {
             return Err(self.holds_nothing(&st));
         };
-        if r.pos.is_some() || r.quat.is_some() || r.jaw.is_some() {
-            return Err(invalid("in the action space joints an action has only q"));
-        }
-        let q = r.q.ok_or_else(|| invalid("an action needs q"))?;
-        if q.len() != JOINTS.len() {
-            let message = format!("q has {} joints, the arm {}", q.len(), JOINTS.len());
-            return Err(invalid(message));
-        }
-        if !q.iter().all(|x| x.is_finite()) {
-            return Err(invalid("q contains a non-finite value"));
-        }
+        let target = Target::read(session.action_space, &r)?;
         if r.obs > issued {
             return Err(invalid(format!("there is no observation {}", r.obs)));
         }
 
-        let refused = |reason| ActResult {
-            accepted: false,
-            reason: Some(reason),
-            ik_error_m: None,
+        let refused = |reason, at| Answer {
+            result: ActResult {
+                accepted: false,
+                reason: Some(reason),
+                ik_error_m: None,
+                ik_error_rad: None,
+            },
+            at,
+            q: None,
         };
         if session.paused_at.is_some() {
-            return Ok((refused(Refusal::Paused), None));
+            return Ok(refused(Refusal::Paused, None));
         }
         let now = clock::monotonic();
         let named = session.observed.iter().find(|o| o.id == r.obs);
@@ -787,12 +909,26 @@ impl Client {
         let answers = named
             .filter(|o| o.id > session.acted_on && now - o.at <= session.max_observation_age_s);
         let Some(&Observed { id, at, t }) = answers else {
-            return Ok((refused(Refusal::StaleObservation), named_at));
+            return Ok(refused(Refusal::StaleObservation, named_at));
         };
         session.acted_on = id;
+        let (q, solution) = match target {
+            Target::Joints(q) => (q, None),
+            Target::Tip(tip, jaw) => {
+                let seed = match &session.solved {
+                    Some(q) => q.clone(),
+                    None => self.daemon.measured()?.q.clone(),
+                };
+                let (q, solution) = self
+                    .daemon
+                    .joints_for(session.action_space, tip, jaw, &seed);
+                session.solved = Some(q.clone());
+                (q, Some(solution))
+            }
+        };
         st.setpoints = seq;
         self.daemon.channel.publish(Setpoint {
-            q,
+            q: q.clone(),
             seq,
             t_obs: t,
             t_created: at,
@@ -800,9 +936,14 @@ impl Client {
         let done = ActResult {
             accepted: true,
             reason: None,
-            ik_error_m: None,
+            ik_error_m: solution.map(|s| s.error_m),
+            ik_error_rad: solution.and_then(|s| s.error_rad),
         };
-        Ok((done, Some(at)))
+        Ok(Answer {
+            result: done,
+            at: Some(at),
+            q: Some(q),
+        })
     }
 
     /// Into the recording, if there is one.

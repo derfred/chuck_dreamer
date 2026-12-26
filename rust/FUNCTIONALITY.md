@@ -46,7 +46,7 @@ with the fake arm and with simulated servos.
 | C2 | Leader arm, with age and health | daemon | open | |
 | C3 | Scripted and fake leaders | policy | open | |
 | C4 | Perception, including the SAM2 object localizer | policy | open | |
-| C5 | Pose of the end effector | daemon | partly: position in the arm frame only | |
+| C5 | Pose of the end effector | daemon | done, in arm and table coordinates | `cartesian`: `the_pose_of_the_tip_is_told_in_both_frames` |
 | C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does`; `cameras`: `the_daemon_tells_what_its_cameras_offer`, `the_age_of_an_image_counts_from_when_it_was_taken` |
 
 ## D. Policy
@@ -56,7 +56,7 @@ with the fake arm and with simulated servos.
 | D1 | Policy loop and pacing | policy, in the client | done | `motion`: `a_policy_takes_the_arm_through_its_goals`, `a_policy_runs_at_its_own_rate`, `a_policy_may_take_its_time_to_think` |
 | D2 | Policies: go-to-pose, sine, pose sequence, figure eight, teleop | policy | open: not adapted to the client | the tests bring policies of their own |
 | D3 | Loading policies by import path | policy | open | |
-| D4 | Cartesian actions and IK, in arm or table coordinates | daemon; joints remain an option | open | |
+| D4 | Cartesian actions and IK, in arm or table coordinates | daemon; joints remain an option | done | `cartesian`: all |
 
 ## E. Simulation
 

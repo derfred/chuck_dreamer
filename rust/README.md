@@ -8,8 +8,7 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
 
 It is being built up next to the in-process runtime of
-`src/chuck_dreamer/runtime/`, which it will replace. So far it takes
-joint targets, offers the modalities `joints`, `tip/arm` and one per camera.
+`src/chuck_dreamer/runtime/`, which it will replace.
 [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
 and which end-to-end tests cover it.
 
@@ -49,6 +48,25 @@ outside its box: `limp` with the number of the e-stop, move it, `hold`.
 
 `scripts/lab/probe_box.py record` finds the box: touch the hazards with the limp
 arm, and it prints the table for the config.
+
+## What an action says
+
+A policy picks an action space when it starts a session:
+
+| `action_space` | `arm.act(obs, ...)` |
+|---|---|
+| `joints` | `q`, rad |
+| `cartesian/arm` | `pos`, m, and `jaw`, rad; maybe `quat`, `[w, x, y, z]`. Arm coordinates |
+| `cartesian/table` | The same in table coordinates, if `arm.table` in the config says where the table is |
+
+- `tip/arm` and `tip_quat/arm` are the modalities to go with them, and the same
+  with `/table`. The orientation is that of `gripper_frame_link` in the URDF.
+- Five joints cannot have the tip anywhere in any orientation. The position comes
+  first; then the gripper turns towards `quat` as far as it can. Without `quat`
+  the arm keeps near its rest pose.
+- A point out of reach has the arm go to the nearest one it finds. `ik_error_m`
+  and `ik_error_rad` in the result say how far off that is.
+- Between two actions the arm goes straight in the joints, not on the table.
 
 ## Arms
 
