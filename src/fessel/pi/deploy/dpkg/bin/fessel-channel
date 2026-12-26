@@ -58,10 +58,10 @@ write_pin() {
   cat > "$PIN_FILE" <<EOF
 # Installed by \`fessel-channel edge\`. Makes the Fessel apt repo's
 # \`prerelease\` component win over \`stable\` so \`apt upgrade\` auto-tracks the
-# newest prerelease of $PKG, even though a prerelease version sorts below its
+# newest prerelease of $PKG (and chuckd), even though a prerelease version sorts below its
 # stable release. Remove this file (or run \`fessel-channel stable\`) to return
 # to the stable channel.
-Package: $PKG
+Package: $PKG chuckd
 Pin: release c=prerelease
 Pin-Priority: 1001
 EOF

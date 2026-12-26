@@ -245,7 +245,7 @@ fn operate(daemon: &Daemon, button: &str, query: &str) -> Option<Result<Status, 
 fn respond_to_fessel(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u16, Value) {
     let error = |code, message: &str| (code, json!({"error": message}));
     match (head.method.as_str(), head.path.as_str()) {
-        ("GET", "/healthz") => (200, json!({"status": "ok"})),
+        ("GET", "/healthz") => (200, json!({"status": "ok", "version": crate::VERSION})),
         ("GET", "/state") => (200, state(&daemon.status())),
         ("POST", button @ ("/control/pause" | "/control/stop" | "/control/resume")) => {
             let Some(token) = token else {

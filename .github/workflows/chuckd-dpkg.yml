@@ -1,0 +1,72 @@
+# Build the Debian package of chuckd, install it and upgrade it, for arm64 (a
+# Jetson) and amd64. `fessel release` calls this too, with its version, and
+# publishes the packages.
+name: chuckd dpkg
+
+on:
+  pull_request:
+    paths: ["rust/**", "configs/daemon/so101.toml", "src/fessel/schemas/pyproject.toml", "src/fessel/pi/deploy/apt/**", ".github/workflows/chuckd-dpkg.yml"]
+  workflow_call:
+    inputs:
+      version:
+        description: Of the package; without it, that of src/fessel/schemas/pyproject.toml
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: chuckd dpkg (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    # The oldest system it is to run on: that of JetPack 6.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - name: Install what the build and the test need
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            apt-utils build-essential ca-certificates curl dpkg-dev git gnupg libclang-dev systemd
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v6
+      - name: Install the project's Rust
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: dpkg-${{ matrix.arch }}
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: rust/deploy/dpkg/build-dpkg.sh "$VERSION"
+      - name: Install, run and upgrade
+        run: |
+          dpkg-deb -I rust/dist/*.deb
+          rust/deploy/dpkg/test-install.sh rust/dist/*.deb
+      - name: Install it from an apt repository made like ours
+        run: |
+          gpg --batch --passphrase "" --quick-generate-key test
+          mkdir /tmp/repo
+          src/fessel/pi/deploy/apt/build-apt-repo.sh /tmp/repo rust/dist/*.deb
+          echo "deb [signed-by=/tmp/repo/fessel-archive-keyring.gpg] file:/tmp/repo stable main" \
+            > /etc/apt/sources.list.d/fessel.list
+          apt-get update
+          apt-get install -y chuckd
+          chuckd --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chuckd-dpkg-${{ matrix.arch }}
+          path: rust/dist/*.deb
+          if-no-files-found: error

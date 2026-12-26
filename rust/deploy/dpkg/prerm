@@ -1,0 +1,8 @@
+#!/bin/sh
+# An upgrade leaves the daemon running. When it is removed, THE ARM DROPS.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl stop 'chuckd@*.service' || true
+  systemctl disable chuckd@.service || true
+fi

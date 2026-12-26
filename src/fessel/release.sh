@@ -103,4 +103,4 @@ git push origin "$RELEASE_BRANCH"
 git push origin "$TAG"
 
 echo
-echo "== released $VERSION — fessel-release.yml will publish the webui image + Pi dpkg =="
+echo "== released $VERSION — fessel-release.yml will publish the webui image + Pi and chuckd dpkgs =="

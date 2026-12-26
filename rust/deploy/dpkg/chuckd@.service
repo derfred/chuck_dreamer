@@ -1,0 +1,20 @@
+# chuckd@USER: runs as that user, the only one who can connect to its socket.
+[Unit]
+Description=Daemon of the SO-101 arm, for %i
+After=network.target
+
+[Service]
+User=%i
+# The servos' serial ports, and the cameras.
+SupplementaryGroups=dialout video
+ExecStart=/usr/bin/chuckd /etc/chuckd/chuckd.toml
+# /var/lib/chuckd, for the recordings.
+StateDirectory=chuckd
+# After a crash the servos hold, and the new daemon takes over the pose they are
+# in. Also for a camera that is not there yet when the computer starts.
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
