@@ -1,4 +1,0 @@
-# No-physics echo arm: the commanded pose is the measured pose. The joint
-# envelope and home pose come from runtime.control_loop.joint_limits.
-target: "chuck_dreamer.runtime.backend:FakeBackend"
-params: {}

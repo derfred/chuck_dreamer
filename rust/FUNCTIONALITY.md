@@ -1,15 +1,15 @@
 # Functionality of the runtime
 
 What the runtime does, where each part goes in the split into daemon and
-policy, how far the port is, and which end-to-end test covers it. Update it
-along with the code.
+policy, how far it is, and which end-to-end test covers it. Update it along with
+the code.
 
 The daemon owns the hardware and everything that must still work when the policy
 is dead, slow or wrong. The policy process owns what needs Python or a GPU, or
 changes from one experiment to the next.
 
-**State:** `done`, `partly`, `open` (still to be ported), or `-` where the port
-has nothing to do. **Test:** in `tests/daemon/e2e/`, without the `test_` of file
+**State:** `done`, `partly`, `open` (still to be done), or `-` where there is
+nothing to do. **Test:** in `tests/daemon/e2e/`, without the `test_` of file
 and function; empty where there is none. All but those of `servos` and `cameras` run twice,
 with the fake arm and with simulated servos.
 
@@ -91,3 +91,18 @@ with the fake arm and with simulated servos.
 | G9 | Going home, or to a separate ready pose, slowly from any state | daemon | done | `return`: all |
 | G10 | A page for the operator: state, basic actions | daemon | done, no login | `page`: all |
 | G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |
+
+## H. Gone with the in-process runtime
+
+What the Python runtime could do and the daemon does not, or not in full. It was in
+`src/chuck_dreamer/runtime/`, last on `main` in commit `dfcd848`.
+
+| Function | Instead |
+|---|---|
+| Webcams on macOS, through OpenCV | `driver = "socket"` and a program that has the images; none is included for webcams |
+| Recordings named by a template, with a suffix, a date format or the seed | a prefix |
+| A recording of where the simulated arm really was, every millisecond | the daemon's recording, with what it measured |
+| Slow or failing transactions of the simulated bus, by config | the commands of `chuck_dreamer.sim_arm --control`, for tests |
+| `obs.control`: age and faults of the measurement, for policies | the daemon sends both, but `main.py drive` does not pass them on; a policy that uses the client directly has them |
+| Refusing to drive a real arm without a box, unless told so | none: what the daemon's config says goes |
+| MuJoCo faster than real time | the environment for training, `chuck_dreamer.sim` |

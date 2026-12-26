@@ -2,7 +2,7 @@
 
 :class:`Action` is what every policy hands back. It carries the setpoint, the
 observation it was computed from, and a unique ``seq`` -- the observation
-because the runtime's trajectory planner measures the policy's own interval
+because the daemon's trajectory planner measures the policy's own interval
 from ``action.obs.t``, and the ``seq`` because a consumer must distinguish "a
 new command" from "the same one re-read" without comparing float arrays.
 
@@ -236,14 +236,14 @@ class Action:
 class Policy(Protocol):
   """A producer of setpoints.
 
-  ``act`` returns an :class:`Action` on every path -- the runtime's control
-  loop and the sim env alike. The action names its own target space, so a
+  ``act`` returns an :class:`Action` on every path -- for the daemon
+  and the sim env alike. The action names its own target space, so a
   consumer that commands joints and one that commands an EE pose read the same
   object rather than agreeing out-of-band on what a bare array meant.
 
   ``reset`` takes whatever anchors the policy for the episode ahead, and the
-  type is deliberately open: sim hands over a ``SceneConfig``, the runtime a
-  joint vector (the backend's home pose). Implementations accept the forms
+  type is deliberately open: sim hands over a ``SceneConfig``, the runner of
+  the daemon a joint vector (the arm's home pose). Implementations accept the forms
   they support -- see ``runtime.sources._start_qpos``, which takes either.
   """
   def reset(self, start: Any) -> None: ...

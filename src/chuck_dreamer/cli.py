@@ -49,7 +49,7 @@ def config_args(ctx: click.Context) -> dict[str, Any]:
 )
 @click.option(
   '--group', '-g', 'groups', type=str, multiple=True, metavar='GROUP=VARIANT',
-  help='Choose a config group variant, e.g. -g safety=example_box (GROUP=null: none). '
+  help='Choose a config group variant, e.g. -g machine=h200 (GROUP=null: none). '
        'Repeatable; wins over the profile\'s and -c files\' choices. '
        'List them with `config groups`.',
 )

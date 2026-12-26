@@ -7,10 +7,9 @@ connects to it, and can crash, stall or be restarted while the arm holds.
   kinematics and safety limiters. Knows nothing about clients.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
 
-It is being built up next to the in-process runtime of
-`src/chuck_dreamer/runtime/`, which it will replace.
-[FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
-and which end-to-end tests cover it.
+What runs in the policy's process is in `src/chuck_dreamer/runtime/`: policies,
+leaders and perception modules. [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what
+there is, on which side, and which end-to-end tests cover it.
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml -- configs/daemon/fake.toml
@@ -73,11 +72,9 @@ uv run python main.py drive --policy my.module:MyPolicy --camera front -o runtim
 ```
 
 A policy is a class with `reset(q)` and `act(obs) -> Action`
-(`src/chuck_dreamer/policy.py`). It is configured under `runtime:`, as for the
-in-process runtime: `policy`, `policy_rate_hz`, `perception`,
-`required_modalities`, `duration_s`, and `logging.enabled` and `.prefix`. The rest
-of `runtime:` does not apply: the daemon has the arm, the cameras and the
-safety limits. `configs/base/daemon.yaml` says which daemon, profile and camera.
+(`src/chuck_dreamer/policy.py`). It is configured under `runtime:`
+(`configs/base/runtime.yaml`), but for the arm, the cameras and the safety limits,
+which are the daemon's. `configs/base/daemon.yaml` says which daemon, profile and camera.
 
 One that sends the tip's position instead of joints says so with an attribute
 `action_space`, as in the table below. Observations have the daemon's modalities
@@ -185,7 +182,7 @@ at the speed of the safety profile. A pose older than `stale_after_s` (0.2 s) is
 not given to policies, so the arm stops when the leader is unplugged. It is
 opened again until it is back.
 
-A leader on the computer of the policy goes under `runtime.leader`, as before.
+A leader on the computer of the policy goes under `runtime.leader`.
 
 ## Cameras
 

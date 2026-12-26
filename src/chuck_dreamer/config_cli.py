@@ -1,7 +1,7 @@
 """`config` CLI: inspect the composed config and rebuild a past one.
 
-    python main.py -p bench config show runtime.control_loop.safety
-    python main.py -p bench config show --explain runtime.control_loop.safety
+    python main.py -p bench config show runtime.policy
+    python main.py -p bench config show --explain runtime.policy
     python main.py config groups
     python main.py config rebuild runtime_logs/rrd/episode-20261215-101500.rrd
 """
@@ -126,7 +126,10 @@ def rebuild_cmd(source: Path, show: bool):
   the files themselves are read as they are now, so a different git commit
   is reported.
   """
-  comp = Composition.from_dict(_read_composition(source))
+  comp  = Composition.from_dict(_read_composition(source))
+  known = discover_groups(search_dirs(comp.config_dirs))
+  # Of a group there is no longer, no choice is no loss.
+  comp.groups = {g: v for g, v in comp.groups.items() if v is not None or g in known}
   head, dirty = _git_state()
   if comp.git_commit and head and comp.git_commit != head:
     click.echo(f"# note: composed at commit {comp.git_commit[:12]}, the checkout is at {head[:12]}; "

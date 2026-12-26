@@ -1,122 +1,24 @@
+# What a policy's process does (python main.py drive). The arm, the cameras and
+# the safety limits are the daemon's; configs/base/daemon.yaml says which one.
 runtime:
   policy_rate_hz: 10
 
-  # Forward kinematics: the URDF the runtime resolves tip poses with, and
-  # optional per-arm encoder-zero corrections.
-  fk:
-    model: null      # null -> assets/urdf/SO101/so101_new_calib.urdf
-    dq_dir: null     # directory holding fk_dq.json; null -> no correction
-
-  # Run length used by demos and tests. null -> run until SIGINT (Ctrl-C)
+  # null -> until the policy is done, or Ctrl-C
   duration_s: null
 
-  # The arm this run drives: one bench's facts, kept in one place. Pick a
-  # rig with `-g rig=<name>` (configs/rig/, or your own config dir); the
-  # backend variants read these through ${runtime.rig.*}. null = not set.
-  rig:
-    home_qpos: null       # rest pose, radians, follower order
-    follower_port: null   # serial port of the follower arm
-    leader_port: null     # serial port of the leader arm
-    calibration_id: null  # lerobot calibration id of the follower
-
-  # Backend selection (import-path-plus-params, spec §3.2/§8). FakeBackend
-  # is a no-physics echo arm (the kernel's slew/clamp shapes all motion).
-  # The others are variants of the `backend` group, with their params
-  # documented there: `--backend sim|mujoco|feetech` (or -g backend=...)
-  # selects configs/backend/<name>.yaml.
-  backend:
-    target: "chuck_dreamer.runtime.backend:FakeBackend"
-    params: {}
-
-  # Authoritative joint-space safety envelope, enforced by the control loop.
-  control_loop:
-    rate_hz: 50.0  # Hz, the control-thread tick rate
-    # Per-joint position bounds (rad). null -> read from backend.joint_limits()
-    # (MuJoCo model ranges). FakeBackend has no model, so set these when using it.
-    joint_limits:
-      lower: [-1.92, -3.32, -0.174, -1.66, -2.79, -0.174]
-      upper: [ 1.92,  0.174,  3.14,  1.66,  2.79,  1.75]
-      # Rest pose for backends without one of their own (fake, sim).
-      home_qpos: ${runtime.rig.home_qpos}
-
-    # Joint-space dynamic limit (rad/s, rad/s^2). Scalar (broadcast) or per-joint list.
-    safety:
-      max_velocity: 1.5
-      max_acceleration: 3.0
-      coast_to_stop_time: 0.1  # seconds to coast to a stop when the source goes idle
-
-      # Cartesian workspace envelope: the box the end-effector tip may not
-      # leave, as the two opposite corners spanning it -- [[x, y, z], [x, y, z]]
-      # in metres, arm frame.
-      # Variants with a box live in the `safety` group (configs/safety/).
-      workspace: null
-      #
-      # Slowdown ramp width (m). Within this distance of a wall the outward
-      # part of the commanded step is damped linearly, hitting zero at the
-      # wall. Wider = gentler approach; must be positive.
-      workspace_margin_m: 0.05
-      #
-      # Inset (m): the ramp stops the tip this far inside each wall, so
-      # encoder noise and servo lag do not read as outside.
-      workspace_inset_m: 0.002
-      #
-      # Breach tolerance (m): how far outside the measured tip may be before
-      # the e-stop latches. Up to there it may slide along the wall or retreat.
-      workspace_breach_tol_m: 0.003
-      #
-      # Home funnel (m, null = off). The box must contain the tip at the
-      # backend's home_qpos, or the runtime refuses to start. When the rest
-      # pose sits outside the box (e.g. folded "rabbit" pose), this adds a
-      # corridor from one box face to a cube of this half-width around the
-      # home tip. It lies outside the box, so the box walls stay put.
-      # 0.02-0.05 is a reasonable range.
-      workspace_funnel_m: null
-      #
-      # Funnel entry face: x- x+ y- y+ z- z+, or null for the face home is
-      # farthest beyond (avoiding z-). The startup log names the face used.
-      workspace_funnel_face: null
-      #
-      # A physical arm (FeetechBackend) refuses to start without a workspace
-      # box unless this is true. Set it only for a deliberate unboxed run.
-      allow_no_workspace: false
-
-    # Measurement budget: seconds per tick the backend may spend reading, or
-    # "max" for unlimited. The backend spends it in priority order -- joint
-    # positions first, then whatever diagnostics still fit -- and reports what
-    # it had to skip via the ControlState fault flags.
-    #
-    # "max" reads everything every tick. Whether the bus is actually tight
-    # enough to need rationing is a hardware question: measure it with
-    # scripts/probe_read_timing.py, or watch for `control_overrun` events in
-    # telemetry, then lower this to something under the period (e.g. 0.008 at
-    # 50 Hz) if the reads turn out not to fit.
-    read:
-      budget_s: max
-      # Age past which a command is clamped toward the last measured position
-      # rather than allowed to keep extending a planned motion.
-      stale_hold_s: 0.1
-
-
-  # Sensors (M3, spec §3.1/§4.2) and the perception pipeline (spec §3.2/§3.3)
-  # are named maps, `name: {target, params, order}`, so variants can add an
-  # entry, change one entry's params (-o runtime.sensors.front.params.device=1)
-  # or drop one (`front: null`). The runtime gets them as lists, sorted by
-  # `order` (default 0; ties keep the order they were written in) -- the
-  # perception pipeline runs in that order. A list in an overlay still works
-  # and replaces the whole map. Ready-made combinations: the `perception`
-  # group (configs/perception/).
-  sensors: {}
+  # Perception modules, run in turn before every action. A named map,
+  # `name: {target, params, order}`, so that layers can add an entry, change
+  # one entry's params (-o runtime.perception.object.params.x=1) or drop one
+  # (`object: null`). Sorted by `order` (default 0; ties keep the order they
+  # were written in). A list in an overlay works too, and replaces the map.
   perception: {}
 
-  # Modalities the session declares it needs (spec §9.1 step 5). Startup raises
-  # if any are unproduced by the sensors + perception above. Empty for the
-  # scripted M3 policies (they need only t / q_meas); a learned policy unions in
-  # its declared obs-space at M6.
+  # What has to be there beyond what the policy itself asks for (its attribute
+  # `requires`). It does not start if neither the daemon nor perception has it.
   required_modalities: []
 
-  # The setpoint producer. One registry spec ({target, params}) for every
-  # policy -- the scripted M1 ones below and a learned Dreamer actor at M6 are
-  # constructed identically; there is no scripted-vs-learned distinction.
+  # Any class with the methods of chuck_dreamer.policy.Policy, scripted or
+  # learned.
   # A layer that changes `target` replaces `params` instead of merging into
   # them, so switching policy never inherits the old policy's params; a
   # param the policy does not accept is an error.
@@ -128,15 +30,17 @@ runtime:
       phase:     0.0          # rad; scalar or per-joint
     # Ramp to a pose and hold:
     #   target: "chuck_dreamer.runtime.sources:GoToPose"
-    #   params: { q_goal: null, duration_s: 3.0 }   # null -> the reset (home) pose
+    #   params: { q_goal: null, duration_s: 3.0 }   # null -> the home pose
     # Tip figure-eight (lemniscate) through the start tip, solved by IK:
     #   target: "chuck_dreamer.runtime.sources:FigureEight"
     #   params: { width_m: 0.12, height_m: 0.06, period_s: 4.0, plane: "yz" }
-    # Pass-through teleop (reads the leader_qpos modality; holds without one):
+    # Follow a leader, the daemon's or the one below:
     #   target: "chuck_dreamer.runtime.sources:ManualPolicy"
 
+  # A leader read here, on the policy's computer. The daemon can also have one
+  # (rust/README.md), which needs nothing here.
   leader:
-    enabled: false   # start the reader whenever a leader is configured
+    enabled: false
     target: "chuck_dreamer.runtime.teleop:FakeLeaderReader"
     params:
       # Constant follower-ordered radians pose; null -> latest() is None and a
@@ -146,7 +50,7 @@ runtime:
     # time, so the whole teleop path runs without a human arm. Poses are
     # follower-ordered radians; durations is a scalar (every leg) or one value
     # per leg (len(waypoints) - 1). loop: true restarts the script instead of
-    # holding the last waypoint. The kernel's slew + clamp still bound it.
+    # holding the last waypoint. The daemon's limits still apply.
     #   enabled: true
     #   target: "chuck_dreamer.runtime.teleop:ScriptedLeaderReader"
     #   params:
@@ -162,39 +66,7 @@ runtime:
     #   params: { port: "/dev/tty.usbmodemXXX", calibration_id: null,
     #             use_degrees: true }
 
-  # Recording: control telemetry + policy observations, one file per episode
-  # (spec §3.11).
+  # The daemon records the session (its config says where).
   logging:
-    enabled: true          # false: record nothing (also: --no-log)
-    format: "rerun"        # rerun (.rrd) | hdf5 (reserved: recordings training can load; no writer yet)
-    dir: "runtime_logs/rrd"   # also: --log-dir
-    # File name, from a template. Either the whole template as `name`, or a
-    # `prefix` and/or `suffix` that compose as {prefix}-{suffix}-{time} (an
-    # unset prefix drops out with its dash; suffix defaults to "episode"):
-    #   (defaults)                         -> episode-20261211-055552
-    #   prefix: "lift"                     -> lift-episode-20261211-055552
-    #   name: "{policy}-{time:%H%M%S}"     -> go_to_pose-055552
-    # Placeholders: {time} (%Y%m%d-%H%M%S, or {time:<strftime>}), {policy},
-    # {backend} (CLI shorthand, else the class name in snake_case), {seed}.
-    # A taken name gets -1, -2, ... appended. Quote templates that start with
-    # "{", in YAML and on the command line: -o 'runtime.logging.name="{policy}-{time}"'.
-    name: null
-    prefix: null
-    suffix: null
-    queue_maxsize: 10000
-    rerun:
-      obs_queue_maxsize: 256
-
-  # Optional MuJoCo viewer (off by default -> headless / test-safe)
-  viewer:
-    enabled: false
-
-  # Read-only HTTP status endpoint (GET /state, GET /healthz): the Jetson
-  # control-API state shape plus an `arm` block (control mode, fault flags,
-  # latching workspace breach) that the fessel supervisor passes through to the
-  # dashboard. No control routes. Off by default; bind 0.0.0.0 (or the tailnet
-  # address) for the supervisor to reach it from the Pi.
-  status_server:
-    enabled: false
-    host: 127.0.0.1
-    port: 8081
+    enabled: true    # false: record nothing (also: --no-log)
+    prefix: null     # of the file's name; null -> the policy's name

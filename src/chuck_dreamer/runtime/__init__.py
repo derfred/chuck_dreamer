@@ -1,17 +1,18 @@
+"""What runs in the policy's process: policies, leaders and perception modules.
+
+The arm, the cameras and the safety limits are the daemon's (``rust/``);
+:mod:`chuck_dreamer.daemon` connects the two.
+"""
+
 from __future__ import annotations
 
-from .backend import FakeBackend, RobotBackend
-from .control_state import ControlState, FaultFlags
 from .modalities import (
   ModalityError,
   RuntimeObservation,
   check_required,
   compose_modalities,
 )
-from .perception import EePoseModule, PerceptionModule, PerceptionPipeline
-from .rerun_sink import RerunSink
-from .sensors import Sensor, SimCameraSensor
-from .control_channel import ControlChannel
+from .perception import PerceptionModule, PerceptionPipeline
 from .sources import FigureEight, GoToPose, ManualPolicy, PoseSequence, SineSweep
 from .teleop import (
   FakeLeaderReader,
@@ -22,21 +23,12 @@ from .teleop import (
 )
 
 __all__ = [
-  "RobotBackend",
-  "FakeBackend",
-  "ControlState",
-  "FaultFlags",
-  "ControlChannel",
   "RuntimeObservation",
   "ModalityError",
   "compose_modalities",
   "check_required",
-  "Sensor",
-  "SimCameraSensor",
   "PerceptionModule",
   "PerceptionPipeline",
-  "EePoseModule",
-  "RerunSink",
   "GoToPose",
   "PoseSequence",
   "FigureEight",

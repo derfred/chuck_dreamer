@@ -1,17 +1,16 @@
 """Unit tests for the runtime perception pipeline (pure, no SAM2/torch).
 
 Covers: the pipeline folds emits through modules in order; ``reset`` clears
-per-module state; a stub module threads warm-start state across ``process``
-calls (the contract ``ObjectLocalizerModule`` relies on); and ``EePoseModule``
-builds the 7-D ``ee`` modality from a fake backend.
+per-module state; and a stub module threads warm-start state across ``process``
+calls (the contract ``ObjectLocalizerModule`` relies on).
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from chuck_dreamer.runtime.modalities import EE, OBJECT_XY
-from chuck_dreamer.runtime.perception import EePoseModule, PerceptionPipeline
+from chuck_dreamer.runtime.modalities import OBJECT_XY
+from chuck_dreamer.runtime.perception import PerceptionPipeline
 
 
 class _Add:
@@ -83,30 +82,3 @@ def test_warm_start_state_threads_across_steps():
   pipe.reset()
   vals = [float(pipe.run({}, t=i)[OBJECT_XY][0]) for i in range(3)]
   assert vals == [0.0, 1.0, 2.0]   # prev_pose-style warm-start chain
-
-
-class _FakeBackend:
-  def ee_pos(self):
-    return np.array([0.1, 0.2, 0.3], np.float64)
-
-  def ee_quat(self):
-    return np.array([1.0, 0.0, 0.0, 0.0], np.float64)
-
-
-def test_ee_pose_module_emits_7d_ee():
-  m = EePoseModule(_FakeBackend())
-  assert m.emits == (EE,)
-  out = m.process({}, t=0.0)
-  ee = out[EE]
-  assert ee.shape == (7,)
-  np.testing.assert_allclose(ee, [0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0], atol=1e-6)
-
-
-def test_ee_pose_module_rejects_backend_without_ee():
-  import pytest
-
-  class _Bare:
-    pass
-
-  with pytest.raises(TypeError):
-    EePoseModule(_Bare())

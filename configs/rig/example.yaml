@@ -1,7 +1,0 @@
-# Template for a rig: copy to <your config dir>/rig/<name>.yaml.
-# Ports differ between machines; read them from the environment so one rig
-# file works on every host: ${oc.env:VAR,default}.
-home_qpos: [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]   # rest pose, radians, follower order
-follower_port: ${oc.env:CHUCK_FOLLOWER_PORT,null}
-leader_port: ${oc.env:CHUCK_LEADER_PORT,null}
-calibration_id: null

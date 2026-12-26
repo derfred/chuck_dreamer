@@ -53,9 +53,8 @@ def test_go_to_pose_act_reads_obs_time():
 
 
 def test_go_to_pose_none_goal_holds_the_reset_pose():
-  # `q_goal: null` in config means "go to wherever reset anchors us" -- the
-  # runtime resets against the backend's home pose, so this replaces the old
-  # "home" sentinel without the harness resolving anything.
+  # `q_goal: null` in config means "go to wherever reset anchors us", which
+  # is the arm's home pose.
   p = GoToPose(q_goal=None, duration_s=2.0)
   p.reset(np.array([0.7, -0.2]))
   np.testing.assert_allclose(p.target_at(0.0), [0.7, -0.2])

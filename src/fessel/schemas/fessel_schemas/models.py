@@ -524,7 +524,7 @@ class ArmBreach(BaseModel):
 
 class ArmState(BaseModel):
   """Read-only safety/control view of the arm: the `arm` block of the Jetson's
-  GET /state (chuckd's `[http]`, or chuck_dreamer `runtime.status_server`).
+  GET /state (chuckd's `[http]`).
 
   Not a field of StateResponse: `jetson` stays an opaque pass-through, and the
   dashboard validates `jetson.arm` against this model on its own, so a Jetson

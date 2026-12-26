@@ -1,6 +1,0 @@
-# Cartesian workspace envelope settings. Mounted at
-# runtime.control_loop.safety; the joint-space limits there stay at their
-# base values unless a variant sets them.
-package: runtime.control_loop.safety
-default: null   # base: no workspace box
-order: 20

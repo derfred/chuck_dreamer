@@ -1,6 +1,6 @@
-"""Unit tests for the M3 observation + modality-composition machinery.
+"""Unit tests for the observation + modality-composition machinery.
 
-Pure (no threads, no backend): the composed-set algebra, the pipeline
+Pure (no daemon): the composed-set algebra, the pipeline
 order-consistency check, the startup fail-fast, and the RuntimeObservation
 surface (attribute back-compat + the modality dict + the training adapter).
 """
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from omegaconf import OmegaConf
 
 from chuck_dreamer.runtime.modalities import (
   EE,
@@ -19,14 +18,7 @@ from chuck_dreamer.runtime.modalities import (
   RuntimeObservation,
   check_required,
   compose_modalities,
-  required_modalities,
 )
-
-
-class _Sensor:
-  def __init__(self, name, produces):
-    self.name = name
-    self.produces = tuple(produces)
 
 
 class _Module:
@@ -39,10 +31,9 @@ class _Module:
 # -- compose_modalities -------------------------------------------------------
 
 
-def test_compose_unions_base_sensors_and_modules():
-  sensors = [_Sensor("cam", (IMAGE,))]
+def test_compose_unions_the_daemons_and_the_modules():
   perception = [_Module("loc", (IMAGE,), (OBJECT_XY,))]
-  active = compose_modalities(sensors, perception)
+  active = compose_modalities({IMAGE}, perception)
   assert {"t", "q_meas", IMAGE, OBJECT_XY} <= active
   assert "leader_qpos" not in active
 
@@ -54,7 +45,7 @@ def test_compose_includes_leader_when_present():
 
 
 def test_compose_raises_on_unsatisfiable_consume():
-  # Localizer consumes `image`, but no sensor produces it.
+  # Localizer consumes `image`, but the daemon has none.
   perception = [_Module("loc", (IMAGE,), (OBJECT_XY,))]
   with pytest.raises(ModalityError, match="image"):
     compose_modalities([], perception)
@@ -71,13 +62,7 @@ def test_compose_respects_pipeline_order():
   assert OBJECT_XY in compose_modalities([], [producer, consumer])
 
 
-# -- required_modalities / check_required ------------------------------------
-
-
-def test_required_modalities_from_config():
-  rt = OmegaConf.create({"required_modalities": ["object_xy", "image"]})
-  assert required_modalities(rt) == frozenset({"object_xy", "image"})
-  assert required_modalities(OmegaConf.create({})) == frozenset()
+# -- check_required ------------------------------------
 
 
 def test_check_required_passes_when_satisfied():
