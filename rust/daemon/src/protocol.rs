@@ -256,6 +256,9 @@ pub struct ProfileInfo {
 pub struct BoxInfo {
     pub lower: [f64; 3],
     pub upper: [f64; 3],
+    /// Half-width at its far end of the corridor to the rest pose, if that lies
+    /// outside the box.
+    pub funnel_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

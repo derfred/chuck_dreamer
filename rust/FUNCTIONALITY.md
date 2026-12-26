@@ -23,9 +23,9 @@ with the fake arm and with simulated servos.
 | A4 | Coast to a stop and hold when setpoints run out | daemon | done | `failing_policies`: `a_stalled_policy_stops_the_arm_and_may_go_on` |
 | A5 | Modes: normal, braking, braked, e-stop with latch and release | daemon | done | `operator`: `an_estop_freezes_the_arm_and_ends_the_policy` |
 | A6 | Joint limits; clamping when the measurement is stale | daemon | done | `safety`: `targets_beyond_the_joint_limits_end_at_the_limits`; `servos`: `silence_stops_the_arm_and_it_goes_on_afterwards` |
-| A7 | Workspace box: slowdown, inset, breach e-stop, home funnel | daemon | partly: no funnel | `safety`: `the_tip_stops_at_the_wall_and_comes_back`, `the_same_goal_is_reached_without_a_box`; `servos`: `an_arm_pushed_out_of_its_box_stops_the_policy` |
+| A7 | Workspace box: slowdown, inset, breach e-stop, home funnel | daemon | done | `safety`: `the_tip_stops_at_the_wall_and_comes_back`, `an_arm_that_rests_outside_its_box_gets_in_and_back`, `the_corridor_to_the_rest_pose_has_walls`, `the_same_goal_is_reached_without_a_box`; `servos`: `an_arm_pushed_out_of_its_box_stops_the_policy` |
 | A8 | Forward kinematics from the URDF, with offsets per arm | daemon; policies may use the Python one | done | the box tests compute the tip with Pinocchio; offsets are not tested |
-| A9 | Checks at startup | daemon | partly: an arm outside its box e-stops, a home outside it is not noticed | `safety`: `an_arm_found_outside_its_box_does_not_move` |
+| A9 | Checks at startup | daemon | done | `safety`: `an_arm_found_outside_its_box_does_not_move`, `a_rest_pose_outside_the_box_is_refused_without_a_funnel`; `lifecycle`, `servos` and `cameras` have the other refusals |
 
 ## B. Arm hardware
 
