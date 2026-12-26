@@ -216,6 +216,18 @@ def test_damaged_frames_are_left_out(cam_rig, scene):
   wait_until(lambda: FRONT in see(cam_rig).data, "good images")
 
 
+def test_a_camera_may_take_a_while_to_deliver_its_first_image(make_rig, scene):
+  """Longer than one that is running may be quiet."""
+  scene.frozen = True
+  thaw = threading.Timer(2.0, lambda: setattr(scene, "frozen", False))
+  thaw.start()
+  try:
+    rig = make_rig(cameras=table(scene.camera.device))
+    assert FRONT in see(rig).data
+  finally:
+    thaw.join()
+
+
 # -- cameras to be refused -------------------------------------------------------------
 
 @pytest.mark.parametrize("case, said", [
