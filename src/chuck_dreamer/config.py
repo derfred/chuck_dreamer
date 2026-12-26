@@ -64,7 +64,7 @@ def load_composed(
 
   Afterwards ``cfg.training.data.warmup_source`` and ``cfg.eval.source`` are
   ``list[dict]`` with ``path``, ``format``, ``num_episodes`` per entry, and
-  ``runtime.perception`` is an ordered list.
+  ``policies.perception`` is an ordered list.
   """
   if config_path is None:
     configs: list[str] = []

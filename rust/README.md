@@ -7,7 +7,7 @@ connects to it, and can crash, stall or be restarted while the arm holds.
   kinematics and safety limiters. Knows nothing about clients.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
 
-What runs in the policy's process is in `src/chuck_dreamer/runtime/`: policies,
+What runs in the policy's process is in `src/chuck_dreamer/policies/`: policies,
 leaders and perception modules. [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what
 there is, on which side, and which end-to-end tests cover it.
 
@@ -68,13 +68,13 @@ with, for `main.py drive`.
 ```bash
 uv run python main.py drive --policy sine_sweep --duration 10
 uv run python main.py -c bench_box_walls.yaml drive --safety careful
-uv run python main.py drive --policy my.module:MyPolicy --camera front -o runtime.policy.params.gain=2
+uv run python main.py drive --policy my.module:MyPolicy --camera front -o policies.policy.params.gain=2
 ```
 
 A policy is a class with `reset(q)` and `act(obs) -> Action`
-(`src/chuck_dreamer/policy.py`). It is configured under `runtime:`
-(`configs/base/runtime.yaml`), but for the arm, the cameras and the safety limits,
-which are the daemon's. `configs/base/daemon.yaml` says which daemon, profile and camera.
+(`src/chuck_dreamer/policy.py`). It is configured under `policies:`
+(`configs/base/policies.yaml`), but for the arm, the cameras and the safety
+limits, which are the daemon's. `configs/base/daemon.yaml` says which daemon, profile and camera.
 
 One that sends the tip's position instead of joints says so with an attribute
 `action_space`, as in the table below. Observations have the daemon's modalities
@@ -182,7 +182,7 @@ at the speed of the safety profile. A pose older than `stale_after_s` (0.2 s) is
 not given to policies, so the arm stops when the leader is unplugged. It is
 opened again until it is back.
 
-A leader on the computer of the policy goes under `runtime.leader`.
+A leader on the computer of the policy goes under `policies.leader`.
 
 ## Cameras
 

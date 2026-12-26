@@ -22,14 +22,14 @@ import numpy as np
 from omegaconf import DictConfig, OmegaConf
 
 from ..policy import Action, ActionSpaceError, Policy
-from ..runtime.modalities import (
+from ..policies.modalities import (
   EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
 )
-from ..runtime.perception import PerceptionModule, PerceptionPipeline
-from ..runtime.registry import (
+from ..policies.perception import PerceptionModule, PerceptionPipeline
+from ..policies.registry import (
   POLICY_SHORTHANDS, accepted_params, component_name, construct, import_symbol, params_dict, registry_spec,
 )
-from ..runtime.teleop import LeaderReader, LeaderState
+from ..policies.teleop import LeaderReader, LeaderState
 from .client import ActResult, Arm, Daemon, Observation
 
 logger = logging.getLogger(__name__)
@@ -116,7 +116,7 @@ class Drive:
       made.add(LEADER_QPOS)
     translate = translation(daemon.info["modalities"], needed - made, self.camera)
     if self.leader is None and LEADER_QPOS in needed - translate.names:
-      raise ModalityError("a leader is needed: the daemon has none, and runtime.leader.enabled is not set")
+      raise ModalityError("a leader is needed: the daemon has none, and policies.leader.enabled is not set")
     check_required(required, compose_modalities(
       {*translate.names, *translate.wanted}, self.perception, leader_present=self.leader is not None))
     if self.leader is None:
@@ -203,10 +203,10 @@ def send(arm: Arm, obs: Observation, action: Action, jaw: float) -> ActResult:
 # -- from the config ---------------------------------------------------------------
 
 def from_config(cfg: DictConfig) -> Drive:
-  """The policy and perception under ``cfg.runtime``, to run as ``cfg.daemon`` says."""
+  """The policy and perception under ``cfg.policies``, to run as ``cfg.daemon`` says."""
   from ..config_compose import component_list
 
-  rt     = cfg.runtime
+  rt     = cfg.policies
   spec   = registry_spec(rt.policy)
   params = accepted_params(import_symbol(spec["target"]), spec["params"], spec["target"])
   name   = component_name(spec["target"], POLICY_SHORTHANDS)
@@ -214,7 +214,7 @@ def from_config(cfg: DictConfig) -> Drive:
   return Drive(
     policy=cast(Policy, construct({"target": spec["target"], "params": params})),
     rate_hz=float(rt.policy_rate_hz),
-    perception=[_perception_module(cfg, entry) for entry in component_list(rt.get("perception"), "runtime.perception")],
+    perception=[_perception_module(cfg, entry) for entry in component_list(rt.get("perception"), "policies.perception")],
     required=frozenset(str(m) for m in rt.get("required_modalities") or ()),
     name=name,
     profile=cfg.daemon.safety_profile,
@@ -235,8 +235,8 @@ def _perception_module(cfg: DictConfig, entry: Mapping[str, Any]) -> PerceptionM
 
 
 def build_leader(cfg: DictConfig, jaw_lower: float, jaw_upper: float) -> LeaderReader:
-  """The reader under ``runtime.leader``, whether enabled or not."""
-  leader_cfg           = cfg.runtime.leader
+  """The reader under ``policies.leader``, whether enabled or not."""
+  leader_cfg           = cfg.policies.leader
   target               = str(leader_cfg.target)
   params               = params_dict(leader_cfg.get("params"))
   spec: dict[str, Any] = {"target": target, "params": params}

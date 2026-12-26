@@ -102,5 +102,5 @@ def test_the_projects_policies_run_on_it_from_the_rest_pose(robot):
   """With the example config as it is: folded, outside the box, by the corridor."""
   rig = robot(ARM["home"])
   rig.drive("--policy", "go_to_pose", "--duration", "5", "--no-log", "--camera", "front", options=[
-    f"runtime.policy.params.q_goal={READY}", "runtime.policy.params.duration_s=3"]).ends()
+    f"policies.policy.params.q_goal={READY}", "policies.policy.params.duration_s=3"]).ends()
   np.testing.assert_allclose(rig.watch.now.q, READY, atol=SAG)
