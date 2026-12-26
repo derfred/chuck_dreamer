@@ -1,59 +1,14 @@
+"""Leaders on the policy's side. A real one is the daemon's (``[leader]`` in its
+config); these stand in for it."""
+
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
 import numpy as np
-
-logger = logging.getLogger(__name__)
-
-
-# lerobot motor order, verified against the SO-101 leader's
-# lerobot.teleoperators.so_leader.so_leader and the SO-101 follower's
-# lerobot.robots.so_follower.so_follower (both share this bus.motors insertion
-# order).
-_LEADER_MOTORS = (
-  "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper",
-)
-# Motors 0..4 are angular: MotorNormMode.DEGREES when use_degrees=True, so a
-# degree<->radian conversion applies. The gripper (index 5) is *always*
-# MotorNormMode.RANGE_0_100 on the SO-101 — a 0..100 percentage, NOT degrees —
-# so it is mapped separately to/from the follower jaw range. Blanket np.deg2rad
-# over all six would silently mishandle the jaw.
-_N_ANGULAR = 5
-
-
-def leader_action_to_follower_qpos(
-  action: dict[str, float],
-  *,
-  jaw_lower: float,
-  jaw_upper: float,
-) -> np.ndarray:
-  """Map a lerobot ``get_action()`` dict to follower-ordered radians, shape ``(6,)``.
-
-  - joints 0..4: ``"<motor>.pos"`` in degrees -> radians via :func:`numpy.deg2rad`.
-  - joint 5 (gripper -> Jaw): ``"gripper.pos"`` in 0..100 (a percentage, clamped)
-    -> linearly mapped into ``[jaw_lower, jaw_upper]`` radians.
-
-  Raises:
-    ValueError: if any expected ``"<motor>.pos"`` key is missing (a partial read
-      or a leader with a different motor set fails loudly rather than misaligning).
-  """
-  q = np.empty(len(_LEADER_MOTORS), dtype=np.float64)
-  for i, motor in enumerate(_LEADER_MOTORS):
-    key = f"{motor}.pos"
-    if key not in action:
-      raise ValueError(f"leader action missing {key!r}; got keys {sorted(action)}")
-    raw = float(action[key])
-    if i < _N_ANGULAR:
-      q[i] = np.deg2rad(raw)
-    else:
-      frac = max(0.0, min(1.0, raw / 100.0))  # clamp the percentage into [0, 1]
-      q[i] = jaw_lower + frac * (jaw_upper - jaw_lower)
-  return q
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +25,8 @@ class LeaderState:
 
 @runtime_checkable
 class LeaderReader(Protocol):
-  def start(self, jaw: tuple[float, float]) -> None:
-    """Open the leader and begin polling (idempotent). ``jaw``: the arm's lower
-    and upper bound, rad, to map a gripper's range to."""
+  def start(self) -> None:
+    """Begin (idempotent)."""
     ...
 
   def stop(self) -> None:
@@ -82,71 +36,6 @@ class LeaderReader(Protocol):
   def latest(self) -> LeaderState | None:
     """The current reading, or ``None`` before the first successful one."""
     ...
-
-
-class LerobotLeaderReader:
-  """Real SO-101 leader, read synchronously by whoever calls :meth:`latest`.
-
-  The gripper's percentage maps into the jaw's bounds that :meth:`start` gets
-  from the daemon, so it always agrees with the arm's limits.
-  """
-
-  def __init__(
-    self,
-    *,
-    port:           str,
-    calibration_id: str | None = None,
-    use_degrees:    bool = True,
-    calibrate:      bool = True,
-  ) -> None:
-    self._port                       = port
-    self._jaw                        = (0.0, 0.0)
-    self._calibration_id             = calibration_id
-    self._use_degrees                = bool(use_degrees)
-    self._calibrate                  = bool(calibrate)
-    self._latest: LeaderState | None = None
-    self._leader: Any = None  # lerobot SO101Leader (untyped), constructed in start()
-
-  def start(self, jaw: tuple[float, float]) -> None:
-    self._jaw = jaw
-    # Lazy import: keeps module import hardware-free (no serial libs loaded
-    # unless a real leader is actually constructed).
-    from lerobot.teleoperators.so_leader import (  # type: ignore[import-untyped]
-      SO101Leader,
-      SOLeaderTeleopConfig,
-    )
-
-    cfg          = SOLeaderTeleopConfig(port=self._port, use_degrees=self._use_degrees, id=self._calibration_id)
-    self._leader = SO101Leader(cfg)
-    self._leader.connect(calibrate=self._calibrate)
-
-  def stop(self) -> None:
-    if self._leader is not None:
-      try:
-        self._leader.disconnect()
-      except Exception:  # never raise on shutdown
-        logger.exception("leader disconnect failed")
-      self._leader = None
-
-  def latest(self) -> LeaderState | None:
-    """Read the leader now and return it; ``None`` before the first success."""
-    if self._leader is None:
-      return None
-    try:
-      now    = time.monotonic()
-      action = self._leader.get_action()
-      q      = leader_action_to_follower_qpos(action, jaw_lower=self._jaw[0], jaw_upper=self._jaw[1])
-      q.flags.writeable = False  # handed to the observation; never mutated
-      self._latest = LeaderState(q=q, now=now, ok=True)
-    except Exception:
-      # Hold the last good value rather than propagating: this runs on the
-      # policy thread, and an exception here would stop setpoints entirely.
-      # `now` is deliberately not refreshed, so `age` keeps growing while the
-      # leader stays unreachable -- a hiccup and a dead leader look different.
-      logger.exception("leader read failed; holding last reading")
-      if self._latest is not None and self._latest.ok:
-        self._latest = LeaderState(q=self._latest.q, now=self._latest.now, ok=False)
-    return None if self._latest is None else self._latest.aged(time.monotonic())
 
 
 class ScriptedLeaderReader:
@@ -232,7 +121,7 @@ class ScriptedLeaderReader:
     a, b  = self._wps[leg], self._wps[leg + 1]
     return cast(np.ndarray, a + frac * (b - a))
 
-  def start(self, jaw: tuple[float, float] | None = None) -> None:
+  def start(self) -> None:
     """Anchor the script's clock at now (idempotent: a restart does not rewind)."""
     with self._lock:
       if self._t0 is None:
@@ -275,7 +164,7 @@ class FakeLeaderReader:
     with self._lock:
       self._latest = LeaderState(q=q, now=time.monotonic(), ok=ok)
 
-  def start(self, jaw: tuple[float, float] | None = None) -> None:
+  def start(self) -> None:
     pass
 
   def stop(self) -> None:

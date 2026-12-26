@@ -1,15 +1,11 @@
-"""Tests for teleop on the policy's side: leader readers, mapping, ManualPolicy.
+"""Tests for teleop on the policy's side: stand-ins for a leader, ManualPolicy.
 
-No real hardware: the leader-action mapping is pure; the real
-:class:`LerobotLeaderReader` is exercised with a monkeypatched lerobot stub.
 The arm following a leader is tested in ``tests/daemon/e2e/test_leader.py``.
 """
 
 from __future__ import annotations
 
-import sys
 import time
-import types
 
 import numpy as np
 import pytest
@@ -18,52 +14,8 @@ from chuck_dreamer.policies.modalities import RuntimeObservation
 from chuck_dreamer.policies.sources import ManualPolicy
 from chuck_dreamer.policies.teleop import (
   FakeLeaderReader,
-  LerobotLeaderReader,
   ScriptedLeaderReader,
-  leader_action_to_follower_qpos,
 )
-
-_MOTORS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
-
-
-def _action(angular_deg, gripper_pct) -> dict[str, float]:
-  d = {f"{m}.pos": float(angular_deg[i]) for i, m in enumerate(_MOTORS[:5])}
-  d["gripper.pos"] = float(gripper_pct)
-  return d
-
-
-# -- leader_action_to_follower_qpos (pure) -----------------------------------
-
-
-def test_mapping_angular_deg_to_rad():
-  action = _action([90.0, -45.0, 0.0, 180.0, -90.0], gripper_pct=0.0)
-  q = leader_action_to_follower_qpos(action, jaw_lower=-0.174, jaw_upper=1.75)
-  np.testing.assert_allclose(q[:5], np.deg2rad([90.0, -45.0, 0.0, 180.0, -90.0]))
-
-
-def test_mapping_gripper_percent_to_jaw_range():
-  lo, hi = -0.174, 1.75
-  q0   = leader_action_to_follower_qpos(_action([0] * 5, 0.0), jaw_lower=lo, jaw_upper=hi)
-  q50  = leader_action_to_follower_qpos(_action([0] * 5, 50.0), jaw_lower=lo, jaw_upper=hi)
-  q100 = leader_action_to_follower_qpos(_action([0] * 5, 100.0), jaw_lower=lo, jaw_upper=hi)
-  assert q0[5]   == pytest.approx(lo)
-  assert q50[5]  == pytest.approx(lo + 0.5 * (hi - lo))
-  assert q100[5] == pytest.approx(hi)
-
-
-def test_mapping_gripper_percent_is_clamped():
-  lo, hi = -0.174, 1.75
-  q_neg = leader_action_to_follower_qpos(_action([0] * 5, -20.0), jaw_lower=lo, jaw_upper=hi)
-  q_big = leader_action_to_follower_qpos(_action([0] * 5, 150.0), jaw_lower=lo, jaw_upper=hi)
-  assert q_neg[5] == pytest.approx(lo)
-  assert q_big[5] == pytest.approx(hi)
-
-
-def test_mapping_raises_on_missing_motor():
-  bad = _action([0] * 5, 0.0)
-  del bad["wrist_roll.pos"]
-  with pytest.raises(ValueError, match="wrist_roll.pos"):
-    leader_action_to_follower_qpos(bad, jaw_lower=0.0, jaw_upper=1.0)
 
 
 # -- FakeLeaderReader ---------------------------------------------------------
@@ -232,114 +184,3 @@ def test_observation_two_arg_construct_has_no_leader():
 def test_observation_with_leader_present():
   obs = RuntimeObservation(t=1.0, q_meas=np.zeros(6), leader_qpos=np.ones(6))
   assert obs.has_leader is True
-
-
-# -- LerobotLeaderReader (monkeypatched lerobot, no device) ------------------
-
-
-class _StubLeader:
-  """Stand-in for lerobot SO101Leader: programmable get_action, no serial."""
-
-  def __init__(self, config):
-    self.config = config
-    self.connected = False
-    self._action = _action([10.0, 20.0, 30.0, 40.0, 50.0], gripper_pct=100.0)
-    self._raise = False
-    self.calls = 0
-
-  def connect(self, calibrate=True):
-    self.connected = True
-
-  def disconnect(self):
-    self.connected = False
-
-  def get_action(self):
-    self.calls += 1
-    if self._raise:
-      raise RuntimeError("simulated serial hiccup")
-    return dict(self._action)
-
-
-@pytest.fixture
-def stub_lerobot(monkeypatch):
-  """Install a fake ``lerobot.teleoperators.so_leader`` module for the lazy import."""
-  created: list[_StubLeader] = []
-
-  def _factory(config):
-    leader = _StubLeader(config)
-    created.append(leader)
-    return leader
-
-  class _Config:
-    def __init__(self, *, port, use_degrees=True, id=None):
-      self.port = port
-      self.use_degrees = use_degrees
-      self.id = id
-
-  mod = types.ModuleType("lerobot.teleoperators.so_leader")
-  mod.SO101Leader = _factory                     # type: ignore[attr-defined]
-  mod.SOLeaderTeleopConfig = _Config             # type: ignore[attr-defined]
-  monkeypatch.setitem(sys.modules, "lerobot", types.ModuleType("lerobot"))
-  monkeypatch.setitem(sys.modules, "lerobot.teleoperators", types.ModuleType("lerobot.teleoperators"))
-  monkeypatch.setitem(sys.modules, "lerobot.teleoperators.so_leader", mod)
-  return created
-
-
-def test_lerobot_reader_reads_on_demand_and_maps(stub_lerobot):
-  r = LerobotLeaderReader(port="/dev/null")
-  assert r.latest() is None                   # nothing before connect
-  r.start((-0.174, 1.75))
-  try:
-    state = r.latest()                        # reads the bus on this thread
-    assert state is not None
-    np.testing.assert_allclose(state.q[:5], np.deg2rad([10.0, 20.0, 30.0, 40.0, 50.0]))
-    assert state.q[5] == pytest.approx(1.75)  # gripper 100% -> jaw upper
-    assert state.ok
-    assert state.age < 0.1                    # read inline: essentially fresh
-  finally:
-    r.stop()
-  assert r.latest() is None
-
-
-def test_lerobot_reader_reads_every_call(stub_lerobot):
-  """No caching between calls: each latest() is a fresh bus transaction."""
-  r = LerobotLeaderReader(port="/dev/null")
-  r.start((0.0, 1.0))
-  try:
-    before = stub_lerobot[0].calls
-    r.latest()
-    r.latest()
-    assert stub_lerobot[0].calls == before + 2
-  finally:
-    r.stop()
-
-
-def test_lerobot_reader_holds_last_value_over_a_failed_read(stub_lerobot):
-  """A serial error must not raise: this runs on the policy thread."""
-  r = LerobotLeaderReader(port="/dev/null")
-  r.start((0.0, 1.0))
-  try:
-    good = r.latest()
-    assert good.ok
-    stub_lerobot[0]._raise = True               # subsequent reads now throw
-    held = r.latest()                           # returns rather than raising
-    assert held is not None
-    assert not held.ok                          # and says the read failed
-    np.testing.assert_array_equal(held.q, good.q)   # last good value held
-    # `now` is not refreshed over a failure, so age keeps growing: that is what
-    # separates "one hiccup" from "the leader is gone".
-    later = r.latest()
-    assert later.age > held.age
-  finally:
-    r.stop()
-
-
-def test_lerobot_reader_returns_none_if_it_never_succeeded(stub_lerobot):
-  """A leader that fails from the first read has no value to hold."""
-  r = LerobotLeaderReader(port="/dev/null")
-  r.start((0.0, 1.0))
-  stub_lerobot[0]._raise = True
-  try:
-    assert r.latest() is None
-  finally:
-    r.stop()

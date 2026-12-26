@@ -200,7 +200,8 @@ at the speed of the safety profile. A pose older than `stale_after_s` (0.2 s) is
 not given to policies, so the arm stops when the leader is unplugged. It is
 opened again until it is back.
 
-A leader on the computer of the policy goes into the script: `run(..., leader=...)`.
+A real leader is always the daemon's. For trying things out, a script can bring a
+scripted one: `run(..., leader=ScriptedLeaderReader(...))`.
 
 ## Cameras
 

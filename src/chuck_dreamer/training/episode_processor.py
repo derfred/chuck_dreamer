@@ -156,8 +156,7 @@ def _joint_angles(raw: RawEpisode) -> np.ndarray:
   degrees) and the converted one (``joint_qpos_rad``); sim-collected episodes
   carry only ``joint_qpos``, already in radians from MuJoCo. Prefer the
   explicit radians track where present so both sources agree on units — this
-  is also the convention the runtime speaks (see
-  ``policies/teleop.py:leader_action_to_follower_qpos``)."""
+  is also what the daemon speaks."""
   key = "joint_qpos_rad" if "joint_qpos_rad" in raw else "joint_qpos"
   return np.asarray(raw[key], dtype=np.float32)
 
