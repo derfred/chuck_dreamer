@@ -7,20 +7,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
 import numpy as np
-from omegaconf import OmegaConf
 
 logger = logging.getLogger(__name__)
-
-
-def _as_plain(value: Any) -> Any:
-  """Unwrap an OmegaConf node so numpy sees a plain list/scalar.
-
-  Leader params arrive straight from ``policies.leader.params``, so a YAML
-  waypoint list is a ``ListConfig`` rather than a sequence numpy understands.
-  """
-  if OmegaConf.is_config(value):
-    return OmegaConf.to_container(value, resolve=True)
-  return value
 
 
 # lerobot motor order, verified against the SO-101 leader's
@@ -82,8 +70,9 @@ class LeaderState:
 
 @runtime_checkable
 class LeaderReader(Protocol):
-  def start(self) -> None:
-    """Open the leader and begin polling (idempotent)."""
+  def start(self, jaw: tuple[float, float]) -> None:
+    """Open the leader and begin polling (idempotent). ``jaw``: the arm's lower
+    and upper bound, rad, to map a gripper's range to."""
     ...
 
   def stop(self) -> None:
@@ -98,56 +87,28 @@ class LeaderReader(Protocol):
 class LerobotLeaderReader:
   """Real SO-101 leader, read synchronously by whoever calls :meth:`latest`.
 
-  ``jaw_lower`` / ``jaw_upper`` are the follower jaw bounds (radians) the gripper
-  percentage maps into; they come from the daemon, so the mapping always agrees
-  with its limits.
+  The gripper's percentage maps into the jaw's bounds that :meth:`start` gets
+  from the daemon, so it always agrees with the arm's limits.
   """
 
   def __init__(
     self,
     *,
     port:           str,
-    jaw_lower:      float,
-    jaw_upper:      float,
     calibration_id: str | None = None,
     use_degrees:    bool = True,
     calibrate:      bool = True,
   ) -> None:
     self._port                       = port
-    self._jaw_lower                  = float(jaw_lower)
-    self._jaw_upper                  = float(jaw_upper)
+    self._jaw                        = (0.0, 0.0)
     self._calibration_id             = calibration_id
     self._use_degrees                = bool(use_degrees)
     self._calibrate                  = bool(calibrate)
     self._latest: LeaderState | None = None
     self._leader: Any = None  # lerobot SO101Leader (untyped), constructed in start()
 
-  @classmethod
-  def from_config(
-    cls,
-    cfg,
-    *,
-    jaw_lower:      float,
-    jaw_upper:      float,
-    port:           str | None = None,
-    calibration_id: str | None = None,
-    use_degrees:    bool = True,
-    calibrate:      bool = True,
-    **ignored,
-  ) -> "LerobotLeaderReader":
-    if ignored:
-      logger.warning(
-        "LerobotLeaderReader ignoring leader params it does not use: %s",
-        sorted(ignored))
-    if not port:
-      raise ValueError(
-        "LerobotLeaderReader needs policies.leader.params.port")
-    return cls(
-      port=port, jaw_lower=jaw_lower, jaw_upper=jaw_upper,
-      calibration_id=calibration_id, use_degrees=use_degrees,
-      calibrate=calibrate)
-
-  def start(self) -> None:
+  def start(self, jaw: tuple[float, float]) -> None:
+    self._jaw = jaw
     # Lazy import: keeps module import hardware-free (no serial libs loaded
     # unless a real leader is actually constructed).
     from lerobot.teleoperators.so_leader import (  # type: ignore[import-untyped]
@@ -174,7 +135,7 @@ class LerobotLeaderReader:
     try:
       now    = time.monotonic()
       action = self._leader.get_action()
-      q      = leader_action_to_follower_qpos(action, jaw_lower=self._jaw_lower, jaw_upper=self._jaw_upper)
+      q      = leader_action_to_follower_qpos(action, jaw_lower=self._jaw[0], jaw_upper=self._jaw[1])
       q.flags.writeable = False  # handed to the observation; never mutated
       self._latest = LeaderState(q=q, now=now, ok=True)
     except Exception:
@@ -223,7 +184,7 @@ class ScriptedLeaderReader:
     durations: Any = 2.0,
     loop:      bool = False,
   ) -> None:
-    wps = np.asarray(_as_plain(waypoints), dtype=np.float64)
+    wps = np.asarray(waypoints, dtype=np.float64)
     if wps.ndim != 2 or wps.shape[0] < 1:
       raise ValueError(
         f"waypoints must be a non-empty list of joint vectors; got shape {wps.shape}")
@@ -231,7 +192,7 @@ class ScriptedLeaderReader:
     self._wps   = wps
     self._n_leg = wps.shape[0] - 1
 
-    durs = np.asarray(_as_plain(durations), dtype=np.float64)
+    durs = np.asarray(durations, dtype=np.float64)
     if durs.ndim == 0:
       durs = np.full((self._n_leg,), float(durs))
     elif durs.shape != (self._n_leg,):
@@ -271,7 +232,7 @@ class ScriptedLeaderReader:
     a, b  = self._wps[leg], self._wps[leg + 1]
     return cast(np.ndarray, a + frac * (b - a))
 
-  def start(self) -> None:
+  def start(self, jaw: tuple[float, float] | None = None) -> None:
     """Anchor the script's clock at now (idempotent: a restart does not rewind)."""
     with self._lock:
       if self._t0 is None:
@@ -292,26 +253,6 @@ class ScriptedLeaderReader:
     # Synthesised fresh every call, so `now` is the sample time and age ~= 0 --
     # a scripted leader never goes stale, unlike a serial one.
     return LeaderState(q=q, now=now, ok=True).aged(time.monotonic())
-
-  @classmethod
-  def from_config(
-    cls,
-    cfg,
-    *,
-    waypoints=None,
-    durations=2.0,
-    loop=False,
-    **ignored,
-  ) -> "ScriptedLeaderReader":
-    if ignored:
-      logger.warning(
-        "ScriptedLeaderReader ignoring leader params it does not use: %s",
-        sorted(ignored))
-    if waypoints is None:
-      raise ValueError(
-        "ScriptedLeaderReader needs policies.leader.params.waypoints: a list of "
-        "follower-ordered radian joint vectors")
-    return cls(waypoints, durations=durations, loop=loop)
 
 
 class FakeLeaderReader:
@@ -334,7 +275,7 @@ class FakeLeaderReader:
     with self._lock:
       self._latest = LeaderState(q=q, now=time.monotonic(), ok=ok)
 
-  def start(self) -> None:
+  def start(self, jaw: tuple[float, float] | None = None) -> None:
     pass
 
   def stop(self) -> None:
@@ -344,7 +285,3 @@ class FakeLeaderReader:
     with self._lock:
       state = self._latest
     return None if state is None else state.aged(time.monotonic())
-
-  @classmethod
-  def from_config(cls, cfg, *, pose=None, **_) -> "FakeLeaderReader":
-    return cls(pose=pose)

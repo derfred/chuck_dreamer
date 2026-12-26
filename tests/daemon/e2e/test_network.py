@@ -21,7 +21,6 @@ from .test_cameras import FRONT, HEIGHT, WIDTH, jpeg, make_scene, table  # noqa:
 from .test_http import free_port
 
 TOKEN = "correct-horse-battery-staple"
-EYES  = f"{__package__}.eyes"
 
 
 @pytest.fixture
@@ -128,16 +127,15 @@ def test_a_policy_drives_the_arm_over_the_network(make_remote, network, delay_s)
   rig.assert_no_faults()
 
 
-def test_drive_works_over_the_network(make_remote, make_scene, token_file, monkeypatch):    # noqa: F811
+def test_a_script_works_over_the_network(make_remote, make_scene, token_file, monkeypatch):    # noqa: F811
   monkeypatch.delenv("CHUCKD_TOKEN")
   scene = make_scene(bar(WIDTH, HEIGHT, 1.0))
   rig   = make_remote(cameras=table(scene.camera.device))
-  args  = ("--policy", f"{EYES}:LookAtBar", "--duration", "2.5", "--no-log")
-  look  = "policies.perception={bar: {target: '" + EYES + ":BarFinder'}}"
-  assert "token" in rig.drive(*args, options=[look]).ends(1)
-  assert "no token" in rig.drive(*args, "--token-file", str(token_file) + "x", options=[look]).ends(1)
+  args  = ("run(LookAtBar(), perception=[BarFinder()])", "--duration", "2.5", "--no-log")
+  assert "token" in rig.drive(*args).ends(1)
+  assert "no token" in rig.drive(*args, "--token-file", str(token_file) + "x").ends(1)
   rig.assert_never_moved(rig.home)
-  rig.drive(*args, "--token-file", str(token_file), options=[look]).ends()
+  rig.drive(*args, "--token-file", str(token_file)).ends()
   assert rig.watch.wait_for_rest().q[0] - rig.home[0] > 0.35
 
 

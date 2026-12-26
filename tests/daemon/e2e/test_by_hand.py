@@ -9,7 +9,6 @@ import tomllib
 
 import numpy as np
 import pytest
-import yaml
 
 from chuck_dreamer.daemon import DaemonError
 
@@ -152,7 +151,7 @@ def test_the_box_is_found_by_touching_its_walls(rig, tmp_path):
   np.testing.assert_allclose(box["lower"], [tips["x-"][0] + 0.01, tips["y-"][1] + 0.01, tips["z-"][2] + 0.01], atol=2e-3)
   np.testing.assert_allclose(box["upper"], [tips["x+"][0] - 0.01, tips["y+"][1] - 0.01, tips["z+"][2] - 0.01], atol=2e-3)
   assert rig.sim.state()["torque"] == HOLDING
-  # The poses to try the box with are the touches, and make a policy.
-  poses = yaml.safe_load(points.with_name("points_walls.yaml").read_text())["policies"]["policy"]["params"]["poses"]
+  # The poses to try the box with are the touches, for examples/poses.py.
+  poses = json.loads(points.with_name("points_walls.json").read_text())
   np.testing.assert_allclose(poses, [
     rig.pose(**touches[tag]) for tag in ("x-", "x+", "y-", "y+", "z-", "z+")], atol=2 * rig.within)

@@ -16,6 +16,7 @@ process (``Rig.sim``).
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -237,18 +238,22 @@ class PolicyProcess:
     self._process.wait()
 
 
-class Driving:
-  """``main.py drive`` in a process of its own."""
+#: What the scripts of tests may use.
+IMPORTS = f"""from chuck_dreamer.policies import *
+from {__package__}.eyes import *
+"""
 
-  def __init__(self, sock: Path | str, *args: str, options: Sequence[str] = (), config: Path | None = None) -> None:
-    before   = [] if config is None else ["-c", str(config)]
-    settings = [a for o in options for a in ("-o", o)]
+
+class Driving:
+  """A policy script in a process of its own."""
+
+  def __init__(self, script: Path, sock: Path | str, *args: str) -> None:
     # A shell that runs the tests in the background has them ignore Ctrl-C, and
     # a child inherits that, but not a handler.
     before_us = signal.signal(signal.SIGINT, signal.default_int_handler)
     self.process = subprocess.Popen(
-      [sys.executable, "main.py", *before, "drive", "--socket", str(sock), *args, *settings],
-      cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+      [sys.executable, str(script), "--socket", str(sock), *args],
+      cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     signal.signal(signal.SIGINT, before_us)
 
   def interrupt(self) -> None:
@@ -312,9 +317,14 @@ class Rig:
     self.policies.append(process)
     return process
 
-  def drive(self, *args: str, **more: Any) -> Driving:
-    """Start ``main.py drive``."""
-    self.driving.append(Driving(self.address, *args, **more))
+  def drive(self, script: str | Path, *args: str) -> Driving:
+    """Run a policy script: one of ``examples/`` by its path, or the code of one,
+    which comes after :data:`IMPORTS`."""
+    if isinstance(script, str):
+      code   = script
+      script = self.chuckd.file.with_name(f"script-{len(self.driving)}.py")
+      script.write_text(IMPORTS + code)
+    self.driving.append(Driving(script, self.address, *args))
     return self.driving[-1]
 
   def pose(self, **offsets: float) -> np.ndarray:

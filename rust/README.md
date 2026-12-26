@@ -61,27 +61,37 @@ was wrong can be freed that way: correct the box, `reload`, `release`.
 
 `scripts/lab/probe_box.py record` finds the box: touch the hazards with the limp
 arm, and it prints the table for the config. It also writes poses to try the box
-with, for `main.py drive`.
+with, for `examples/poses.py`.
 
 ## Running a policy
 
-```bash
-uv run python main.py drive --policy sine_sweep --duration 10
-uv run python main.py -c bench_box_walls.yaml drive --safety careful
-uv run python main.py drive --policy my.module:MyPolicy --camera front -o policies.policy.params.gain=2
+```python
+from chuck_dreamer.policies import FigureEight, run
+
+run(FigureEight(width_m=0.1), rate_hz=20, safety="careful")
 ```
 
-A policy is a class with `reset(q)` and `act(obs) -> Action`
-(`src/chuck_dreamer/policy.py`). It is configured under `policies:`
-(`configs/base/policies.yaml`), but for the arm, the cameras and the safety
-limits, which are the daemon's. `configs/base/daemon.yaml` says which daemon, profile and camera.
+A policy is run by a script like this one, configured in code. `examples/` has more:
 
-One that sends the tip's position instead of joints says so with an attribute
-`action_space`, as in the table below. Observations have the daemon's modalities
-that it needs, also by the names used in training: `q_meas`, `joints`, `ee`,
-and `image` if `required_modalities`, a perception module or `--camera` asks for
-one. A policy can also name what it needs in an attribute `requires`. While
-something needed is missing, the policy is not asked and the arm holds.
+```bash
+uv run python examples/figure_eight.py
+uv run python examples/go_to_pose.py 0 -0.6 0.6 1.2 0 0.3 --duration 10 --no-log
+```
+
+- Every script has the options `--socket`, `--token-file`, `--images`, `--safety`,
+  `--camera`, `--rate`, `--duration` and `--no-log`, which win over what it gives
+  `run`. For options of its own it adds them to `arguments()`, as
+  `examples/go_to_pose.py` does. Without `--socket` or `$CHUCKD_SOCKET` the daemon
+  is the one on this computer.
+- A policy is a class with `reset(q)` and `act(obs) -> Action`
+  (`src/chuck_dreamer/policy.py`).
+- One that sends the tip's position instead of joints says so with an attribute
+  `action_space`, as in the table below.
+- An attribute `requires` names what it needs beyond joints and tip: a modality of
+  the daemon, `image` for the only or the chosen camera, or what a module in
+  `run(..., perception=[...])` makes. While something needed is missing, the policy
+  is not asked and the arm holds.
+- The recording has the script and its command line.
 
 ## From another computer
 
@@ -92,7 +102,7 @@ token_file = "policy_token"    # at least 16 letters and digits: openssl rand -h
 ```
 
 ```bash
-uv run python main.py drive --socket tcp://robot:7447 --token-file policy_token --policy sine_sweep
+uv run python examples/sine_sweep.py --socket tcp://robot:7447 --token-file policy_token
 CHUCKD_TOKEN=... uv run python -m chuck_dreamer.daemon --socket tcp://robot:7447 status
 ```
 
@@ -101,7 +111,7 @@ CHUCKD_TOKEN=... uv run python -m chuck_dreamer.daemon --socket tcp://robot:7447
 - **The connection is not encrypted**: whoever can listen in has the token. Use a
   network you trust, a VPN, or leave `listen` out and forward the socket:
   `ssh -L /tmp/chuckd.sock:/tmp/chuckd.sock robot`.
-- Images come as JPEG, as the camera made it if it did. `daemon.images: raw` (or
+- Images come as JPEG, as the camera made it if it did. `--images raw` (or
   `Daemon(..., images="raw")`) has them exact, at ten times the size or more.
 - An observation and its action each take one round trip, and
   `max_observation_age_s` includes the way there and back.
@@ -157,7 +167,7 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
 ```bash
 uv sync                                        # once
 cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/mujoco.toml
-uv run python main.py drive --policy figure_eight
+uv run python examples/figure_eight.py
 ```
 
 With `driver = "mujoco"` for the arm, and for a camera if there is to be one, the
@@ -183,14 +193,14 @@ coordinates are the scene's world coordinates.
 A table `[leader]` with `port` and `calibration` (lerobot's file of the leader)
 is offered as the modality `leader`: joint positions, rad, with the gripper's
 range mapped onto that of the arm. The leader goes limp and stays so.
-`python main.py drive --policy manual` follows it.
+`python examples/follow_leader.py` follows it.
 
 At the start, and after the leader was lost, the arm goes to where the leader is
 at the speed of the safety profile. A pose older than `stale_after_s` (0.2 s) is
 not given to policies, so the arm stops when the leader is unplugged. It is
 opened again until it is back.
 
-A leader on the computer of the policy goes under `policies.leader`.
+A leader on the computer of the policy goes into the script: `run(..., leader=...)`.
 
 ## Cameras
 

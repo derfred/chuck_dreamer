@@ -5,8 +5,7 @@ The layers, lowest to highest (last wins):
 1. ``configs/base/*.yaml`` -- every repository default, one file per topic.
    Together they fix the set of keys: after the base, the tree is locked,
    and a later layer that names a key the base does not have is an error
-   (except under :data:`OPEN_PATHS`, the free-form component params and
-   component maps).
+   (except under :data:`OPEN_PATHS`).
 2. **Group variants.** A group is a directory ``<group>/`` with a
    ``_group.yaml`` (``package``: where its variants mount, ``default``,
    ``order``) and one file per variant. One variant per group is chosen; its
@@ -16,7 +15,7 @@ The layers, lowest to highest (last wins):
 3. **Profile** (``-p name``: ``profiles/<name>.yaml``) and 4. **``-c``
    files**: whole-tree overlays. Their ``defaults:`` list picks group
    variants (``- machine: h200``) and names parent profiles (``- bench``).
-5. **CLI shortcuts** (``--policy``, ``--duration``, ...) and 6. **``-o``
+5. **CLI shortcuts** (options of a command that stand for a key) and 6. **``-o``
    overrides**, one layer each.
 
 Group choices are settled before anything merges: each group's default,
@@ -29,14 +28,6 @@ Files may carry these top-level meta keys, which are removed before merging:
 choices this variant needs), ``override`` (variants only: keys it may take
 over from an earlier group) and ``package`` (variants only: mount point
 override; ``_global_`` mounts at the root).
-
-Component nodes -- ``policies.policy``, ``policies.leader`` and every entry of
-the ``policies.perception`` map -- are ``{target, params}`` specs. A layer that
-changes a component's ``target`` replaces its ``params`` (map entries: the
-whole entry) instead of merging into the old ones. The map is
-authored as ``name: {target, params, order}`` and handed to the policy's process as a
-list sorted by ``order``; an entry set to ``null`` is dropped, and a list
-in a layer replaces the whole map (the pre-map form keeps working).
 
 Every merge records which layer set which key (:attr:`Composed.provenance`),
 and the result carries a :class:`Composition` record from which the same
@@ -59,8 +50,8 @@ from omegaconf.errors import ConfigKeyError, ConfigTypeError, OmegaConfBaseExcep
 logger = logging.getLogger(__name__)
 
 __all__ = [
-  "BASE_DIR", "COMPONENT_MAPS", "Composed", "Composition", "ConfigError", "GroupInfo",
-  "OPEN_PATHS", "REPO_CONFIG_DIR", "REMOVED_KEYS", "compose", "component_list",
+  "BASE_DIR", "Composed", "Composition", "ConfigError", "GroupInfo",
+  "OPEN_PATHS", "REPO_CONFIG_DIR", "REMOVED_KEYS", "compose",
   "discover_groups", "search_dirs",
 ]
 
@@ -74,21 +65,11 @@ META_KEYS       = ("defaults", "requires", "override", "package")
 # Directories under a config dir that are not groups.
 _NOT_GROUPS     = {"base", PROFILES_DIR}
 
-# Subtrees whose keys the base does not fix: component params are keyword
-# arguments of whatever the target is, and the component map is named by
-# the user. `composition` is written by the loader.
+# Subtrees whose keys the base does not fix. `composition` is written by the loader.
 OPEN_PATHS: tuple[str, ...] = (
-  "policies.policy.params",
-  "policies.leader.params",
-  "policies.perception",
   "training.data.tag_weights",   # tag -> sampling weight
   "composition",
 )
-# Named maps of {target, params, order}, handed over as lists.
-COMPONENT_MAPS: tuple[str, ...] = ("policies.perception",)
-# Single {target, params} components.
-COMPONENTS: tuple[str, ...] = ("policies.policy", "policies.leader")
-
 # Keys there used to be, and where to look now. Files of one's own may have them.
 REMOVED_KEYS: dict[str, str] = {
   "runtime.backend":       "the daemon's config has the arm (configs/daemon/)",
@@ -99,7 +80,7 @@ REMOVED_KEYS: dict[str, str] = {
   "runtime.viewer":        "the daemon's config has it, under [arm.mujoco] (configs/daemon/mujoco.toml)",
   "runtime.logging.dir":   "the daemon's config has it, under [recording] (configs/daemon/)",
   "runtime.fk":            "the daemon's config has the arm (configs/daemon/)",
-  "runtime":               "what is left of it is called `policies`",
+  "runtime":               "policies are scripts now (examples/), and their options arguments of `run`",
 }
 
 
@@ -485,59 +466,6 @@ def _refuse_removed(data: dict[str, Any], source: str) -> None:
       raise ConfigError(f"{source}: `{key}` is gone with the in-process runtime; {instead}")
 
 
-def _prepare_components(cfg: DictConfig, layer: _Layer, provenance: dict[str, list[str]]) -> None:
-  """Apply the component rules to ``cfg`` before ``layer`` merges into it.
-
-  * a list for a component map replaces the map: the layer's list becomes
-    a map, and the current map is emptied;
-  * a map entry whose ``target`` changes is replaced whole;
-  * a component whose ``target`` changes loses its old ``params``.
-  """
-  data = layer.data
-  for path in COMPONENT_MAPS:
-    value = _get(data, path, _MISSING)
-    if value is _MISSING:
-      continue
-    if value is None or isinstance(value, list):
-      entries = value or []
-      _put(data, path, {f"item{i}": e for i, e in enumerate(entries)})
-      OmegaConf.update(cfg, path, {}, merge=False)
-      provenance.setdefault(path, []).append(f"{layer.source} (replaced the whole map)")
-      continue
-    if not isinstance(value, dict):
-      raise ConfigError(f"{layer.source}: `{path}` must be a map of name -> {{target, params}}")
-    current = _cfg_select(cfg, path)
-    for name, entry in value.items():
-      if not isinstance(entry, dict) or "target" not in entry or not isinstance(current, DictConfig):
-        continue
-      old = _cfg_select(cfg, f"{path}.{name}.target")
-      if old is not _MISSING and old != entry["target"]:
-        OmegaConf.update(cfg, f"{path}.{name}", None, merge=False)
-  for path in COMPONENTS:
-    target = _get(data, f"{path}.target", _MISSING)
-    if target is _MISSING:
-      continue
-    old = _cfg_select(cfg, f"{path}.target")
-    if old is not _MISSING and old != target and _cfg_select(cfg, f"{path}.params") is not _MISSING:
-      OmegaConf.update(cfg, f"{path}.params", {}, merge=False)
-      provenance.setdefault(f"{path}.params", []).append(
-        f"{layer.source} (target changed: old params dropped)")
-
-
-def _check_cli_choice(cfg: DictConfig, layer: _Layer, cli_groups: Mapping[str, tuple[GroupInfo, str | None]]) -> None:
-  """A profile / -c file must not swap the component a command-line ``-g`` chose."""
-  for name, (info, variant) in cli_groups.items():
-    if info.package == GLOBAL_PACKAGE:
-      continue
-    target  = _get(layer.data, f"{info.package}.target", _MISSING)
-    current = _cfg_select(cfg, f"{info.package}.target")
-    if target is not _MISSING and current is not _MISSING and target != current:
-      raise ConfigError(
-        f"{layer.source} sets {info.package}.target={target!r}, but the command line chose "
-        f"{name}={variant}. Choose the {name} in the file's `defaults:` instead "
-        f"(- {name}: <variant>), or drop it from the command line")
-
-
 # -- git ------------------------------------------------------------------------
 
 
@@ -553,37 +481,6 @@ def _git_state() -> tuple[str | None, bool | None]:
     return head or None, dirty
   except (OSError, subprocess.SubprocessError):
     return None, None
-
-
-# -- component maps -> lists ----------------------------------------------------
-
-
-def component_list(node: Any, path: str = "component map") -> list[dict[str, Any]]:
-  """A component map (or list) as the ordered ``[{target, params}]`` that `drive` builds from.
-
-  Entries set to ``None`` are dropped; the rest are sorted by ``order``
-  (default 0), ties in the order they were written. Interpolations are kept
-  unresolved, so they still resolve against the whole config later.
-  """
-  raw = OmegaConf.to_container(node, resolve=False) if OmegaConf.is_config(node) else node
-  if raw is None:
-    return []
-  if isinstance(raw, list):
-    return [dict(e) for e in raw if e is not None]
-  if not isinstance(raw, dict):
-    raise ConfigError(f"{path} must be a map of name -> {{target, params}}")
-  entries = []
-  for idx, (name, entry) in enumerate(raw.items()):
-    if entry is None:
-      continue
-    if not isinstance(entry, dict) or not entry.get("target"):
-      raise ConfigError(f"{path}.{name} needs a `target` import path; got {entry!r}")
-    order = entry.get("order", 0)
-    if isinstance(order, bool) or not isinstance(order, (int, float)):
-      raise ConfigError(f"{path}.{name}.order must be a number; got {order!r}")
-    spec = {k: v for k, v in entry.items() if k != "order"}
-    entries.append((order, idx, spec))
-  return [spec for _, _, spec in sorted(entries, key=lambda t: (t[0], t[1]))]
 
 
 # -- composition ----------------------------------------------------------------
@@ -627,11 +524,9 @@ def compose(
   for item in [*profile_chain, *(i for chain in config_chains for i in chain)]:
     for group, variant in item.choices:
       choose(group, variant, item.label)
-  cli_groups: dict[str, tuple[GroupInfo, str | None]] = {}
   for spec in groups:
     group, variant = _parse_group_spec(spec)
     choose(group, variant, f"-g {spec}")
-    cli_groups[group] = (all_groups[group], variant)
 
   # -- 2. the layers ---------------------------------------------------------
   base_files = sorted(BASE_DIR.glob("*.yaml"), key=lambda p: (p.stem != "root", p.name))
@@ -710,11 +605,6 @@ def compose(
               f"{layer.source} and {src} both set {leaf}. Choose one, or list the key "
               f"under `override:` in {layer.source.split(' ')[0]} to let it win")
       group_claims.update({leaf: (cast(str, layer.group), layer.source) for leaf in leaves})
-    elif layer.kind in ("profile", "config"):
-      _check_cli_choice(cfg, layer, cli_groups)
-
-    _prepare_components(cfg, layer, provenance)
-    _open(cfg)
     try:
       cfg.merge_with(layer.data)
     except ConfigKeyError as e:
@@ -733,11 +623,6 @@ def compose(
 
   # -- 4. finish ---------------------------------------------------------------
   OmegaConf.set_struct(cfg, False)
-  for map_path in COMPONENT_MAPS:
-    node = _cfg_select(cfg, map_path)
-    if node is not _MISSING:
-      OmegaConf.update(cfg, map_path, component_list(node, map_path), merge=False)
-
   commit, dirty = _git_state()
   composition = Composition(
     profile=profile, configs=list(configs), groups=dict(choices),

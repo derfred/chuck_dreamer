@@ -14,6 +14,8 @@ import msgpack
 import numpy as np
 
 VERSION = 1
+#: Where the daemon is, unless its config says otherwise.
+SOCKET = "/tmp/chuckd.sock"
 
 _LENGTH = struct.Struct("<I")
 _MAX_REPLY = 256 << 20
