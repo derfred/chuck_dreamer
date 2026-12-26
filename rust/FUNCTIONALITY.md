@@ -64,7 +64,7 @@ with the fake arm and with simulated servos.
 |---|---|---|---|---|
 | E1 | Fake arm that lands on every command | daemon | done | all but `servos` use it |
 | E2 | Simulated SO-101 with servo and bus timing | behind a simulated serial port: `chuck_dreamer.sim_arm` | done; no gravity, no load | all of them use it |
-| E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | separate process, `main.py simulate`, behind the simulated serial port and camera | done; its window (`--viewer`) has no automatic test | `mujoco`: all |
+| E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | the drivers `mujoco`: a process that the daemon starts, behind a simulated serial port and camera | done; its window (`viewer`) has no automatic test | `mujoco`: all |
 
 ## F. Operations
 

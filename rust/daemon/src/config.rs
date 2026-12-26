@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::camera::DECODABLE;
 use crate::protocol::{BoxInfo, ProfileInfo};
+use crate::simulator;
 
 /// Joints in the order the arm reports them.
 pub const JOINTS: [&str; 6] = [
@@ -107,6 +108,24 @@ pub struct Arm {
     pub fake_start: Option<Joints>,
     /// For the driver `feetech`, and only for that.
     pub feetech: Option<Servos>,
+    /// For the driver `mujoco`, and only for that.
+    pub mujoco: Option<Mujoco>,
+}
+
+/// A robot that the daemon simulates, in one of the training scenes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mujoco {
+    /// The interpreter that has `chuck_dreamer` installed.
+    pub python: PathBuf,
+    /// Of the scene; a different one every time if not given.
+    pub seed: Option<u64>,
+    /// Show the scene in a window.
+    #[serde(default)]
+    pub viewer: bool,
+    /// More about the scene: `key=value` of the project's own config, like `-o`.
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 /// Not a pose. Replaced when the config is read.
@@ -121,6 +140,8 @@ pub enum Driver {
     Fake,
     /// The SO-101's six STS3215 servos on a serial port, real or simulated.
     Feetech,
+    /// Those, simulated in MuJoCo by a process that the daemon starts.
+    Mujoco,
 }
 
 impl Driver {
@@ -128,6 +149,7 @@ impl Driver {
         match self {
             Self::Fake => "fake",
             Self::Feetech => "feetech",
+            Self::Mujoco => "mujoco",
         }
     }
 }
@@ -226,6 +248,25 @@ struct CalibratedServo {
 }
 
 impl Servos {
+    /// With the defaults.
+    fn on(port: String, calibration: PathBuf) -> Self {
+        Self {
+            port,
+            calibration,
+            baudrate: baudrate(),
+            timeout_s: timeout_s(),
+            p_gain: p_gain(),
+            i_gain: 0,
+            d_gain: d_gain(),
+            limp_on_exit: limp_on_exit(),
+            stale_after_s: stale_after_s(),
+            lost_after_s: lost_after_s(),
+            temp_limit_c: temp_limit_c(),
+            load_limit: load_limit(),
+            volt_min: volt_min(),
+        }
+    }
+
     fn check(&self) -> Result<(), Error> {
         for (name, v) in [
             ("timeout_s", self.timeout_s),
@@ -419,14 +460,30 @@ impl Arm {
         Ok(Some(parse_table(&text).map_err(within)?))
     }
 
-    /// The servos to drive, if it has any.
+    /// The servos to drive, if it has any. Those of the driver `mujoco` are only
+    /// known once the simulator runs.
     pub fn servos(&self) -> Result<Option<&Servos>, Error> {
+        match (self.driver, &self.mujoco) {
+            (Driver::Mujoco, None) => return Err("the driver mujoco needs arm.mujoco".into()),
+            (Driver::Fake | Driver::Feetech, Some(_)) => {
+                return Err("arm.mujoco is for the driver mujoco".into());
+            }
+            (Driver::Mujoco, Some(_)) if self.table.is_some() => {
+                return Err("with the driver mujoco the scene says where the table is".into());
+            }
+            _ => {}
+        }
         match (self.driver, &self.feetech, self.fake_start) {
-            (Driver::Fake, None, _) => Ok(None),
+            (Driver::Fake, None, _) | (Driver::Mujoco, None, None) => Ok(None),
             (Driver::Feetech, Some(servos), None) => Ok(Some(servos)),
-            (Driver::Fake, Some(_), _) => Err("arm.feetech is not for the driver fake".into()),
+            (Driver::Fake | Driver::Mujoco, Some(_), _) => {
+                let driver = self.driver.as_str();
+                Err(format!("arm.feetech is not for the driver {driver}").into())
+            }
             (Driver::Feetech, None, _) => Err("the driver feetech needs arm.feetech".into()),
-            (Driver::Feetech, _, Some(_)) => Err("arm.fake_start is for the driver fake".into()),
+            (Driver::Feetech | Driver::Mujoco, _, Some(_)) => {
+                Err("arm.fake_start is for the driver fake".into())
+            }
         }
     }
 }
@@ -617,8 +674,9 @@ pub struct Recording {
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     pub driver: CameraDriver,
-    /// The device node, or the socket of the program that has the frames.
-    pub device: PathBuf,
+    /// The device node, or the socket of the program that has the frames. Not
+    /// for the driver `mujoco`.
+    pub device: Option<PathBuf>,
     /// Of its images. It has to have a mode with just this size.
     pub width: usize,
     pub height: usize,
@@ -640,6 +698,8 @@ pub enum CameraDriver {
     V4l2,
     /// Another program, such as a simulation.
     Socket,
+    /// The scene's camera, with the arm's driver `mujoco`.
+    Mujoco,
 }
 
 fn fps() -> f64 {
@@ -654,6 +714,11 @@ fn camera_stale_after_s() -> f64 {
 const MAX_IMAGE_SIDE: usize = 10_000;
 
 impl Camera {
+    /// Checked to be there, unless it is a simulated one.
+    pub fn device(&self) -> &Path {
+        self.device.as_deref().unwrap_or(Path::new(""))
+    }
+
     pub fn fourcc(&self) -> Option<[u8; 4]> {
         self.fourcc.as_ref()?.as_bytes().try_into().ok()
     }
@@ -667,6 +732,15 @@ impl Camera {
         positive("stale_after_s", self.stale_after_s)?;
         if self.stale_after_s <= 1.0 / self.fps {
             return Err("stale_after_s is shorter than the time between two frames".into());
+        }
+        match (self.driver, &self.device) {
+            (CameraDriver::Mujoco, Some(_)) => {
+                return Err("the driver mujoco takes no device".into());
+            }
+            (CameraDriver::V4l2 | CameraDriver::Socket, None) => {
+                return Err("device is missing".into());
+            }
+            _ => {}
         }
         let Some(fourcc) = &self.fourcc else {
             return Ok(());
@@ -715,10 +789,13 @@ impl Config {
         if let Some(http) = &mut cfg.http {
             http.token_file = http.token_file.as_ref().map(|f| dir.join(f));
         }
+        if let Some(mujoco) = &mut cfg.arm.mujoco {
+            mujoco.python = dir.join(&mujoco.python);
+        }
         cfg.arm.table = cfg.arm.table.map(|t| dir.join(t));
         cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
-            camera.device = dir.join(&camera.device);
+            camera.device = camera.device.as_ref().map(|d| dir.join(d));
         }
         cfg.check()?;
         Ok(cfg)
@@ -765,6 +842,13 @@ impl Config {
             let within = |e: Error| format!("cameras.{name}: {e}");
             camera.check().map_err(within)?;
         }
+        let filmed = |c: &&Camera| c.driver == CameraDriver::Mujoco;
+        match self.cameras.values().filter(filmed).count() {
+            0 => {}
+            1 if arm.driver == Driver::Mujoco => {}
+            1 => return Err("a camera has the driver mujoco, but the arm has not".into()),
+            _ => return Err("the MuJoCo scene has only one camera".into()),
+        }
         let fk = self.fk()?;
         for (name, p) in &self.safety.profiles {
             let within = |e: Error| format!("safety.profiles.{name}: {e}");
@@ -781,6 +865,27 @@ impl Config {
         self.return_limits()
             .map_err(|e| format!("safety.return_velocity: {e}"))?;
         Ok(())
+    }
+
+    /// With the serial port, the camera and the table that a simulator has put
+    /// into `directory`, in place of the drivers `mujoco`.
+    pub fn simulated_in(&self, directory: &Path) -> Self {
+        let mut cfg = self.clone();
+        let port = simulator::port(directory);
+        cfg.arm.driver = Driver::Feetech;
+        cfg.arm.mujoco = None;
+        cfg.arm.feetech = Some(Servos::on(
+            port.to_string_lossy().into_owned(),
+            simulator::calibration(directory),
+        ));
+        cfg.arm.table = Some(simulator::table(directory));
+        for camera in cfg.cameras.values_mut() {
+            if camera.driver == CameraDriver::Mujoco {
+                camera.driver = CameraDriver::Socket;
+                camera.device = Some(simulator::camera(directory));
+            }
+        }
+        cfg
     }
 
     /// What is different in `new`, by the names in the file: what a running
@@ -1049,6 +1154,48 @@ mod tests {
         assert!(cfg.arm.servos().unwrap().is_some());
         let bad = SO101.replace("\"feetech\"", "\"fake\"");
         assert!(parse(&bad).unwrap_err().to_string().contains("fake"));
+    }
+
+    #[test]
+    fn mistakes_about_the_simulation_are_refused() {
+        const MUJOCO: &str = include_str!("../../../configs/daemon/mujoco.toml");
+        assert!(parse(MUJOCO).unwrap().arm.servos().unwrap().is_none());
+        let arm = "driver = \"mujoco\"\nhome";
+        let camera = "[cameras.front]\ndriver = \"mujoco\"\n";
+        let second = "[cameras.side]\ndriver = \"mujoco\"\nwidth = 64\nheight = 48\n";
+        for (from, to, about) in [
+            (arm, "driver = \"feetech\"\nhome", "arm.mujoco"),
+            (
+                arm,
+                "table = \"t.json\"\ndriver = \"mujoco\"\nhome",
+                "table",
+            ),
+            (
+                arm,
+                "fake_start = [0, 0, 0, 0, 0, 0]\ndriver = \"mujoco\"\nhome",
+                "fake_start",
+            ),
+            ("[arm.mujoco]\n", "[arm.mujoco]\nport = 1\n", "port"),
+            (
+                camera,
+                &format!("{camera}device = \"/dev/video0\"\n"),
+                "no device",
+            ),
+            (
+                camera,
+                "[cameras.front]\ndriver = \"socket\"\n",
+                "device is missing",
+            ),
+            (camera, &format!("{second}{camera}"), "one camera"),
+        ] {
+            assert!(MUJOCO.contains(from), "{from}");
+            let e = parse(&MUJOCO.replace(from, to)).unwrap_err().to_string();
+            assert!(e.contains(about), "{e}");
+        }
+        let e = parse(&format!("{EXAMPLE}\n{second}"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the arm has not"), "{e}");
     }
 
     #[test]

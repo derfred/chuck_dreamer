@@ -145,17 +145,17 @@ impl Session {
 }
 
 impl Daemon {
-    /// Take over the arm and hold it.
+    /// Take over the arm and hold it. `table`: from arm to table coordinates.
     pub fn start(
         cfg: Config,
         backend: Box<dyn Backend>,
+        table: Option<Isometry3<f64>>,
         cameras: Cameras,
         leader: Option<Arc<Leader>>,
         recorder: Recorder,
     ) -> Result<Arc<Self>, Error> {
         let recorder = Arc::new(recorder);
         let fk = cfg.fk()?;
-        let table = cfg.arm.table()?;
         let [lower, upper, home] =
             [&cfg.arm.lower, &cfg.arm.upper, &cfg.arm.home].map(|q| positioning(q));
         let ik = Ik::new(fk.clone(), lower, upper, home);

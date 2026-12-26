@@ -155,13 +155,21 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
 ## In MuJoCo
 
 ```bash
-uv run python main.py simulate                 # --viewer for a window, -o seed=7 for another scene
+uv sync                                        # once
 cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/mujoco.toml
 uv run python main.py drive --policy figure_eight
 ```
 
-The simulation is a serial port with six servos and a camera. The daemon drives it
-with the same code as the real arm, and policies cannot tell the difference. The
+With `driver = "mujoco"` for the arm, and for a camera if there is to be one, the
+daemon starts the simulation itself, and ends it when it ends. `[arm.mujoco]` says
+which Python has the project installed, and optionally the scene's `seed`, a
+`viewer`, and `options` of the project's own config. If the simulation ends early,
+such as by closing its window, the arm is lost, and `chuckd` has to be restarted.
+
+The simulation is a process with six servos on a serial port and a camera. The
+daemon drives it with the same code as the real arm, and policies cannot tell the
+difference. `python main.py simulate` runs it alone, for a daemon whose config has
+the drivers `feetech` and `socket`. The
 arm has weight: it sags a little, falls when it goes limp, and pushes objects.
 Everything stands still until the daemon first gives the servos torque.
 

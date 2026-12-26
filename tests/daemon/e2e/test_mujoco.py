@@ -1,10 +1,16 @@
-"""The robot that ``main.py simulate`` simulates, which the daemon and policies
-take for a real one: an arm with weight, on a serial port, and a camera."""
+"""The robot in MuJoCo, which the daemon and policies take for a real one: an arm
+with weight, on a serial port, and a camera. Most tests run the simulation
+themselves, to look into it; for the last ones the daemon does."""
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
 import time
 import tomllib
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,6 +23,8 @@ CONFIG = tomllib.loads((ROOT / "configs/daemon/mujoco.toml").read_text())
 ARM    = CONFIG["arm"]
 # In front of the arm and above the objects.
 READY  = [0.0, -0.6, 0.6, 1.2, 0.0, 0.3]
+URDF   = str(ROOT / "assets/urdf/SO101/so101_new_calib.urdf")
+CAMERA = {**CONFIG["cameras"]["front"], "width": 160, "height": 120}
 SAG    = 0.06               # rad; its servos are only so stiff
 
 
@@ -28,9 +36,9 @@ def robot(start, tmp_path):
   def make(at=READY, *options) -> Rig:
     sim = SimRobot(tmp_path / "sim", at, (ARM["lower"][5], ARM["upper"][5]), "--size", "160x120", *options)
     made.append(sim)
-    arm = {**ARM, "urdf": str(ROOT / "assets/urdf/SO101/so101_new_calib.urdf"), "table": str(sim.directory / "table.json"),
-           "feetech": {**ARM["feetech"], "port": str(sim.port), "calibration": str(sim.calibration)}}
-    camera = {**CONFIG["cameras"]["front"], "device": str(sim.camera), "width": 160, "height": 120}
+    arm = {**{k: v for k, v in ARM.items() if k != "mujoco"}, **sim.config(), "urdf": URDF,
+           "table": str(sim.directory / "table.json")}
+    camera = {**CAMERA, "driver": "socket", "device": str(sim.camera)}
     rig = Rig(start(arm=arm, cameras={"front": camera}, safety=CONFIG["safety"]), sim)
     rig.within = SAG
     # Gravity and contact push it about, past what it was told to do.
@@ -104,3 +112,69 @@ def test_the_projects_policies_run_on_it_from_the_rest_pose(robot):
   rig.drive("--policy", "go_to_pose", "--duration", "5", "--no-log", "--camera", "front", options=[
     f"policies.policy.params.q_goal={READY}", "policies.policy.params.duration_s=3"]).ends()
   np.testing.assert_allclose(rig.watch.now.q, READY, atol=SAG)
+
+
+# -- started by the daemon -------------------------------------------------------------
+
+@pytest.fixture
+def simulating(start):
+  """``simulating(**arm_mujoco)``: a daemon with the example config, which starts the simulation."""
+  def make(**mujoco):
+    arm = {**ARM, "urdf": URDF, "mujoco": {"python": sys.executable, "seed": 7, **mujoco}}
+    return start(arm=arm, cameras={"front": CAMERA}, safety=CONFIG["safety"])
+  return make
+
+
+def simulators(chuckd) -> list[int]:
+  """The daemon's own children."""
+  found = subprocess.run(["pgrep", "-P", str(chuckd.process.pid)], stdout=subprocess.PIPE, text=True)
+  return [int(pid) for pid in found.stdout.split()]
+
+
+def running(pid: int) -> bool:
+  """Not just waiting for somebody to take note of its end."""
+  try:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+  except FileNotFoundError:
+    return False
+
+
+def test_the_daemon_starts_the_simulation_and_policies_run_on_it(simulating):
+  chuckd = simulating()
+  rig    = Rig(chuckd)
+  try:
+    rig.drive("--policy", "go_to_pose", "--duration", "5", "--no-log", "--camera", "front", options=[
+      f"policies.policy.params.q_goal={READY}", "policies.policy.params.duration_s=3"]).ends()
+    np.testing.assert_allclose(rig.watch.now.q, READY, atol=SAG)
+    info = rig.operator.info
+    assert info["arm"]["driver"] == "mujoco" and "tip/table" in info["modalities"]
+    assert rig.operator.observe(["camera/front"])["camera/front"].std() > 10
+    rig.operator.reload()              # what it is driven like is no change of the config
+  finally:
+    rig.pushed = True
+    rig.close()
+
+
+@pytest.mark.parametrize("end", ["stop", "kill"])
+def test_the_simulation_ends_with_the_daemon(simulating, end):
+  chuckd = simulating()
+  (pid,) = simulators(chuckd)
+  getattr(chuckd, end)()
+  wait_until(lambda: not running(pid), "the simulation to end")
+
+
+def test_a_simulation_that_does_not_start_keeps_the_daemon_from_starting(simulating, capfd):
+  with pytest.raises(AssertionError, match="chuckd ended"):
+    simulating(options=["env.no_such_key=1"])
+  said = capfd.readouterr().err
+  assert "no_such_key" in said and "it did not start" in said
+
+
+def test_the_arm_is_lost_when_the_simulation_ends(simulating, capfd):
+  chuckd = simulating()
+  (pid,) = simulators(chuckd)
+  os.kill(pid, signal.SIGKILL)
+  with chuckd.connect() as operator:
+    wait_until(lambda: operator.status()["estop"], "the daemon to give the arm up")
+  said = []
+  wait_until(lambda: said.append(capfd.readouterr().err) or "the simulator has ended" in "".join(said), "the reason")
