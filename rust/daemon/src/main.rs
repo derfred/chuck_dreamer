@@ -7,6 +7,7 @@ use chuckd::config::{Config, Error};
 use chuckd::log::Log;
 use chuckd::recording::{CONFIG, Recorder};
 use chuckd::session::Daemon;
+use chuckd::simulator::Simulator;
 use chuckd::{arm, camera, http, leader, server};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -31,6 +32,11 @@ fn run(config: &Path) -> Result<(), Error> {
     let socket = cfg.server.socket.clone();
     // Before the arm is touched, so that a second daemon leaves it alone.
     server::refuse_second(&socket)?;
+    // Before the signals: until the arm is there, Ctrl-C may end us on the spot,
+    // and the simulator with us.
+    let simulator = Simulator::start(&cfg)?;
+    let hardware = simulator.as_ref().map(|s| s.hardware(&cfg));
+    let hardware = hardware.as_ref().unwrap_or(&cfg);
     // From here on a signal ends us in order rather than on the spot.
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
@@ -46,15 +52,16 @@ fn run(config: &Path) -> Result<(), Error> {
     let http = (cfg.http.as_ref())
         .map(|h| Ok::<_, Error>((http::bind(h)?, h.token()?)))
         .transpose()?;
-    let cameras = camera::open(&cfg.cameras)?;
+    let cameras = camera::open(&hardware.cameras)?;
     let leader = leader::open(&cfg)?;
-    let backend = arm::open(&cfg.arm)?;
+    let table = hardware.arm.table()?;
+    let backend = arm::open(&hardware.arm)?;
     let about = BTreeMap::from([
         (CONFIG.into(), cfg.text.clone()),
         ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
     ]);
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
-    let daemon = Daemon::start(cfg, backend, cameras, leader, recorder)?;
+    let daemon = Daemon::start(cfg, backend, table, cameras, leader, recorder)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
     if let Some((listener, token)) = network {
         server::listen_on_network(daemon.clone(), listener, token)?;
