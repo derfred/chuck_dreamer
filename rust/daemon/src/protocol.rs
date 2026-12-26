@@ -139,6 +139,37 @@ pub struct Log {
     pub arrays: BTreeMap<String, Array>,
     #[serde(default)]
     pub text: BTreeMap<String, String>,
+    /// What the policy said, not only about this observation.
+    #[serde(default)]
+    pub lines: Vec<Line>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Line {
+    pub level: Level,
+    pub text: String,
+    /// How long ago, since the clocks may be those of two computers.
+    #[serde(default)]
+    pub age_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
