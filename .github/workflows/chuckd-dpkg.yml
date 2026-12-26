@@ -59,7 +59,7 @@ jobs:
         run: |
           gpg --batch --passphrase "" --quick-generate-key test
           mkdir /tmp/repo
-          src/fessel/pi/deploy/apt/build-apt-repo.sh /tmp/repo rust/dist/*.deb
+          bash src/fessel/pi/deploy/apt/build-apt-repo.sh /tmp/repo rust/dist/*.deb
           echo "deb [signed-by=/tmp/repo/fessel-archive-keyring.gpg] file:/tmp/repo stable main" \
             > /etc/apt/sources.list.d/fessel.list
           apt-get update
