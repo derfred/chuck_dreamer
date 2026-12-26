@@ -1,25 +1,26 @@
-# chuckd with the robot that `python main.py simulate` simulates in MuJoCo. To the
-# daemon and to policies it is a real one, on a serial port, with a camera.
+# chuckd with a robot in MuJoCo, which it starts by itself (after `uv sync`). Policies
+# cannot tell it from the real one.
 #   cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/mujoco.toml
 
 [server]
 socket = "/tmp/chuckd.sock"
 
 [arm]
-driver = "feetech"
+driver = "mujoco"
 home  = [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]
 lower = [-1.92, -1.74, -1.69, -1.65, -2.74, -0.174]
 upper = [1.92, 1.74, 1.57, 1.65, 2.79, 1.75]
 urdf  = "../../assets/urdf/SO101/so101_new_calib.urdf"
-table = "/tmp/chuck-sim/table.json"
 
-[arm.feetech]
-port = "/tmp/chuck-sim/port"
-calibration = "/tmp/chuck-sim/calibration.json"
+# One of the training scenes. It says where the table is.
+[arm.mujoco]
+python = "../../.venv/bin/python"
+# seed = 7                        # always the same scene, not a new one every time
+# viewer = true                   # show it in a window; on a Mac with .venv/bin/mjpython
+# options = ["env.KEY=VALUE"]     # more about the scene, as in configs/base/env.yaml
 
 [cameras.front]
-driver = "socket"
-device = "/tmp/chuck-sim/camera"
+driver = "mujoco"
 width  = 640
 height = 480
 description = "the scene's main camera"

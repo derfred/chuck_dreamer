@@ -96,7 +96,7 @@ REMOVED_KEYS: dict[str, str] = {
   "runtime.control_loop":  "the daemon's config has the limits, under [safety] (configs/daemon/)",
   "runtime.sensors":       "the daemon's config has the cameras (configs/daemon/)",
   "runtime.status_server": "the daemon's config has it, under [http] (configs/daemon/)",
-  "runtime.viewer":        "`main.py simulate --viewer` shows the simulation",
+  "runtime.viewer":        "the daemon's config has it, under [arm.mujoco] (configs/daemon/mujoco.toml)",
   "runtime.logging.dir":   "the daemon's config has it, under [recording] (configs/daemon/)",
   "runtime.fk":            "the daemon's config has the arm (configs/daemon/)",
   "runtime":               "what is left of it is called `policies`",

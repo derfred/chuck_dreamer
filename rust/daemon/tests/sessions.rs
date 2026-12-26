@@ -76,8 +76,15 @@ impl Rig {
             jammed: Arc::default(),
         };
         let recorder = Recorder::new(Arc::new(Quiet), None, BTreeMap::new());
-        let daemon =
-            Daemon::start(cfg, Box::new(arm.clone()), Cameras::new(), None, recorder).unwrap();
+        let daemon = Daemon::start(
+            cfg,
+            Box::new(arm.clone()),
+            None,
+            Cameras::new(),
+            None,
+            recorder,
+        )
+        .unwrap();
         Self { daemon, arm }
     }
 
