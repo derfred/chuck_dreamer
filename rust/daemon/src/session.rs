@@ -17,7 +17,7 @@ use chuck_rt_core::control::{Backend, ControlLoop};
 use chuck_rt_core::fk::{ArmFk, TipModel};
 use chuck_rt_core::mode::{ClearError, ControlMode};
 use chuck_rt_core::state::{ControlState, faults};
-use chuck_rt_core::telemetry::{Event, Sink};
+use chuck_rt_core::telemetry::{Event, Sink as _};
 
 use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
@@ -26,6 +26,7 @@ use crate::protocol::{
     Estop, EstopInfo, Fault, Log, Modality, Observation, Observe, Refusal, Reply, Request, Sample,
     SessionInfo, SessionStart, SessionStarted, Status, VERSION,
 };
+use crate::recording::{Acted, Observed as Seen, Recorder};
 
 /// Longest wait for the control loop to follow a request.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -44,7 +45,7 @@ pub struct Daemon {
     control: ControlLoop,
     channel: Arc<Channel>,
     cameras: Cameras,
-    sink: Arc<dyn Sink>,
+    recorder: Arc<Recorder>,
     state: Mutex<State>,
 }
 
@@ -66,6 +67,7 @@ struct Session {
     since: f64,
     /// When its client last sent anything.
     heard: f64,
+    recording: Option<String>,
     modalities: Vec<String>,
     max_observation_age_s: f64,
     paused_at: Option<f64>,
@@ -96,8 +98,9 @@ impl Daemon {
         cfg: Config,
         backend: Box<dyn Backend>,
         cameras: Cameras,
-        sink: Arc<dyn Sink>,
+        recorder: Recorder,
     ) -> Result<Arc<Self>, Error> {
+        let recorder = Arc::new(recorder);
         let fk = cfg.fk()?;
         let profile = cfg.safety.default.clone();
         let limits = cfg.limits(&profile, 1.0 / cfg.control.rate_hz, &fk)?;
@@ -106,7 +109,7 @@ impl Daemon {
             cfg.control_loop(&fk),
             limits,
             Arc::clone(&channel),
-            Arc::clone(&sink),
+            recorder.clone(),
         );
         control.modes().request_brake();
         control.start(backend)?;
@@ -116,7 +119,7 @@ impl Daemon {
             control,
             channel,
             cameras,
-            sink,
+            recorder,
             state: Mutex::new(State {
                 session: None,
                 last: None,
@@ -151,7 +154,9 @@ impl Daemon {
             self.end(&mut st, "the daemon is shutting down");
         }
         self.settle();
-        self.control.stop(Duration::from_secs(5))
+        let stopped = self.control.stop(Duration::from_secs(5));
+        self.recorder.close();
+        stopped
     }
 
     /// The state, with a session that has become void already ended.
@@ -174,6 +179,7 @@ impl Daemon {
         self.control.modes().request_brake();
         if let Some(s) = st.session.take() {
             self.event("session_end", format!("{} ({}): {reason}", s.id, s.client));
+            self.recorder.end();
             st.last = Some(EndedSession {
                 id: s.id,
                 client: s.client,
@@ -183,7 +189,7 @@ impl Daemon {
     }
 
     fn event(&self, name: &'static str, detail: String) {
-        self.sink
+        self.recorder
             .event(Event::now(name, self.control.ticks(), detail));
     }
 
@@ -263,7 +269,7 @@ impl Daemon {
     fn check_cameras(&self, wanted: &[String]) -> Result<(), Fault> {
         let now = clock::monotonic();
         for (name, camera) in &self.cameras {
-            if wanted.contains(name) && camera.sample(now).is_none() {
+            if wanted.contains(name) && camera.frame(now).is_none() {
                 let why = camera.status().trouble;
                 let why = why.unwrap_or_else(|| "its last one is too old".into());
                 let message = format!("{name} has no image: {why}");
@@ -289,10 +295,6 @@ impl Daemon {
         if r.action_space != ActionSpace::Joints {
             let message = "this daemon takes only the action space joints";
             return Err(Fault::new(Code::ActionSpaceUnavailable, message));
-        }
-        if r.recording.enabled {
-            let message = "this daemon cannot record";
-            return Err(Fault::new(Code::RecordingUnavailable, message));
         }
         let (rate, fastest) = (r.policy_rate_hz, self.cfg.control.rate_hz);
         // Written so that NaN fails it.
@@ -328,8 +330,22 @@ impl Daemon {
             return Err(Fault::new(Code::OutsideWorkspace, message));
         }
 
+        let recording = if r.recording.enabled {
+            let about = [
+                ("client", r.client.clone()),
+                ("profile", name.clone()),
+                ("policy_rate_hz", rate.to_string()),
+                ("modalities", r.modalities.join(", ")),
+            ];
+            let about = about.map(|(k, v)| (format!("session_{k}"), v)).into();
+            let started = self.recorder.start(&r.recording, about);
+            Some(started.map_err(|e| Fault::new(Code::RecordingUnavailable, e.to_string()))?)
+        } else {
+            None
+        };
         self.channel.clear_setpoint();
         (self.control.resume_with(limits))
+            .inspect_err(|_| self.recorder.end())
             .map_err(|e| Fault::new(Code::Estopped, e.to_string()))?;
         let now = clock::monotonic();
         st.profile.clone_from(name);
@@ -341,6 +357,7 @@ impl Daemon {
             client: r.client,
             since: now,
             heard: now,
+            recording: recording.clone(),
             modalities: r.modalities,
             max_observation_age_s: profile.max_observation_age_s,
             paused_at: None,
@@ -353,7 +370,7 @@ impl Daemon {
             profile: name.clone(),
             q,
             home: self.cfg.arm.home.to_vec(),
-            recording: None,
+            recording,
         })
     }
 
@@ -387,7 +404,7 @@ impl Daemon {
                 let q = std::array::from_fn(|i| state.q[i]);
                 Array::vector(self.fk.tip(&q).as_slice())
             }
-            camera => return self.cameras.get(camera)?.sample(now),
+            _ => return None,
         };
         let value = Arc::new(value);
         let age_s = (now - state.now).max(0.0) + state.q_age;
@@ -416,6 +433,7 @@ impl Daemon {
                 id: s.id,
                 client: s.client.clone(),
                 held_s: now - s.since,
+                recording: s.recording.clone(),
             }),
             last_session: st.last.clone(),
             estop: latch.map(|l| EstopInfo {
@@ -561,7 +579,7 @@ impl Client {
             }
             Request::Observe(r) => self.observe(r).map(Reply::Observe),
             Request::Act(r) => self.act(r).map(Reply::Act),
-            Request::Log(r) => self.log(&r).map(|()| Reply::Done {}),
+            Request::Log(r) => self.log(r).map(|()| Reply::Done {}),
             Request::SessionEnd(r) => self.end_session(r.force).map(|()| Reply::Done {}),
             Request::Pause => d.pause().map(status),
             Request::Resume => d.resume().map(status),
@@ -632,11 +650,25 @@ impl Client {
 
         let wanted = wanted.unwrap_or_else(|| d.discovery().modalities.into_keys().collect());
         let (mut data, mut missing) = (BTreeMap::new(), Vec::new());
+        let mut seen = Seen {
+            id: next,
+            t_mono: now,
+            vectors: Vec::new(),
+            images: Vec::new(),
+        };
         for m in wanted {
-            match d.sample(&m, &state, now) {
-                Some(sample) => drop(data.insert(m, sample)),
-                None => missing.push(m),
+            if let Some(frame) = d.cameras.get(&m).and_then(|c| c.frame(now)) {
+                data.insert(m.clone(), frame.sample(now));
+                seen.images.push((m, frame));
+            } else if let Some(sample) = d.sample(&m, &state, now) {
+                seen.vectors.push((m.clone(), Arc::clone(&sample.value)));
+                data.insert(m, sample);
+            } else {
+                missing.push(m);
             }
+        }
+        if mine.is_some() && !paused {
+            d.recorder.observed(seen);
         }
         Ok(Observation {
             obs: mine.map(|_| next),
@@ -651,6 +683,24 @@ impl Client {
     }
 
     fn act(&self, r: Act) -> Result<ActResult, Fault> {
+        let (obs, target) = (r.obs, [("q", r.q.clone())]);
+        let (result, at) = self.act_on(r)?;
+        let now = clock::monotonic();
+        let refused = result.reason.map(|r| format!("{r:?}"));
+        self.daemon.recorder.acted(Acted {
+            obs,
+            t_mono: now,
+            latency_s: at.map_or(f64::NAN, |at| now - at),
+            target: (target.into_iter())
+                .filter_map(|(name, v)| Some((name, v?)))
+                .collect(),
+            refused,
+        });
+        Ok(result)
+    }
+
+    /// Also when the observation was made that it answers, if that is known.
+    fn act_on(&self, r: Act) -> Result<(ActResult, Option<f64>), Fault> {
         let mut st = self.daemon.state();
         let (issued, seq) = (st.observations, st.setpoints + 1);
         let Some(session) = self.holds(&mut st) else {
@@ -677,14 +727,15 @@ impl Client {
             ik_error_m: None,
         };
         if session.paused_at.is_some() {
-            return Ok(refused(Refusal::Paused));
+            return Ok((refused(Refusal::Paused), None));
         }
         let now = clock::monotonic();
-        let answers = (session.observed.iter())
-            .find(|o| o.id == r.obs)
+        let named = session.observed.iter().find(|o| o.id == r.obs);
+        let named_at = named.map(|o| o.at);
+        let answers = named
             .filter(|o| o.id > session.acted_on && now - o.at <= session.max_observation_age_s);
         let Some(&Observed { id, at, t }) = answers else {
-            return Ok(refused(Refusal::StaleObservation));
+            return Ok((refused(Refusal::StaleObservation), named_at));
         };
         session.acted_on = id;
         st.setpoints = seq;
@@ -694,15 +745,16 @@ impl Client {
             t_obs: t,
             t_created: at,
         });
-        Ok(ActResult {
+        let done = ActResult {
             accepted: true,
             reason: None,
             ik_error_m: None,
-        })
+        };
+        Ok((done, Some(at)))
     }
 
-    /// Checked, but dropped until there are recordings.
-    fn log(&self, r: &Log) -> Result<(), Fault> {
+    /// Into the recording, if there is one.
+    fn log(&self, r: Log) -> Result<(), Fault> {
         let mut st = self.daemon.state();
         if self.holds(&mut st).is_none() {
             return Err(self.holds_nothing(&st));
@@ -712,7 +764,11 @@ impl Client {
             return Err(Fault::new(Code::BadRequest, message));
         }
         match r.arrays.iter().find(|(_, a)| !a.is_consistent()) {
-            None => Ok(()),
+            None => {
+                drop(st);
+                self.daemon.recorder.logged(r);
+                Ok(())
+            }
             Some((name, _)) => {
                 let message = format!("the data of array {name:?} does not fill its shape");
                 Err(Fault::new(Code::BadRequest, message))

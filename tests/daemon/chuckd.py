@@ -58,6 +58,7 @@ class Chuckd:
     config      = example()
     config["server"]["socket"] = str(self.sock)
     config["arm"]["urdf"]      = str((EXAMPLE.parent / config["arm"]["urdf"]).resolve())
+    config["recording"]["dir"] = str(directory / "recordings")
     self.config = _merge(config, overrides or {})
     self.file.write_text(_toml(self.config))
     self.process: subprocess.Popen[bytes] | None = None

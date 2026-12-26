@@ -45,16 +45,31 @@ pub struct Camera {
 
 #[derive(Default)]
 struct Latest {
-    frame: Option<Frame>,
+    frame: Option<Arc<Frame>>,
     /// What went wrong since that frame.
     trouble: Option<String>,
     bad: u32,
 }
 
-struct Frame {
+pub struct Frame {
     /// When it was taken, on `clock::monotonic`.
-    at: f64,
-    image: Arc<Array>,
+    pub at: f64,
+    pub image: Arc<Array>,
+    /// As the camera sent it, if it was a JPEG: far smaller, to be kept.
+    pub jpeg: Option<Vec<u8>>,
+}
+
+impl Frame {
+    fn age(&self, now: f64) -> f64 {
+        (now - self.at).max(0.0)
+    }
+
+    pub fn sample(&self, now: f64) -> Sample {
+        Sample {
+            age_s: self.age(now),
+            value: Arc::clone(&self.image),
+        }
+    }
 }
 
 /// A frame as the camera delivers it.
@@ -122,21 +137,17 @@ impl Camera {
     }
 
     /// The latest frame, unless it is too old to pass for the present.
-    pub fn sample(&self, now: f64) -> Option<Sample> {
+    pub fn frame(&self, now: f64) -> Option<Arc<Frame>> {
         let latest = self.latest();
         let frame = latest.frame.as_ref()?;
-        let age_s = (now - frame.at).max(0.0);
-        (age_s <= self.cfg.stale_after_s).then(|| Sample {
-            age_s,
-            value: Arc::clone(&frame.image),
-        })
+        (frame.age(now) <= self.cfg.stale_after_s).then(|| Arc::clone(frame))
     }
 
     pub fn status(&self) -> CameraStatus {
         let latest = self.latest();
         let now = clock::monotonic();
         CameraStatus {
-            age_s: latest.frame.as_ref().map(|f| (now - f.at).max(0.0)),
+            age_s: latest.frame.as_ref().map(|f| f.age(now)),
             trouble: latest.trouble.clone(),
         }
     }
@@ -162,7 +173,8 @@ impl Camera {
                 }
                 latest.bad = 0;
                 let image = Arc::new(image);
-                latest.frame = Some(Frame { at, image });
+                let jpeg = (raw.fourcc == *b"MJPG").then(|| with_tables(raw.data));
+                latest.frame = Some(Arc::new(Frame { at, image, jpeg }));
                 true
             }
             Err(e) => {
@@ -283,6 +295,23 @@ fn yuv_to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
         (y + 516 * u) >> 8,
     ]
     .map(|c| u8::try_from(c.clamp(0, 255)).unwrap_or(u8::MAX))
+}
+
+/// The tables that a JPEG without any relies on (JPEG standard, annex K.3).
+const HUFFMAN_TABLES: &[u8] = include_bytes!("standard.dht");
+
+/// Many cameras leave them out, but not every reader knows them.
+fn with_tables(jpeg: &[u8]) -> Vec<u8> {
+    let mut at = 2;
+    // Along the segments of the header, up to the image itself.
+    while let Some(&[0xff, marker, hi, lo]) = jpeg.get(at..at + 4) {
+        match marker {
+            0xc4 => return jpeg.to_vec(),
+            0xda => return [&jpeg[..at], HUFFMAN_TABLES, &jpeg[at..]].concat(),
+            _ => at += 2 + usize::from(u16::from_be_bytes([hi, lo])),
+        }
+    }
+    jpeg.to_vec()
 }
 
 fn decode_jpeg(data: &[u8]) -> Result<Array, String> {

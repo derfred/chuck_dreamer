@@ -1,5 +1,6 @@
 //! Sessions and what ends them, against an arm whose failures are staged.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use chuckd::protocol::{
     Act, ActResult, ActionSpace, Code, Estop, Fault, Hello, Observation, Observe, Recording,
     Refusal, Release, Reply, Request, SessionEnd, SessionStart, SessionStarted, Status,
 };
+use chuckd::recording::Recorder;
 use chuckd::session::{Client, Daemon};
 
 const CONFIG: &str = include_str!("../../../configs/daemon/fake.toml");
@@ -70,8 +72,8 @@ impl Rig {
             unplugged: Arc::default(),
             jammed: Arc::default(),
         };
-        let daemon =
-            Daemon::start(cfg, Box::new(arm.clone()), Cameras::new(), Arc::new(Quiet)).unwrap();
+        let recorder = Recorder::new(Arc::new(Quiet), None, BTreeMap::new());
+        let daemon = Daemon::start(cfg, Box::new(arm.clone()), Cameras::new(), recorder).unwrap();
         Self { daemon, arm }
     }
 

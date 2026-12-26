@@ -35,6 +35,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
       - name: Rust daemon (fmt, clippy, test)
         working-directory: rust
         run: |
@@ -78,6 +82,11 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --group dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: e2e
 
       - name: Build chuckd
         working-directory: rust

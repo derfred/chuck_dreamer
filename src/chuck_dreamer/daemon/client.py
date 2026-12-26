@@ -87,7 +87,7 @@ class Daemon:
     modalities: Sequence[str] = ("joints",),
     action_space: str = "joints",
     profile: str | None = None,
-    recording: Mapping[str, Any] | None = None,
+    recording: bool | Mapping[str, Any] = False,
   ) -> Arm:
     """Take control of the arm.
 
@@ -97,13 +97,14 @@ class Daemon:
 
     ``client`` is a name for operators to see. ``profile`` is one of
     ``info["safety_profiles"]``, or ``None`` for the daemon's default.
-    ``recording`` has ``enabled`` and optionally ``prefix`` and ``metadata``, a
-    map of strings.
+    ``recording`` is whether the daemon records the session, or a map with a
+    ``prefix`` for its name and ``metadata``, a map of strings to keep with it.
     """
+    record = {"enabled": True, **recording} if isinstance(recording, Mapping) else {"enabled": bool(recording)}
     started = self.request(
       "session.start", client=client, profile=profile, action_space=action_space,
       policy_rate_hz=rate_hz, modalities=list(modalities),
-      recording={"enabled": False} if recording is None else dict(recording))
+      recording=record)
     return Arm(self, started, rate_hz)
 
   def observe(self, modalities: Sequence[str] | None = None) -> Observation:
@@ -205,7 +206,11 @@ class Arm:
     return ActResult(accepted=r["accepted"], reason=r["reason"], ik_error_m=r["ik_error_m"])
 
   def log(self, obs: Observation, **metrics: Any) -> None:
-    """Add numbers, strings and arrays about ``obs`` to the recording."""
+    """Add numbers, strings and arrays about ``obs`` to the recording.
+
+    They appear there as ``metrics/<name>``: vectors as curves, ``(height, width,
+    3)`` of ``uint8`` as an image, other arrays as tensors.
+    """
     scalars: dict[str, float] = {}
     text:    dict[str, str]   = {}
     arrays:  dict[str, Any]   = {}

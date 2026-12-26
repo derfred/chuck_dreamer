@@ -38,6 +38,8 @@ pub struct Config {
     #[serde(default)]
     pub control: Control,
     pub safety: Safety,
+    #[serde(default)]
+    pub recording: Recording,
     /// The camera `x` is offered as the modality `camera/x`.
     #[serde(default)]
     pub cameras: BTreeMap<String, Camera>,
@@ -386,6 +388,13 @@ fn positive(name: &str, v: f64) -> Result<(), Error> {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recording {
+    /// Where the sessions that ask for it are recorded; without it, none are.
+    pub dir: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
@@ -471,6 +480,7 @@ impl Config {
         if let Some(servos) = &mut cfg.arm.feetech {
             servos.calibration = dir.join(&servos.calibration);
         }
+        cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
             camera.device = dir.join(&camera.device);
         }

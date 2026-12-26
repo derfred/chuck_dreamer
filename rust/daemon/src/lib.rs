@@ -9,5 +9,6 @@ pub mod camera;
 pub mod config;
 pub mod log;
 pub mod protocol;
+pub mod recording;
 pub mod server;
 pub mod session;
