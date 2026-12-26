@@ -24,8 +24,8 @@ wherever you leave it, unless you say ``--stay-limp``.
 
           At the end it also writes poses to try the box with, next to --out:
 
-            python main.py -c bench_box_walls.yaml drive    # stops short of each
-            python main.py -c bench_box_reach.yaml drive    # gets to each
+            python examples/poses.py bench_box_walls.json    # stops short of each
+            python examples/poses.py bench_box_reach.json    # gets to each
 
           Points are kept in --out (JSON) at once. The same --out goes on with
           them.
@@ -115,19 +115,8 @@ def poses_to_try(points: list[dict[str, Any]]) -> dict[str, list[list[float]]]:
 def write_poses(points: list[dict[str, Any]], out: Path) -> None:
   for name, poses in poses_to_try(points).items():
     if poses:
-      rows = "\n".join("        - [" + ", ".join(f"{v:.4f}" for v in q) + "]" for q in poses)
-      path = out.with_name(f"{out.stem}_{name}.yaml")
-      path.write_text(f"""# Joint poses found by probe_box.py, rad.
-policies:
-  policy:
-    target: "chuck_dreamer.policies.sources:PoseSequence"
-    params:
-      relative: false
-      move_s: 6.0
-      hold_s: 3.0
-      poses:
-{rows}
-""")
+      path = out.with_name(f"{out.stem}_{name}.json")
+      path.write_text(json.dumps([[round(v, 4) for v in q] for q in poses], indent=1) + "\n")
       print(f"# {name}: {path}")
 
 

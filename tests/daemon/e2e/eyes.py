@@ -1,4 +1,4 @@
-"""Things that ``main.py drive`` loads by import path."""
+"""Policies and perception for the scripts of tests."""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ class BarFinder:
 class LookAtBar:
   """Turns the arm to where the bar is."""
 
+  requires: tuple[str, ...] = ("bar",)
+
   def __init__(self, gain: float = 0.5) -> None:
     self.gain = gain
 
@@ -43,6 +45,7 @@ class LookAtBar:
 class Mislabelled(LookAtBar):
   """Says it sends the position of the tip, but sends joints."""
 
+  requires = ()
   action_space = "cartesian/arm"
 
   def act(self, obs) -> Action:
@@ -51,6 +54,8 @@ class Mislabelled(LookAtBar):
 
 class Slow(LookAtBar):
   """Thinks for longer than an observation is good for."""
+
+  requires = ()
 
   def act(self, obs) -> Action:
     import time
