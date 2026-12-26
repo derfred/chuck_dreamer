@@ -305,7 +305,7 @@ impl Daemon {
         modalities.extend((self.leader.iter()).map(|l| (leader::MODALITY.into(), l.modality())));
         Discovery {
             protocol: VERSION,
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::VERSION,
             arm: ArmInfo {
                 driver: arm.driver.as_str(),
                 joints: JOINTS.to_vec(),

@@ -185,6 +185,33 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
   `lost_after_s` the control loop fails: there is no reconnecting, since servos
   that were without power have lost their torque and settings.
 
+## As a service
+
+A fessel release also publishes `chuckd` as a Debian package, with the same
+version, for arm64 and amd64 (Ubuntu 22.04, Debian 12 and later). Once the
+computer at the arm has fessel's apt repository
+(`src/fessel/pi/deploy/apt/README.md`):
+
+```bash
+sudo apt install chuckd
+sudoedit /etc/chuckd/chuckd.toml             # port, calibration, rest pose, box
+sudo systemctl enable --now chuckd@$USER
+journalctl -fu chuckd@$USER
+```
+
+- It runs as that user, who is the only one who can connect to its socket, and
+  need not be in the groups `dialout` and `video`. Recordings go to
+  `/var/lib/chuckd`.
+- Installing and upgrading neither starts nor restarts it, since the arm goes limp
+  when it ends. After an upgrade, support the arm or send it home, then
+  `sudo systemctl restart chuckd@$USER`. **Removing the package stops it, and the
+  arm drops.**
+- After a crash, or while the arm or a camera is missing, it is started again every
+  5 s. An arm that was moving holds where it was.
+- `chuckd --version`, `GET /healthz` and `python -m chuck_dreamer.daemon --json info` say
+  which version runs. One built by hand says `dev`.
+- `deploy/dpkg/build-dpkg.sh` builds the package for the computer it runs on.
+
 ## In MuJoCo
 
 ```bash

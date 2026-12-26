@@ -1,0 +1,14 @@
+Package: chuckd
+Version: @VERSION@
+Section: misc
+Priority: optional
+Architecture: @ARCH@
+Depends: @DEPENDS@
+Maintainer: Fessel <noreply@example.com>
+Description: daemon that owns an SO-101 robot arm and its cameras
+ chuckd runs the control loop of the arm, keeps it within its safety limits,
+ reads the cameras, records, and serves policies over a socket. It has the
+ version of the fessel release it belongs to.
+ .
+ Installing it does not start it: first set up /etc/chuckd/chuckd.toml, then
+ run systemctl enable --now chuckd@USER.

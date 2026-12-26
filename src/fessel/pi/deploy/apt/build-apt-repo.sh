@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build/refresh the signed Fessel apt repo (suite=stable, components main +
-# prerelease, arch all + arm64) using apt-ftparchive + gpg. ACCUMULATES: new
+# prerelease, arch all + arm64 + amd64) using apt-ftparchive + gpg. ACCUMULATES: new
 # .deb(s) are added to the existing pool; prior versions are retained and
 # re-indexed, so old releases stay installable.
 #
@@ -20,16 +20,17 @@
 #   pool/<component>/<x>/<package>/*.deb    (pool dir derived per package)
 #   dists/stable/<component>/binary-all/Packages[.gz]
 #   dists/stable/<component>/binary-arm64/Packages[.gz]
+#   dists/stable/<component>/binary-amd64/Packages[.gz]
 #   dists/stable/Release, Release.gpg, InRelease   (covers ALL components)
 #   fessel-archive-keyring.gpg   (exported public key, for the Pi)
 #
 # Each component's Packages index lists only that component's pool subtree, but
 # the single signed Release covers every component present in the tree, so a
 # Pi that lists `main` and one that also lists `prerelease` both verify against
-# the same InRelease. Both binary-<arch> indexes of a component list its whole
+# the same InRelease. All binary-<arch> indexes of a component list its whole
 # subtree: apt on the Pi (arm64) resolves Architecture:all packages
 # (fessel-monitor) and arm64 ones (gstreamer1.0-plugins-rs-fessel) from
-# whichever index it fetches.
+# whichever index it fetches, and ignores those of other architectures.
 set -euo pipefail
 
 COMPONENT="main"
@@ -76,7 +77,7 @@ for comp in "${components[@]}"; do
   # Scan only this component's pool subtree; rewrite the recorded Filename so
   # it stays repo-root-relative (apt-ftparchive records the path it scanned).
   ( cd "$REPO" && apt-ftparchive packages "pool/$comp" > "$PKGIDX" )
-  for arch in all arm64; do
+  for arch in all arm64 amd64; do
     BINDIR="$DIST/$comp/binary-$arch"
     mkdir -p "$BINDIR"
     cp "$PKGIDX" "$BINDIR/Packages"

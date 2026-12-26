@@ -8,7 +8,7 @@ packages (no venv, no pip).
 Repo URL: `https://derfred.github.io/chuck_dreamer`
 Layout: suite `stable`, components `main` (real releases) + `prerelease`
 (edge/rc builds — see [Edge channel](#edge-channel-prereleases)), architectures
-`all` + `arm64`.
+`all` + `arm64` + `amd64` (only `chuckd`).
 
 ## Pi onboarding (one-time)
 
@@ -39,13 +39,25 @@ A specific version still resolves (old versions stay in the pool):
 sudo apt install fessel-monitor=0.1.0
 ```
 
+## chuckd, on the computer at the arm
+
+Every release also has `chuckd_X.Y.Z_{arm64,amd64}.deb`, the daemon that drives
+the arm, with the version of the release. It goes on the computer the arm is
+plugged into, which needs steps 1 and 2 above (with `arch=amd64` on a PC). How to
+set it up is in `rust/README.md`, "As a service".
+
+`fessel-channel` comes with `fessel-monitor`. Without that, to get a prerelease,
+add the component `prerelease` to `fessel.list` and name the version:
+`sudo apt install chuckd=0.5.0~rc1`.
+
 ## How releases work
 
 - Push a git tag `vX.Y.Z` → the `fessel release` workflow builds
   `fessel-monitor_X.Y.Z_all.deb` (in a `debian:trixie` container via
   `pi/deploy/dpkg/build-dpkg.sh`), adds it to the repo's `pool/`, regenerates +
   GPG-signs `dists/stable/{Release,Release.gpg,InRelease}`, and pushes the
-  updated tree to the `gh-pages` branch.
+  updated tree to the `gh-pages` branch. The packages of `chuckd` are built by
+  `rust/deploy/dpkg/build-dpkg.sh` in `chuckd-dpkg.yml`, and published with it.
 - Manual fallback: run the `fessel release` workflow with **no**
   `prerelease_suffix` — it builds from the current `schemas/pyproject.toml`
   version into `main`, same as a tag push.

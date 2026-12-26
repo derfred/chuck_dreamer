@@ -15,9 +15,13 @@ use signal_hook::iterator::Signals;
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [config] = &args[..] else {
-        eprintln!("usage: chuckd CONFIG.toml");
+        eprintln!("usage: chuckd CONFIG.toml | --version");
         return ExitCode::from(2);
     };
+    if config == "--version" {
+        println!("chuckd {}", chuckd::VERSION);
+        return ExitCode::SUCCESS;
+    }
     match run(Path::new(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -58,7 +62,7 @@ fn run(config: &Path) -> Result<(), Error> {
     let backend = arm::open(&hardware.arm)?;
     let about = BTreeMap::from([
         (CONFIG.into(), cfg.text.clone()),
-        ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
+        ("daemon_version".into(), chuckd::VERSION.into()),
     ]);
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
     let daemon = Daemon::start(cfg, backend, table, cameras, leader, recorder)?;

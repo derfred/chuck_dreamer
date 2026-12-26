@@ -1,0 +1,17 @@
+#!/bin/sh
+# Neither starts nor restarts chuckd: the first needs a config for this arm, and
+# at the second the arm goes limp and drops.
+set -e
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  running="$(systemctl list-units --plain --no-legend --state=active 'chuckd@*' | cut -d' ' -f1)" || true
+  if [ -n "$running" ]; then
+    echo "chuckd: the version from before is still running. When the arm may drop:"
+    echo "  systemctl restart" $running
+  fi
+fi
+
+if [ "$1" = configure ] && [ -z "$2" ]; then
+  echo "chuckd: set up /etc/chuckd/chuckd.toml for your arm, then: systemctl enable --now chuckd@USER"
+fi
