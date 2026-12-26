@@ -6,8 +6,12 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 - `core/`: the control loop, trajectory planner, mode machine, forward
   kinematics and safety limiters. Knows nothing about clients.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
-- `webcam/`: webcams on macOS. The only crate with `unsafe` code, which the
-  others forbid: Apple's frameworks cannot be called without.
+- `webcam/`: webcams on macOS.
+- `realtime/`: has the control loop wake up in time on macOS, which otherwise puts
+  off timers by up to 160 ms.
+
+The last two have `unsafe` code, which the others forbid: what they call in macOS
+cannot be called without.
 
 What runs in the policy's process is in `src/chuck_dreamer/policies/`: policies,
 leaders and perception modules. [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what
