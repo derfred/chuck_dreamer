@@ -28,7 +28,7 @@ use crate::leader::{self, Leader};
 use crate::protocol::{
     Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
     Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Refusal, Reply, Request,
-    Sample, SessionInfo, SessionStart, SessionStarted, Status, VERSION,
+    Sample, Sent, SessionInfo, SessionStart, SessionStarted, Status, VERSION,
 };
 use crate::recording::{Acted, Observed as Seen, Recorder};
 
@@ -490,7 +490,7 @@ impl Daemon {
                 }
             }
         };
-        let value = Arc::new(value);
+        let value = Sent::Array(Arc::new(value));
         let age_s = (now - state.now).max(0.0) + state.q_age;
         Some(Sample { age_s, value })
     }
@@ -919,10 +919,12 @@ impl Client {
         };
         for m in wanted {
             if let Some(frame) = d.cameras.get(&m).and_then(|c| c.frame(now)) {
-                data.insert(m.clone(), frame.sample(now));
+                data.insert(m.clone(), frame.sample(now, r.images));
                 seen.images.push((m, frame));
             } else if let Some(sample) = d.sample(&m, &state, now) {
-                seen.vectors.push((m.clone(), Arc::clone(&sample.value)));
+                if let Sent::Array(value) = &sample.value {
+                    seen.vectors.push((m.clone(), Arc::clone(value)));
+                }
                 data.insert(m, sample);
             } else {
                 missing.push(m);

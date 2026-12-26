@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Iterator, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -47,18 +49,34 @@ class Daemon:
 
   Methods may be called from any thread, but each waits for the one before. To
   stop an arm that something else is driving, use a connection of its own.
+
+  ``address`` is the daemon's socket, or ``tcp://host:port`` for one on another
+  computer. That needs its token: ``token``, or ``$CHUCKD_TOKEN``. The connection
+  is not encrypted. ``images`` is ``raw`` or ``jpeg``, how they are sent; by
+  default ``jpeg`` over the network, which is smaller and not quite the same.
   """
 
-  def __init__(self, path: str | Path, *, timeout_s: float = 10.0) -> None:
+  def __init__(
+    self,
+    address: str | Path,
+    *,
+    token: str | None = None,
+    images: str | None = None,
+    timeout_s: float = 10.0,
+  ) -> None:
+    remote = _host_and_port(str(address))
+    hello: dict[str, Any] = {"protocol": protocol.VERSION}
+    if remote is not None:
+      hello["token"] = token or os.environ.get("CHUCKD_TOKEN")
+    self._hello   = hello
+    self._images  = images or ("raw" if remote is None else "jpeg")
     self._lock    = threading.Lock()
     self._last_id = 0
     self._broken  = False
-    self._sock    = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    self._sock    = _connect(str(address), remote, timeout_s)
     try:
-      self._sock.settimeout(timeout_s)
-      self._sock.connect(str(path))
       #: What the daemon offers: arm, action spaces, safety profiles, modalities.
-      self.info = self.request("hello", protocol=protocol.VERSION)
+      self.info = self.request("hello", **self._hello)
     except BaseException:
       self._sock.close()
       raise
@@ -71,8 +89,13 @@ class Daemon:
       self._last_id += 1
       # Until the reply is here in full, the next one could be mistaken for it.
       self._broken = True
-      protocol.send(self._sock, {"id": self._last_id, "op": op, **fields})
-      reply = protocol.receive(self._sock)
+      try:
+        protocol.send(self._sock, {"id": self._last_id, "op": op, **fields})
+        reply = protocol.receive(self._sock)
+      except ConnectionError:
+        raise
+      except OSError as e:           # too long without an answer, or no way there
+        raise ConnectionError(f"the daemon does not answer: {e}") from e
       if reply.pop("id", None) != self._last_id:
         raise ConnectionError("the daemon answered a different request")
       self._broken = False
@@ -113,7 +136,8 @@ class Daemon:
     return Arm(self, started, rate_hz, action_space)
 
   def observe(self, modalities: Sequence[str] | None = None) -> Observation:
-    r = self.request("observe", modalities=None if modalities is None else list(modalities))
+    r = self.request("observe", images=self._images,
+                     modalities=None if modalities is None else list(modalities))
     return Observation(
       id=r["obs"], t=r["t"], session=r["session"], paused=r["paused"], mode=r["mode"],
       faults=tuple(r["faults"]), missing=tuple(r["missing"]),
@@ -159,7 +183,7 @@ class Daemon:
     goes on with the new limits.
     """
     changed   = self.request("reload")["changed"]
-    self.info = self.request("hello", protocol=protocol.VERSION)
+    self.info = self.request("hello", **self._hello)
     return list(changed)
 
   def end_session(self, *, force: bool = False) -> None:
@@ -282,6 +306,32 @@ class Arm:
       # brought us here, if anything did.
       if exc is None:
         raise
+
+
+def _host_and_port(address: str) -> tuple[str, int] | None:
+  """Of ``tcp://host:port``; ``None`` for the path of a socket."""
+  if "://" not in address:
+    return None
+  url = urlsplit(address)
+  if url.scheme != "tcp" or not url.hostname or not url.port or url.username or url.path:
+    raise ValueError(f"a daemon is at the path of a socket or at tcp://host:port, not {address!r}")
+  return url.hostname, url.port
+
+
+def _connect(path: str, remote: tuple[str, int] | None, timeout_s: float) -> socket.socket:
+  if remote is not None:
+    sock = socket.create_connection(remote, timeout_s)
+    # An observation and its action are small, and each waits for the other.
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return sock
+  sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+  try:
+    sock.settimeout(timeout_s)
+    sock.connect(path)
+  except BaseException:
+    sock.close()
+    raise
+  return sock
 
 
 def _floats(value: Any) -> list[float] | None:
