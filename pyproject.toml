@@ -160,4 +160,6 @@ dev = [
     "mypy>=1.5.0",
     "pre-commit>=3.3.0",
     "autopep8>=2.3.2",
+    # MLX on the CPU, so CI can check that both backends share one checkpoint format.
+    "mlx[cpu]>=0.17.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
