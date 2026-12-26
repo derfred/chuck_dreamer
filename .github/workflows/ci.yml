@@ -56,7 +56,8 @@ jobs:
         # The daemon's end-to-end tests have a job of their own.
         run: uv run pytest tests/ --ignore=tests/daemon/e2e -v --cov=src --cov-report=term-missing
 
-  # What only macOS has: its webcams. The rest is tested above. No camera there.
+  # What is special about macOS: its webcams, though there is no camera here, and
+  # its timers.
   macos:
     name: Rust daemon (macOS)
     runs-on: macos-latest
@@ -74,14 +75,6 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
           cargo run --locked --bin chuckd -- --cameras
-
-      - name: TEMPORARY timing probe
-        if: always()
-        working-directory: rust
-        run: |
-          sysctl -n hw.ncpu
-          for i in 1 2; do cargo test --locked -p chuck-webcam --test probe -- --nocapture; done
-          ps -o pid,pri,nice,command -p $$
 
   daemon-e2e:
     name: Daemon end-to-end (${{ matrix.arm }})
