@@ -25,6 +25,7 @@ from chuck_dreamer.lerobot.cli import import_lerobot_cmd
 from chuck_dreamer.training.cli import train_cmd
 from chuck_dreamer.eval.cli import eval_cmd
 from chuck_dreamer.runtime.cli import run_cmd
+from chuck_dreamer.daemon.cli import drive_cmd
 from chuck_dreamer.config_cli import config_cmd
 
 logging.basicConfig(level=logging.INFO)
@@ -37,6 +38,7 @@ for _cmd in (
   train_cmd,
   eval_cmd,
   run_cmd,
+  drive_cmd,
   config_cmd,
 ):
   cli.add_command(_cmd)
