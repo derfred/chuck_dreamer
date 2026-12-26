@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use chuckd::config::{Config, Error};
 use chuckd::log::Log;
 use chuckd::session::Daemon;
-use chuckd::{arm, server};
+use chuckd::{arm, camera, server};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -31,8 +31,11 @@ fn run(config: &Path) -> Result<(), Error> {
     // From here on a signal ends us in order rather than on the spot.
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
+    // Those first: a mistake in their part of the config is no reason to have
+    // touched the arm.
+    let cameras = camera::open(&cfg.cameras)?;
     let backend = arm::open(&cfg.arm)?;
-    let daemon = Daemon::start(cfg, backend, Log::start()?)?;
+    let daemon = Daemon::start(cfg, backend, cameras, Log::start()?)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
     eprintln!("chuckd: ready on {}", socket.display());
 

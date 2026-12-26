@@ -59,7 +59,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [fake, servos]
+        include:
+          - {arm: fake, tests: not servos}
+          - {arm: servos, tests: servos}
 
     steps:
       - uses: actions/checkout@v6
@@ -84,4 +86,4 @@ jobs:
       - name: Test the daemon with real policies (pytest)
         env:
           CHUCKD: ${{ github.workspace }}/rust/target/debug/chuckd
-        run: uv run pytest tests/daemon/e2e -v -k ${{ matrix.arm }}
+        run: uv run pytest tests/daemon/e2e -v -k "${{ matrix.tests }}"

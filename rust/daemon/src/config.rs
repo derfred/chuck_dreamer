@@ -13,6 +13,7 @@ use chuck_rt_core::trajectory::TrajectoryConfig;
 use chuck_rt_core::workspace::{ConvexPiece, LimiterConfig, WorkspaceLimiter};
 use serde::Deserialize;
 
+use crate::camera::DECODABLE;
 use crate::protocol::{BoxInfo, ProfileInfo};
 
 /// Joints in the order the arm reports them.
@@ -37,6 +38,9 @@ pub struct Config {
     #[serde(default)]
     pub control: Control,
     pub safety: Safety,
+    /// The camera `x` is offered as the modality `camera/x`.
+    #[serde(default)]
+    pub cameras: BTreeMap<String, Camera>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -382,6 +386,75 @@ fn positive(name: &str, v: f64) -> Result<(), Error> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Camera {
+    pub driver: CameraDriver,
+    /// The device node, or the socket of the program that has the frames.
+    pub device: PathBuf,
+    /// Of its images. It has to have a mode with just this size.
+    pub width: usize,
+    pub height: usize,
+    #[serde(default = "fps")]
+    pub fps: f64,
+    /// For the driver `v4l2`: the format to ask for, instead of the best one.
+    pub fourcc: Option<String>,
+    /// An older frame does not count as what the camera sees.
+    #[serde(default = "camera_stale_after_s")]
+    pub stale_after_s: f64,
+    /// What it looks at, for those who choose a modality.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraDriver {
+    /// A USB camera, on Linux.
+    V4l2,
+    /// Another program, such as a simulation.
+    Socket,
+}
+
+fn fps() -> f64 {
+    30.0
+}
+
+fn camera_stale_after_s() -> f64 {
+    0.5
+}
+
+/// Larger than any camera's, and small enough to multiply.
+const MAX_IMAGE_SIDE: usize = 10_000;
+
+impl Camera {
+    pub fn fourcc(&self) -> Option<[u8; 4]> {
+        self.fourcc.as_ref()?.as_bytes().try_into().ok()
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let sides = 1..=MAX_IMAGE_SIDE;
+        if !sides.contains(&self.width) || !sides.contains(&self.height) {
+            return Err(format!("cannot be {}x{}", self.width, self.height).into());
+        }
+        positive("fps", self.fps)?;
+        positive("stale_after_s", self.stale_after_s)?;
+        if self.stale_after_s <= 1.0 / self.fps {
+            return Err("stale_after_s is shorter than the time between two frames".into());
+        }
+        let Some(fourcc) = &self.fourcc else {
+            return Ok(());
+        };
+        if self.driver != CameraDriver::V4l2 {
+            return Err("fourcc is for the driver v4l2".into());
+        }
+        if !self.fourcc().is_some_and(|f| DECODABLE.contains(&f)) {
+            let known = DECODABLE.map(|f| f.escape_ascii().to_string()).join(", ");
+            return Err(format!("cannot decode {fourcc:?}, only {known}").into());
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     /// Relative paths in the file are relative to the file.
     pub fn load(path: &Path) -> Result<Self, Error> {
@@ -397,6 +470,9 @@ impl Config {
         cfg.arm.urdf = dir.join(&cfg.arm.urdf);
         if let Some(servos) = &mut cfg.arm.feetech {
             servos.calibration = dir.join(&servos.calibration);
+        }
+        for camera in cfg.cameras.values_mut() {
+            camera.device = dir.join(&camera.device);
         }
         cfg.check()?;
         Ok(cfg)
@@ -429,6 +505,14 @@ impl Config {
         if !self.safety.profiles.contains_key(&self.safety.default) {
             let default = &self.safety.default;
             return Err(format!("safety.default names no profile: {default:?}").into());
+        }
+        for (name, camera) in &self.cameras {
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+            if name.is_empty() || !name.chars().all(plain) {
+                return Err(format!("a camera cannot be called {name:?}").into());
+            }
+            let within = |e: Error| format!("cameras.{name}: {e}");
+            camera.check().map_err(within)?;
         }
         let fk = self.fk()?;
         for (name, p) in &self.safety.profiles {
@@ -546,6 +630,25 @@ mod tests {
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = nan").contains("careful"));
         assert!(error("home  = [0.0", "home  = [9.0").contains("shoulder_pan"));
         assert!(error("\"fake\"", "\"feetech\"").contains("arm.feetech"));
+    }
+
+    #[test]
+    fn mistakes_about_cameras_are_refused() {
+        let camera = "[cameras.front]\ndriver = \"v4l2\"\ndevice = \"/dev/video0\"\nwidth = 640\nheight = 480\n";
+        let with = |more: &str| parse(&format!("{EXAMPLE}\n{camera}{more}"));
+        assert_eq!(with("").unwrap().cameras["front"].fps, 30.0);
+        assert!(with("fourcc = \"YUYV\"").is_ok());
+        for (more, about) in [
+            ("fourcc = \"H264\"", "MJPG"),
+            ("fps = 0", "fps"),
+            ("fps = 1.5", "stale_after_s"),
+            ("size = 3", "size"),
+        ] {
+            let e = with(more).unwrap_err().to_string();
+            assert!(e.contains(about), "{e}");
+        }
+        let nameless = format!("{EXAMPLE}\n{}", camera.replace("front", "\"a/b\""));
+        assert!(parse(&nameless).unwrap_err().to_string().contains("a/b"));
     }
 
     const SO101: &str = include_str!("../../../configs/daemon/so101.toml");

@@ -14,3 +14,10 @@ unsafe_code = "forbid"
 [profile.release]
 # NaN and overflow handling in the control path must not depend on the profile.
 overflow-checks = true
+
+[profile.dev.package.zune-jpeg]
+# Far too slow for a camera without.
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3

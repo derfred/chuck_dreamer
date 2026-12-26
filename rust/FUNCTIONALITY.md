@@ -10,7 +10,7 @@ changes from one experiment to the next.
 
 **State:** `done`, `partly`, `open` (still to be ported), or `-` where the port
 has nothing to do. **Test:** in `tests/daemon/e2e/`, without the `test_` of file
-and function; empty where there is none. All but those of `servos` run twice,
+and function; empty where there is none. All but those of `servos` and `cameras` run twice,
 with the fake arm and with simulated servos.
 
 ## A. Control and safety
@@ -42,12 +42,12 @@ with the fake arm and with simulated servos.
 
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
-| C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | open | |
+| C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test |
 | C2 | Leader arm, with age and health | daemon | open | |
 | C3 | Scripted and fake leaders | policy | open | |
 | C4 | Perception, including the SAM2 object localizer | policy | open | |
 | C5 | Pose of the end effector | daemon | partly: position in the arm frame only | |
-| C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does` |
+| C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does`; `cameras`: `the_daemon_tells_what_its_cameras_offer`, `the_age_of_an_image_counts_from_when_it_was_taken` |
 
 ## D. Policy
 
@@ -64,7 +64,7 @@ with the fake arm and with simulated servos.
 |---|---|---|---|---|
 | E1 | Fake arm that lands on every command | daemon | done | all but `servos` use it |
 | E2 | Simulated SO-101 with servo and bus timing | behind a simulated serial port: `chuck_dreamer.sim_arm` | done; no gravity, no load | all of them use it |
-| E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | separate process, talks to the daemon | open | |
+| E3 | MuJoCo physics and cameras; a policy cannot tell it from the real arm | separate process, talks to the daemon | partly: the daemon takes images from another program (`chuck_dreamer.sim_camera`) | `cameras`: `a_policy_steers_by_what_it_sees` |
 
 ## F. Operations
 

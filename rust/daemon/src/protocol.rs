@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
+use std::sync::Arc;
 
 use rmpv::Value;
 use serde::de::DeserializeOwned;
@@ -247,7 +248,7 @@ pub struct Modality {
     /// `None` for what is not a place.
     pub frame: Option<&'static str>,
     pub rate_hz: f64,
-    pub description: &'static str,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -273,14 +274,15 @@ pub struct Observation {
     pub mode: &'static str,
     pub faults: Vec<&'static str>,
     pub data: BTreeMap<String, Sample>,
-    /// Modalities asked for that have no sample yet.
+    /// Modalities asked for that have no sample at present, such as those of a
+    /// camera that has been lost.
     pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Sample {
     pub age_s: f64,
-    pub value: Array,
+    pub value: Arc<Array>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -311,8 +313,18 @@ pub struct Status {
     pub session: Option<SessionInfo>,
     pub last_session: Option<EndedSession>,
     pub estop: Option<EstopInfo>,
+    /// By modality.
+    pub cameras: BTreeMap<String, CameraStatus>,
     /// Why the control loop has ended. Only a restart helps.
     pub failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CameraStatus {
+    /// Of the last frame, however old.
+    pub age_s: Option<f64>,
+    /// What has gone wrong since.
+    pub trouble: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -593,7 +605,7 @@ mod tests {
                 "joints".into(),
                 Sample {
                     age_s: 0.0,
-                    value: Array::vector(&[1.0]),
+                    value: Array::vector(&[1.0]).into(),
                 },
             )]),
             missing: vec![],

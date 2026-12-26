@@ -9,8 +9,8 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 
 It is being built up next to the in-process runtime of
 `src/chuck_dreamer/runtime/`, which it will replace. So far it takes
-joint targets, offers the modalities `joints` and `tip/arm`, and drops what
-policies log.
+joint targets, offers the modalities `joints`, `tip/arm` and one per camera, and
+drops what policies log.
 [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what there is to port, how far it is,
 and which end-to-end tests cover it.
 
@@ -28,7 +28,7 @@ their own, and judges by what an onlooker saw the arm do
 elsewhere.
 
 Most of them run twice: with the fake arm, and with simulated servos at the end
-of a serial line. `-k fake` or `-k servos` picks one.
+of a serial line. `-k servos` runs only the latter, `-k "not servos"` all the rest.
 
 The client is `chuck_dreamer.daemon`, the messages are in
 `daemon/src/protocol.rs`.
@@ -57,6 +57,30 @@ uv run python -m chuck_dreamer.sim_arm --port /tmp/so101 --calibration /tmp/so10
   `stale_after_s` without a position it is `STALE_Q`, and the arm stops. After
   `lost_after_s` the control loop fails: there is no reconnecting, since servos
   that were without power have lost their torque and settings.
+
+## Cameras
+
+A table `[cameras.x]` in the config is offered as the modality `camera/x`: RGB
+images, `(height, width, 3)`, uint8. A policy names those it wants when it starts
+a session, and gets the latest image of each with every observation.
+
+| `driver` | `device` |
+|---|---|
+| `v4l2` | A USB camera on Linux, such as `/dev/v4l/by-id/...`. **Not yet run with a real one.** Building it needs libclang |
+| `socket` | The Unix socket of a program that has the images, such as a simulation: `chuck_dreamer.sim_camera` |
+
+```bash
+uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
+# and in the config, under [cameras.front]: driver = "socket", device = "/tmp/camera"
+```
+
+- The daemon starts only when every camera delivers images of the configured
+  size, and does not touch the arm before.
+- The age of an image counts from when it was taken.
+- When the last image is older than `stale_after_s`, observations have the camera
+  in `missing` instead, and no session that wants it starts. The arm does not
+  stop for that: the policy decides. The daemon keeps trying to open the camera,
+  and `status` says what is wrong.
 
 ## What holds
 

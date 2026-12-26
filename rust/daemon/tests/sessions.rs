@@ -10,6 +10,7 @@ use chuck_rt_core::clock;
 use chuck_rt_core::control::{Backend, BackendError};
 use chuck_rt_core::state::ControlState;
 use chuck_rt_core::telemetry::{ControlRow, Event, Sink};
+use chuckd::camera::Cameras;
 use chuckd::config::Config;
 use chuckd::protocol::{
     Act, ActResult, ActionSpace, Code, Estop, Fault, Hello, Observation, Observe, Recording,
@@ -69,7 +70,8 @@ impl Rig {
             unplugged: Arc::default(),
             jammed: Arc::default(),
         };
-        let daemon = Daemon::start(cfg, Box::new(arm.clone()), Arc::new(Quiet)).unwrap();
+        let daemon =
+            Daemon::start(cfg, Box::new(arm.clone()), Cameras::new(), Arc::new(Quiet)).unwrap();
         Self { daemon, arm }
     }
 
