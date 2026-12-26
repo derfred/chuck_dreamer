@@ -31,7 +31,7 @@ pub type Cameras = BTreeMap<String, Arc<Camera>>;
 
 /// How long a camera may take to deliver its first frame.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
-/// Without a frame for this long a camera is opened again.
+/// Without a frame for this long a camera that has delivered is opened again.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// Of images that are only compressed to be sent.
 const JPEG_QUALITY: u8 = 92;
@@ -254,7 +254,9 @@ fn run(camera: &Weak<Camera>, first: SyncSender<Opened>) {
         let ended = match cfg.driver {
             CameraDriver::V4l2 => v4l2::capture(&cfg, first_time, &mut put),
             // By now a simulated one is a socket (`Config::simulated_in`).
-            CameraDriver::Socket | CameraDriver::Mujoco => socket::capture(&cfg, &mut put),
+            CameraDriver::Socket | CameraDriver::Mujoco => {
+                socket::capture(&cfg, first_time, &mut put)
+            }
         };
         let Err(e) = ended else { return };
         let Some(camera) = camera.upgrade() else {
@@ -269,6 +271,15 @@ fn run(camera: &Weak<Camera>, first: SyncSender<Opened>) {
         camera.lost(why);
         drop(camera);
         thread::sleep(REOPEN_AFTER);
+    }
+}
+
+/// How long to wait for a frame of a camera that was just opened.
+fn patience(first_time: bool) -> Duration {
+    if first_time {
+        FIRST_FRAME
+    } else {
+        FRAME_TIMEOUT
     }
 }
 
@@ -381,7 +392,7 @@ mod socket {
 
     use serde::Deserialize;
 
-    use super::{FRAME_TIMEOUT, Raw, system_monotonic};
+    use super::{FRAME_TIMEOUT, Raw, patience, system_monotonic};
     use crate::config::Camera;
     use crate::protocol::read_frame;
 
@@ -400,9 +411,13 @@ mod socket {
         data: Vec<u8>,
     }
 
-    pub fn capture(cfg: &Camera, put: &mut dyn FnMut(Raw) -> ControlFlow<()>) -> io::Result<()> {
+    pub fn capture(
+        cfg: &Camera,
+        first_time: bool,
+        put: &mut dyn FnMut(Raw) -> ControlFlow<()>,
+    ) -> io::Result<()> {
         let stream = UnixStream::connect(cfg.device())?;
-        stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
+        stream.set_read_timeout(Some(patience(first_time)))?;
         let mut input = BufReader::new(stream);
         loop {
             let message = match read_frame(&mut input, MAX_MESSAGE) {
@@ -430,6 +445,7 @@ mod socket {
             if put(raw).is_break() {
                 return Ok(());
             }
+            input.get_ref().set_read_timeout(Some(FRAME_TIMEOUT))?;
         }
     }
 }
@@ -471,7 +487,7 @@ mod v4l2 {
     use v4l::video::capture::Parameters;
     use v4l::{Format, FourCC};
 
-    use super::{DECODABLE, FRAME_TIMEOUT, Raw, system_monotonic};
+    use super::{DECODABLE, FRAME_TIMEOUT, Raw, patience, system_monotonic};
     use crate::config::Camera;
 
     /// Few, since they are old frames once decoding falls behind.
@@ -479,13 +495,13 @@ mod v4l2 {
 
     pub fn capture(
         cfg: &Camera,
-        announce: bool,
+        first_time: bool,
         put: &mut dyn FnMut(Raw) -> ControlFlow<()>,
     ) -> io::Result<()> {
         // The library panics when it closes a stream that broke.
         catch_unwind(AssertUnwindSafe(|| {
-            let (dev, format) = open(cfg, announce)?;
-            stream(&dev, &format, put)
+            let (dev, format) = open(cfg, first_time)?;
+            stream(&dev, &format, first_time, put)
         }))
         .unwrap_or_else(|_| Err(io::Error::other("the stream broke")))
     }
@@ -545,10 +561,11 @@ mod v4l2 {
     fn stream(
         dev: &Device,
         format: &Format,
+        first_time: bool,
         put: &mut dyn FnMut(Raw) -> ControlFlow<()>,
     ) -> io::Result<()> {
         let mut stream = MmapStream::with_buffers(dev, Type::VideoCapture, BUFFERS)?;
-        stream.set_timeout(FRAME_TIMEOUT);
+        stream.set_timeout(patience(first_time));
         loop {
             let (buffer, meta) = stream.next().map_err(|e| match e.kind() {
                 io::ErrorKind::TimedOut => io::Error::other("it delivers no frames"),
@@ -568,6 +585,7 @@ mod v4l2 {
             if put(raw).is_break() {
                 return Ok(());
             }
+            stream.set_timeout(FRAME_TIMEOUT);
         }
     }
 
