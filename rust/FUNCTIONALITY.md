@@ -74,7 +74,7 @@ with the fake arm and with simulated servos.
 | F2 | Recordings: naming, metadata, flush on stop | daemon | done, as `.rrd` | `recordings`: all |
 | F3 | Metrics from the policy in the recording | policy sends, daemon records | done | `recordings`: `a_recording_has_what_the_arm_did_and_what_the_policy_wanted` |
 | F4 | HTTP status and buttons for fessel | daemon, `[http]` | done; the buttons need a token | `http`: all |
-| F5 | Configuration of arm, cameras and safety | daemon, TOML | partly: what exists so far | |
+| F5 | Configuration of arm, cameras and safety | daemon, TOML | done | unit tests in `rust/daemon/src/config.rs`; the examples: `mujoco`, `lifecycle` |
 | F6 | Startup and shutdown in order | each its own | done | `lifecycle`: all; `failing_policies`: `ctrl_c_ends_a_policy_and_not_the_daemon` |
 
 ## G. New with the daemon
@@ -86,6 +86,6 @@ with the fake arm and with simulated servos.
 | G3 | Refusing invalid actions; an e-stop when the control loop fails | daemon | done | `failing_policies`: `a_policy_with_nonsense_for_actions_moves_nothing`; the failing loop only in `rust/daemon/tests` |
 | G4 | Pause, e-stop, release and taking the arm away, from any connection | daemon | done | `by_hand`: `the_arm_can_be_stopped_from_a_shell`; `operator`: `a_pause_holds_the_arm_until_it_is_resumed`, `an_operator_can_take_the_arm_away`, `onlookers_do_not_disturb_the_policy` |
 | G5 | Limp mode, to move the arm by hand | daemon | done | `by_hand`: `a_limp_arm_is_moved_by_hand_and_holds_where_it_is_left`, `an_arm_outside_its_box_is_brought_back_by_hand`, `an_arm_does_not_go_limp_under_a_policy`, `an_estop_has_a_limp_arm_hold` |
-| G6 | Changing the configuration while running | daemon | open | |
+| G6 | Changing the configuration while running | daemon: `reload` | done for safety, timeouts and recordings; the rest needs a restart | `reload`: all |
 | G7 | Network: transport, authentication, image compression | both | open | |
 | G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |
