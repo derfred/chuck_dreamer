@@ -211,20 +211,44 @@ uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
   stop for that: the policy decides. The daemon keeps trying to open the camera,
   and `status` says what is wrong.
 
-## Status and buttons over HTTP
+## The operator's page
+
+With `[http]` in the config, `http://<the daemon's computer>:8081/` shows what the
+arm is doing and what to do next: its state and the reason for a stop, joints
+and servos, the tip in its box, the cameras, and what happened last. Everything
+else is in the recordings.
+
+| Button | |
+|---|---|
+| STOP | An e-stop, at once |
+| Pause, Resume | The running policy |
+| Release e-stop | The arm goes on holding. Not while the tip is outside the box |
+| Return to ready, Return home | THE ARM MOVES, in any state, box or not. Asks first |
+| Go limp | THE ARM DROPS. Asks first |
+| Hold here | Has a limp arm hold, and stops one on its way to a pose |
+
+**There is no login.** Whoever can reach the port can move the arm. Other web
+pages in the operator's browser cannot. STOP needs the network, the daemon and
+the browser to work: it does not replace the switch of the power supply, and the
+page says so when it has lost the daemon.
+
+The daemon ends when it cannot start, with a missing camera for instance. There
+is no page then: the reason is in its log.
+
+## Status and buttons for fessel
 
 ```toml
 [http]
 listen = "0.0.0.0:8081"
-token_file = "http_token"    # at least 16 letters and digits; without it, no buttons
+token_file = "http_token"    # at least 16 letters and digits; without it, no buttons for fessel
 ```
 
 This is what fessel's supervisor asks of the computer at the arm: `GET /state` and
 `GET /healthz` for everybody, and `POST /control/pause`, `/control/stop` and
 `/control/resume` with `Authorization: Bearer <token>`.
 
-- `stop` is an e-stop. No button releases one: that takes
-  `python -m chuck_dreamer.daemon release`.
+- `stop` is an e-stop. None of these releases one: that takes the operator's page,
+  or `python -m chuck_dreamer.daemon release`.
 - `resume` ends a pause of the running session, else it is `409`.
 - Between sessions the state is `paused`. A pause then does not keep the next
   session from starting.

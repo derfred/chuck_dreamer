@@ -80,7 +80,7 @@ impl Frame {
         }
     }
 
-    fn compressed(&self) -> Option<Arc<Jpeg>> {
+    pub fn compressed(&self) -> Option<Arc<Jpeg>> {
         let make = || {
             let jpeg = self.jpeg.clone().or_else(|| encode_jpeg(&self.image))?;
             Some(Arc::new(Jpeg { jpeg }))
