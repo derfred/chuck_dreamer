@@ -75,6 +75,15 @@ jobs:
           cargo test --locked
           cargo run --locked --bin chuckd -- --cameras
 
+      - name: TEMPORARY timing probe
+        if: always()
+        working-directory: rust
+        run: |
+          sysctl -n hw.ncpu
+          for i in 1 2; do cargo test --locked -p chuckd --test probe -- --nocapture | grep late; done
+          for i in 1 2 3; do echo "== alone $i"; cargo test --locked -p chuckd --test sessions -- --test-threads=1 2>&1 | tail -60; done
+          for i in 1 2 3; do echo "== parallel $i"; cargo test --locked -p chuckd --test sessions 2>&1 | tail -60; done
+
   daemon-e2e:
     name: Daemon end-to-end (${{ matrix.arm }})
     runs-on: ubuntu-latest
