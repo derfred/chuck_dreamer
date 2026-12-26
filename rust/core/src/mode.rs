@@ -7,6 +7,8 @@
 //! BRAKED   --latch_estop----> ESTOP
 //! BRAKED or ESTOP --limp----> LIMP     --held---> BRAKED
 //! LIMP     --latch_estop----> ESTOP
+//! any      --request_return--> RETURNING --arrived--> BRAKED
+//! RETURNING --request_brake, latch_estop--> as from NORMAL
 //! ```
 //!
 //! Requests come from any thread and stay latched until released, so a
@@ -30,6 +32,8 @@ pub enum ControlMode {
     Estop,
     /// Without torque, to be moved by hand.
     Limp,
+    /// On its own way to a pose, slowly and whatever the envelope.
+    Returning,
 }
 
 impl ControlMode {
@@ -46,6 +50,7 @@ impl ControlMode {
             Self::Braked => "braked",
             Self::Estop => "estop",
             Self::Limp => "limp",
+            Self::Returning => "returning",
         }
     }
 }
@@ -73,6 +78,16 @@ pub enum LimpError {
     /// It would clear an e-stop that whoever asked may not know of.
     #[error("the arm is stopped by e-stop {0}, which has to be named")]
     Unnamed(u64),
+}
+
+/// Why the arm may not return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ReturnError {
+    /// It would clear an e-stop that whoever asked may not know of.
+    #[error("the arm is stopped by e-stop {0}, which has to be named")]
+    Unnamed(u64),
+    #[error("the control loop has not acted on the e-stop yet")]
+    Pending,
 }
 
 /// Why the machine is in ESTOP, plus whatever the owner wants observers to see.
@@ -138,7 +153,17 @@ impl<P: Clone> ModeMachine<P> {
     /// Returns whether this call performed the latch. An existing latch is
     /// left untouched, so a stop is announced once however many request it.
     pub fn latch_estop(&self, reason: &str, payload: P) -> bool {
+        self.latch(&mut self.lock(), reason, payload)
+    }
+
+    /// Control thread: latch for a breach of the envelope. Not when the arm has
+    /// been told to return, which may be since this tick found the breach.
+    pub fn latch_breach(&self, reason: &str, payload: P) -> bool {
         let mut st = self.lock();
+        st.mode != ControlMode::Returning && self.latch(&mut st, reason, payload)
+    }
+
+    fn latch(&self, st: &mut State<P>, reason: &str, payload: P) -> bool {
         if st.mode == ControlMode::Estop {
             return false;
         }
@@ -148,7 +173,7 @@ impl<P: Clone> ModeMachine<P> {
             reason: reason.to_owned(),
             payload,
         };
-        self.enter(&mut st, ControlMode::Estop, Some(latch));
+        self.enter(st, ControlMode::Estop, Some(latch));
         true
     }
 
@@ -164,7 +189,7 @@ impl<P: Clone> ModeMachine<P> {
     /// Ask for a coast-to-stop; does nothing when already stopping or stopped.
     pub fn request_brake(&self) -> ControlMode {
         let mut st = self.lock();
-        if st.mode == ControlMode::Normal {
+        if matches!(st.mode, ControlMode::Normal | ControlMode::Returning) {
             self.enter(&mut st, ControlMode::Braking, None);
         }
         st.mode
@@ -234,6 +259,36 @@ impl<P: Clone> ModeMachine<P> {
         }
     }
 
+    /// Have the arm return, from whatever mode; `estop` is the e-stop this
+    /// clears, if there is one. Asking again while it returns starts over.
+    pub fn request_return(&self, estop: Option<u64>) -> Result<(), ReturnError> {
+        let mut st = self.lock();
+        match &st.latch {
+            Some(latch) if estop != Some(latch.id) => return Err(ReturnError::Unnamed(latch.id)),
+            Some(_) if st.entered => return Err(ReturnError::Pending),
+            _ => {}
+        }
+        self.enter(&mut st, ControlMode::Returning, None);
+        Ok(())
+    }
+
+    /// Control thread: the arm is where it was to return to. Ignored if
+    /// something else has been asked for since.
+    pub fn arrived(&self) {
+        let mut st = self.lock();
+        if st.mode == ControlMode::Returning && !st.entered {
+            self.enter(&mut st, ControlMode::Braked, None);
+        }
+    }
+
+    /// Control thread: a limp arm that was to return could not be held.
+    pub fn stayed_limp(&self) {
+        let mut st = self.lock();
+        if st.mode == ControlMode::Returning {
+            self.enter(&mut st, ControlMode::Limp, None);
+        }
+    }
+
     /// The mode and its latch, consistently; leaves the edge for `take`.
     pub fn snapshot(&self) -> (ControlMode, Option<EstopLatch<P>>) {
         let st = self.lock();
@@ -292,6 +347,29 @@ mod tests {
         m.limp(Some(1)).unwrap();
         assert_eq!(m.snapshot(), (ControlMode::Limp, None));
         assert!(m.latch_estop("y", ()));
+    }
+
+    #[test]
+    fn an_arm_returns_from_every_mode_but_not_past_an_unknown_estop() {
+        let m = ModeMachine::<()>::default();
+        m.request_return(None).unwrap();
+        m.arrived();
+        assert_eq!(m.mode(), ControlMode::Returning, "not even begun");
+        m.take();
+        m.arrived();
+        assert_eq!(m.mode(), ControlMode::Braked);
+        m.limp(None).unwrap();
+        m.request_return(None).unwrap();
+        assert_eq!(m.request_brake(), ControlMode::Braking);
+        m.request_return(None).unwrap();
+        assert!(m.latch_estop("x", ()));
+        m.arrived();
+        assert_eq!(m.request_return(None), Err(ReturnError::Unnamed(1)));
+        assert_eq!(m.request_return(Some(1)), Err(ReturnError::Pending));
+        m.take();
+        m.request_return(Some(1)).unwrap();
+        assert!(!m.latch_breach("the box", ()));
+        assert_eq!(m.snapshot(), (ControlMode::Returning, None));
     }
 
     #[test]

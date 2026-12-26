@@ -109,9 +109,10 @@ export type Video = string | null;
  * NORMAL tracks the policy; BRAKING/BRAKED are a deliberate coast-to-rest (the
  * Jetson `state` reads `paused`); ESTOP is a latched freeze that needs an
  * explicit release (`state` reads `stopped`); LIMP is without torque, to be
- * moved by hand (`state` reads `paused`).
+ * moved by hand (`state` reads `paused`); RETURNING goes to its home or ready
+ * pose by itself (`state` reads `active`).
  */
-export type ArmMode = "normal" | "braking" | "braked" | "estop" | "limp";
+export type ArmMode = "normal" | "braking" | "braked" | "estop" | "limp" | "returning";
 export type Faults = string[];
 export type EePos = number[];
 export type OutsideByM = number;

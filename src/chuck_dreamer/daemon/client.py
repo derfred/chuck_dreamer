@@ -170,8 +170,18 @@ class Daemon:
     """
     return self.request("limp", estop=estop)
 
+  def return_to(self, pose: str, estop: int | None = None) -> dict[str, Any]:
+    """Have the arm go to its ``home`` or ``ready`` pose by itself, slowly.
+
+    IT MOVES WHATEVER ITS STATE: this ends a session, clears the e-stop if it is
+    named, has a limp arm hold, and does not mind the box. Returns at once;
+    :meth:`status` has the mode ``returning`` until it is there.
+    :meth:`estop` and :meth:`hold` stop it on the way.
+    """
+    return self.request("return", to=pose, estop=estop)
+
   def hold(self) -> dict[str, Any]:
-    """Have a limp arm hold the pose it is in."""
+    """Have an arm that is limp, or returning, hold the pose it is in."""
     return self.request("hold")
 
   def reload(self) -> list[str]:
