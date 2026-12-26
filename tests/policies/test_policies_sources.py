@@ -1,4 +1,4 @@
-"""Tests for :mod:`chuck_dreamer.runtime.sources` (scripted policies).
+"""Tests for :mod:`chuck_dreamer.policies.sources` (scripted policies).
 
 The scripted producers are :class:`~chuck_dreamer.policy.Policy`
 implementations. Their time -> target math (``target_at``) is pure and
@@ -14,9 +14,9 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from chuck_dreamer.runtime.modalities import RuntimeObservation
+from chuck_dreamer.policies.modalities import RuntimeObservation
 from chuck_dreamer.policy import Action
-from chuck_dreamer.runtime.sources import GoToPose, ManualPolicy, PoseSequence, SineSweep
+from chuck_dreamer.policies.sources import GoToPose, ManualPolicy, PoseSequence, SineSweep
 
 
 def _obs(t: float, n: int = 1) -> RuntimeObservation:
@@ -132,7 +132,7 @@ def test_reset_rejects_scene_without_qpos():
 
 
 def test_params_accept_omegaconf_lists():
-  """Constructors are fed ``runtime.policy.params`` verbatim, so a per-joint
+  """Constructors are fed ``policies.policy.params`` verbatim, so a per-joint
   YAML list arrives as a ListConfig, not a sequence numpy understands."""
   params = OmegaConf.create({"amplitude": [1.0, 2.0], "freq_hz": 0.5,
                              "phase": [0.0, np.pi / 2]})
@@ -225,7 +225,7 @@ def test_pose_sequence_accepts_omegaconf_and_rejects_bad_input():
 
 
 def test_figure_eight_starts_at_the_tip_and_traces_two_lobes():
-  from chuck_dreamer.runtime.sources import FigureEight
+  from chuck_dreamer.policies.sources import FigureEight
 
   q0 = np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.3])
   f  = FigureEight(width_m=0.12, height_m=0.06, period_s=4.0, plane="yz", ramp_s=0.0)
@@ -246,7 +246,7 @@ def test_figure_eight_starts_at_the_tip_and_traces_two_lobes():
 
 
 def test_figure_eight_ramps_in_from_rest():
-  from chuck_dreamer.runtime.sources import FigureEight
+  from chuck_dreamer.policies.sources import FigureEight
 
   f = FigureEight(ramp_s=1.0)
   f.reset(np.array([0.0, -1.57, 1.57, 0.0, 0.0, 0.0]))
@@ -255,7 +255,7 @@ def test_figure_eight_ramps_in_from_rest():
 
 
 def test_figure_eight_rejects_an_unknown_plane():
-  from chuck_dreamer.runtime.sources import FigureEight
+  from chuck_dreamer.policies.sources import FigureEight
 
   with pytest.raises(ValueError, match="plane"):
     FigureEight(plane="zz")

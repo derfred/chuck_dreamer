@@ -30,11 +30,11 @@ choices this variant needs), ``override`` (variants only: keys it may take
 over from an earlier group) and ``package`` (variants only: mount point
 override; ``_global_`` mounts at the root).
 
-Component nodes -- ``runtime.policy``, ``runtime.leader`` and every entry of
-the ``runtime.perception`` map -- are ``{target, params}`` specs. A layer that
+Component nodes -- ``policies.policy``, ``policies.leader`` and every entry of
+the ``policies.perception`` map -- are ``{target, params}`` specs. A layer that
 changes a component's ``target`` replaces its ``params`` (map entries: the
 whole entry) instead of merging into the old ones. The map is
-authored as ``name: {target, params, order}`` and handed to the runtime as a
+authored as ``name: {target, params, order}`` and handed to the policy's process as a
 list sorted by ``order``; an entry set to ``null`` is dropped, and a list
 in a layer replaces the whole map (the pre-map form keeps working).
 
@@ -78,16 +78,16 @@ _NOT_GROUPS     = {"base", PROFILES_DIR}
 # arguments of whatever the target is, and the component map is named by
 # the user. `composition` is written by the loader.
 OPEN_PATHS: tuple[str, ...] = (
-  "runtime.policy.params",
-  "runtime.leader.params",
-  "runtime.perception",
+  "policies.policy.params",
+  "policies.leader.params",
+  "policies.perception",
   "training.data.tag_weights",   # tag -> sampling weight
   "composition",
 )
-# Named maps of {target, params, order}, handed to the runtime as lists.
-COMPONENT_MAPS: tuple[str, ...] = ("runtime.perception",)
+# Named maps of {target, params, order}, handed over as lists.
+COMPONENT_MAPS: tuple[str, ...] = ("policies.perception",)
 # Single {target, params} components.
-COMPONENTS: tuple[str, ...] = ("runtime.policy", "runtime.leader")
+COMPONENTS: tuple[str, ...] = ("policies.policy", "policies.leader")
 
 # Keys there used to be, and where to look now. Files of one's own may have them.
 REMOVED_KEYS: dict[str, str] = {
@@ -99,6 +99,7 @@ REMOVED_KEYS: dict[str, str] = {
   "runtime.viewer":        "`main.py simulate --viewer` shows the simulation",
   "runtime.logging.dir":   "the daemon's config has it, under [recording] (configs/daemon/)",
   "runtime.fk":            "the daemon's config has the arm (configs/daemon/)",
+  "runtime":               "what is left of it is called `policies`",
 }
 
 
@@ -558,7 +559,7 @@ def _git_state() -> tuple[str | None, bool | None]:
 
 
 def component_list(node: Any, path: str = "component map") -> list[dict[str, Any]]:
-  """A component map (or list) as the ordered ``[{target, params}]`` the runtime builds from.
+  """A component map (or list) as the ordered ``[{target, params}]`` that `drive` builds from.
 
   Entries set to ``None`` are dropped; the rest are sorted by ``order``
   (default 0), ties in the order they were written. Interpolations are kept

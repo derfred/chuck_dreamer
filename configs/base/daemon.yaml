@@ -1,6 +1,6 @@
 # The daemon that has the arm, as a policy sees it (python main.py drive). Its
 # own config -- arm, cameras, safety -- is a TOML file (configs/daemon/).
-# The policy itself is under runtime: policy, policy_rate_hz, perception,
+# The policy itself is under policies: policy, policy_rate_hz, perception,
 # required_modalities, duration_s, and logging.enabled and logging.prefix.
 daemon:
   socket: "/tmp/chuckd.sock"   # or tcp://host:port, on another computer

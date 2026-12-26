@@ -2,11 +2,11 @@
 
 It wraps the existing
 ``ObjectPoseEstimator`` (``chuck_dreamer.perception.estimator``) behind
-the runtime :class:`~chuck_dreamer.runtime.perception.PerceptionModule`
+the runtime :class:`~chuck_dreamer.policies.perception.PerceptionModule`
 protocol, emitting world-frame object position (``object_xy``) and its image
 projection (``object_uv``).
 
-It is **wired but off by default** (the ``runtime.perception`` config list is
+It is **wired but off by default** (the ``policies.perception`` config list is
 empty), for two reasons:
 
 * **It needs a calibration.** ``load_calibration`` is strict —
