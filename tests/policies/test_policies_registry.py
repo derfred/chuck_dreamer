@@ -7,12 +7,12 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.config import load_config
 from chuck_dreamer.daemon.drive import from_config, recording_metadata
-from chuck_dreamer.runtime.registry import POLICY_SHORTHANDS, accepted_params, component_name, import_symbol, registry_spec
-from chuck_dreamer.runtime.sources import GoToPose
+from chuck_dreamer.policies.registry import POLICY_SHORTHANDS, accepted_params, component_name, import_symbol, registry_spec
+from chuck_dreamer.policies.sources import GoToPose
 
 
 def test_every_policy_shorthand_resolves():
-  assert POLICY_SHORTHANDS["figure_eight"] == "chuck_dreamer.runtime.sources:FigureEight"
+  assert POLICY_SHORTHANDS["figure_eight"] == "chuck_dreamer.policies.sources:FigureEight"
   for short, target in POLICY_SHORTHANDS.items():
     assert callable(import_symbol(target)), short
 
@@ -36,7 +36,7 @@ def test_a_policy_without_a_target_fails_loudly():
 
 def test_switching_the_policy_does_not_carry_the_old_params():
   # On top of the base's SineSweep, whose params GoToPose would refuse.
-  cfg = load_config(aliases={"runtime.policy.target": POLICY_SHORTHANDS["go_to_pose"]})
+  cfg = load_config(aliases={"policies.policy.target": POLICY_SHORTHANDS["go_to_pose"]})
   assert isinstance(from_config(cfg).policy, GoToPose)
 
 
@@ -46,4 +46,4 @@ def test_recordings_carry_the_config_and_how_it_was_composed():
   assert OmegaConf.create(meta["composition"]).groups.machine == "h200"
   assert meta["seed"] == str(cfg.seed) and meta["command"]
   full = OmegaConf.create(meta["config"])
-  assert set(full.keys()) >= {"runtime", "model", "training"} and full.training.batch_size == 128
+  assert set(full.keys()) >= {"policies", "model", "training"} and full.training.batch_size == 128

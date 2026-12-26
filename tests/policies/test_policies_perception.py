@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from chuck_dreamer.runtime.modalities import OBJECT_XY
-from chuck_dreamer.runtime.perception import PerceptionPipeline
+from chuck_dreamer.policies.modalities import OBJECT_XY
+from chuck_dreamer.policies.perception import PerceptionPipeline
 
 
 class _Add:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from chuck_dreamer.runtime.modalities import (
+from chuck_dreamer.policies.modalities import (
   EE,
   IMAGE,
   OBJECT_XY,

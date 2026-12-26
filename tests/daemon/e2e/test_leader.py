@@ -58,7 +58,7 @@ def wait_until_at(rig, q) -> None:
 
 
 def test_the_arm_follows_the_leader(follower, leader):
-  driving = follower.drive("--policy", "manual", "--rate", "25", options=["runtime.logging.prefix=teleop"])
+  driving = follower.drive("--policy", "manual", "--rate", "25", options=["policies.logging.prefix=teleop"])
   # Further apart than the arm can go at once: its own limits hold, not the hand's.
   poses = [follower.pose(pan=0.6, wrist=-0.4), follower.pose(pan=-0.3, elbow=-0.4, jaw=0.9), follower.pose()]
   for pose in poses:
@@ -105,11 +105,11 @@ def test_a_policy_can_bring_a_leader_of_its_own(rig, tmp_path):
   goal   = rig.pose(pan=0.4, roll=0.5)
   config = tmp_path / "script.yaml"
   config.write_text(f"""
-runtime:
+policies:
   duration_s: 4.0
   leader:
     enabled: true
-    target: "chuck_dreamer.runtime.teleop:ScriptedLeaderReader"
+    target: "chuck_dreamer.policies.teleop:ScriptedLeaderReader"
     params: {{waypoints: [{rig.home.tolist()}, {goal.tolist()}], durations: 1.5}}
 """)
   rig.drive("--policy", "manual", "--no-log", config=config).ends()

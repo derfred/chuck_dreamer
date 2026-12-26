@@ -18,7 +18,7 @@ python main.py [-p PROFILE] [-g GROUP=VARIANT ...] [-c FILE ...] [--config-dir D
 
 The config is composed from layers. Each layer merges on top of the ones before it:
 
-1. **Base** (`configs/base/*.yaml`): every key with its repo default, split by topic (`model`, `training`, `runtime`, ...). This is the schema. A key that does not exist here is an error in every later layer, so a typo fails loudly instead of being ignored.
+1. **Base** (`configs/base/*.yaml`): every key with its repo default, split by topic (`model`, `training`, `policies`, ...). This is the schema. A key that does not exist here is an error in every later layer, so a typo fails loudly instead of being ignored.
 2. **Groups** (`configs/<group>/<variant>.yaml`): interchangeable variants of one topic, mounted at a fixed place in the tree (`_group.yaml` says where). Pick one per group with `-g group=variant`:
 
    | group        | mounts at                        | variants                                  |
@@ -43,8 +43,8 @@ Inspecting the result:
 
 ```bash
 python main.py config groups                         # groups, variants, profiles
-python main.py -p bench config show runtime.policy
-python main.py -p bench config show runtime.policy --explain   # which file set each key
+python main.py -p bench config show policies.policy
+python main.py -p bench config show policies.policy --explain   # which file set each key
 python main.py config rebuild run.rrd                # the command line that reproduces a recording/checkpoint
 ```
 
@@ -52,8 +52,8 @@ Every composed config records its own recipe under `composition`: profile, files
 
 Some details:
 
-- `runtime.perception` is a **named map** (`perception: {object: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`object: null`) entries. Entries run in `order`, then in definition order.
-- Changing the `target` of `runtime.policy` or `runtime.leader` discards the old `params`. Params the new target does not take are an error.
+- `policies.perception` is a **named map** (`perception: {object: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`object: null`) entries. Entries run in `order`, then in definition order.
+- Changing the `target` of `policies.policy` or `policies.leader` discards the old `params`. Params the new target does not take are an error.
 - The arm, its cameras and the safety limits are not part of this config. They belong to the daemon, which has a TOML file of its own (`configs/daemon/`, [rust/README.md](rust/README.md)).
 
 ## How to get started
