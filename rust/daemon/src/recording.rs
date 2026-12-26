@@ -4,7 +4,7 @@
 //! thread per recording writes it. A recording lasts until the arm is at rest
 //! after its session, so that it shows how the session ended whoever ended it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,6 +28,8 @@ const APPLICATION: &str = "chuck_dreamer";
 const MAX_ENTRIES: usize = 10_000;
 /// Images it may be behind, since those take memory.
 const MAX_IMAGES: usize = 64;
+/// Events kept for those who look at the daemon later.
+const MAX_RECENT: usize = 30;
 /// How long the arm may take to come to rest after its session.
 const EPILOGUE: Duration = Duration::from_secs(3);
 
@@ -71,6 +73,7 @@ pub struct Recorder {
     config: Mutex<RecordingConfig>,
     current: Mutex<Option<Arc<Recording>>>,
     writers: Mutex<Vec<JoinHandle<()>>>,
+    recent: Mutex<VecDeque<Event>>,
 }
 
 struct RecordingConfig {
@@ -102,6 +105,7 @@ impl Recorder {
             config: Mutex::new(RecordingConfig { dir, metadata }),
             current: Mutex::default(),
             writers: Mutex::default(),
+            recent: Mutex::default(),
         }
     }
 
@@ -166,6 +170,12 @@ impl Recorder {
         }
     }
 
+    /// The last things that happened, the latest at the end. Not what happens
+    /// all the time, or shows in the status.
+    pub fn recent(&self) -> Vec<Event> {
+        lock(&self.recent).iter().cloned().collect()
+    }
+
     fn push(&self, entry: impl FnOnce() -> Entry) {
         if let Some(r) = &*lock(&self.current) {
             r.queue.push(entry(), false);
@@ -215,6 +225,16 @@ impl Sink for Recorder {
     fn event(&self, event: Event) {
         if let Some(r) = &*lock(&self.current) {
             r.queue.push(Entry::Event(event.clone()), event.critical());
+        }
+        if !matches!(
+            event.name,
+            "mode_change" | "control_overrun" | "read_degraded" | "speed_limited"
+        ) {
+            let mut recent = lock(&self.recent);
+            if recent.len() == MAX_RECENT {
+                recent.pop_front();
+            }
+            recent.push_back(event.clone());
         }
         self.log.event(event);
     }
