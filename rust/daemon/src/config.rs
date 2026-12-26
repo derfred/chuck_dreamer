@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chuck_rt_core::control::{LoopConfig, MotionLimits};
+use chuck_rt_core::feetech::{FeetechConfig, N_SERVOS};
 use chuck_rt_core::fk::ArmFk;
 use chuck_rt_core::safety::SafetyLimiter;
+use chuck_rt_core::serial::{Calibration, Gains, ServoCalibration};
 use chuck_rt_core::trajectory::TrajectoryConfig;
 use chuck_rt_core::workspace::{ConvexPiece, LimiterConfig, WorkspaceLimiter};
 use serde::Deserialize;
@@ -65,6 +67,8 @@ pub struct Arm {
     pub fk_dq: [f64; 5],
     /// Where the fake arm is when the daemon starts; home if not given.
     pub fake_start: Option<Joints>,
+    /// For the driver `feetech`, and only for that.
+    pub feetech: Option<Servos>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -72,12 +76,191 @@ pub struct Arm {
 pub enum Driver {
     /// Lands on every command.
     Fake,
+    /// The SO-101's six STS3215 servos on a serial port, real or simulated.
+    Feetech,
 }
 
 impl Driver {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fake => "fake",
+            Self::Feetech => "feetech",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Servos {
+    pub port: String,
+    /// lerobot's calibration file of this arm.
+    pub calibration: PathBuf,
+    #[serde(default = "baudrate")]
+    pub baudrate: u32,
+    /// How long to wait for an answer.
+    #[serde(default = "timeout_s")]
+    pub timeout_s: f64,
+    /// Gains of the servos' own position loop; the defaults are lerobot's. A
+    /// low `p` makes the arm sag.
+    #[serde(default = "p_gain")]
+    pub p_gain: u8,
+    #[serde(default)]
+    pub i_gain: u8,
+    #[serde(default = "d_gain")]
+    pub d_gain: u8,
+    /// Let the arm go limp when the daemon is asked to end. It keeps holding
+    /// when the daemon fails or is killed.
+    #[serde(default = "limp_on_exit")]
+    pub limp_on_exit: bool,
+    /// Age at which the last position is reported as stale.
+    #[serde(default = "stale_after_s")]
+    pub stale_after_s: f64,
+    /// Without an answer for this long the daemon gives up on the arm.
+    #[serde(default = "lost_after_s")]
+    pub lost_after_s: f64,
+    #[serde(default = "temp_limit_c")]
+    pub temp_limit_c: f64,
+    /// Fraction of the full torque.
+    #[serde(default = "load_limit")]
+    pub load_limit: f64,
+    #[serde(default = "volt_min")]
+    pub volt_min: f64,
+}
+
+fn baudrate() -> u32 {
+    1_000_000
+}
+
+fn timeout_s() -> f64 {
+    0.010
+}
+
+fn p_gain() -> u8 {
+    16
+}
+
+fn d_gain() -> u8 {
+    32
+}
+
+fn limp_on_exit() -> bool {
+    true
+}
+
+fn stale_after_s() -> f64 {
+    0.1
+}
+
+fn lost_after_s() -> f64 {
+    1.0
+}
+
+fn temp_limit_c() -> f64 {
+    65.0
+}
+
+fn load_limit() -> f64 {
+    0.9
+}
+
+fn volt_min() -> f64 {
+    9.0
+}
+
+/// Ticks between reads of the motor currents, which take a transaction of
+/// their own, and how many may be skipped for lack of time.
+const SLOW_DECIMATION: u32 = 25;
+const SLOW_MAX_SKIPS: u32 = 200;
+
+/// A servo's entry in lerobot's calibration file.
+#[derive(Debug, Deserialize)]
+struct CalibratedServo {
+    id: u8,
+    drive_mode: i32,
+    homing_offset: i32,
+    range_min: i32,
+    range_max: i32,
+}
+
+impl Servos {
+    fn check(&self) -> Result<(), Error> {
+        for (name, v) in [
+            ("timeout_s", self.timeout_s),
+            ("stale_after_s", self.stale_after_s),
+            ("lost_after_s", self.lost_after_s),
+            ("temp_limit_c", self.temp_limit_c),
+            ("load_limit", self.load_limit),
+            ("volt_min", self.volt_min),
+        ] {
+            positive(&format!("arm.feetech.{name}"), v)?;
+        }
+        Ok(())
+    }
+
+    pub fn timeout(&self) -> Result<Duration, Error> {
+        Ok(Duration::try_from_secs_f64(self.timeout_s)?)
+    }
+
+    pub fn gains(&self) -> Gains {
+        Gains {
+            p: self.p_gain,
+            i: self.i_gain,
+            d: self.d_gain,
+        }
+    }
+
+    pub fn schedule(&self) -> FeetechConfig {
+        FeetechConfig {
+            slow_decimation: SLOW_DECIMATION,
+            slow_max_skips: SLOW_MAX_SKIPS,
+            stale_after_s: self.stale_after_s,
+            lost_after_s: self.lost_after_s,
+            temp_limit_c: self.temp_limit_c,
+            load_limit: self.load_limit,
+            volt_min: self.volt_min,
+            limp_on_exit: self.limp_on_exit,
+        }
+    }
+
+    /// The arm's calibration, and the homing offsets its servos should have.
+    pub fn calibration(&self, arm: &Arm) -> Result<(Calibration, [i32; N_SERVOS]), Error> {
+        let within = |e: Error| format!("{}: {e}", self.calibration.display());
+        let text = std::fs::read_to_string(&self.calibration).map_err(|e| within(e.into()))?;
+        parse_calibration(&text, arm).map_err(|e| within(e).into())
+    }
+}
+
+fn parse_calibration(text: &str, arm: &Arm) -> Result<(Calibration, [i32; N_SERVOS]), Error> {
+    let file: BTreeMap<String, CalibratedServo> = serde_json::from_str(text)?;
+    let servos = JOINTS
+        .iter()
+        .map(|&joint| file.get(joint).ok_or(format!("no entry for {joint}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let jaw = N_SERVOS - 1;
+    let calibration = Calibration::new(
+        std::array::from_fn(|i| ServoCalibration {
+            id: servos[i].id,
+            range_min: servos[i].range_min,
+            range_max: servos[i].range_max,
+            inverted: servos[i].drive_mode != 0,
+        }),
+        (arm.lower[jaw], arm.upper[jaw]),
+    )?;
+    Ok((
+        calibration,
+        std::array::from_fn(|i| servos[i].homing_offset),
+    ))
+}
+
+impl Arm {
+    /// The servos to drive, if it has any.
+    pub fn servos(&self) -> Result<Option<&Servos>, Error> {
+        match (self.driver, &self.feetech, self.fake_start) {
+            (Driver::Fake, None, _) => Ok(None),
+            (Driver::Feetech, Some(servos), None) => Ok(Some(servos)),
+            (Driver::Fake, Some(_), _) => Err("arm.feetech is not for the driver fake".into()),
+            (Driver::Feetech, None, _) => Err("the driver feetech needs arm.feetech".into()),
+            (Driver::Feetech, _, Some(_)) => Err("arm.fake_start is for the driver fake".into()),
         }
     }
 }
@@ -89,6 +272,8 @@ pub struct Control {
     pub coast_to_stop_s: f64,
     /// Longest measurement age the arm may keep moving on.
     pub stale_hold_s: f64,
+    /// What reading the arm may take per tick; no limit if not given.
+    pub read_budget_s: Option<f64>,
 }
 
 impl Default for Control {
@@ -97,6 +282,7 @@ impl Default for Control {
             rate_hz: 50.0,
             coast_to_stop_s: 0.1,
             stale_hold_s: 0.1,
+            read_budget_s: None,
         }
     }
 }
@@ -209,6 +395,9 @@ impl Config {
         let mut cfg: Self = toml::from_str(text)?;
         cfg.server.socket = dir.join(&cfg.server.socket);
         cfg.arm.urdf = dir.join(&cfg.arm.urdf);
+        if let Some(servos) = &mut cfg.arm.feetech {
+            servos.calibration = dir.join(&servos.calibration);
+        }
         cfg.check()?;
         Ok(cfg)
     }
@@ -216,7 +405,13 @@ impl Config {
     fn check(&self) -> Result<(), Error> {
         positive("server.idle_timeout_s", self.server.idle_timeout_s)?;
         positive("control.rate_hz", self.control.rate_hz)?;
+        if let Some(budget) = self.control.read_budget_s {
+            positive("control.read_budget_s", budget)?;
+        }
         let arm = &self.arm;
+        if let Some(servos) = arm.servos()? {
+            servos.check()?;
+        }
         let poses = [
             ("home", Some(&arm.home)),
             ("fake_start", arm.fake_start.as_ref()),
@@ -252,7 +447,7 @@ impl Config {
     pub fn control_loop(&self, fk: &ArmFk) -> LoopConfig {
         LoopConfig {
             period: Duration::from_secs_f64(1.0 / self.control.rate_hz),
-            budget_s: f64::INFINITY,
+            budget_s: self.control.read_budget_s.unwrap_or(f64::INFINITY),
             fk: Some(fk.clone()),
         }
     }
@@ -350,5 +545,41 @@ mod tests {
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = 0").contains("careful"));
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = nan").contains("careful"));
         assert!(error("home  = [0.0", "home  = [9.0").contains("shoulder_pan"));
+        assert!(error("\"fake\"", "\"feetech\"").contains("arm.feetech"));
+    }
+
+    const SO101: &str = include_str!("../../../configs/daemon/so101.toml");
+
+    #[test]
+    fn the_real_arm_is_not_the_fake_one() {
+        let cfg = parse(SO101).unwrap();
+        assert!(cfg.arm.servos().unwrap().is_some());
+        let bad = SO101.replace("\"feetech\"", "\"fake\"");
+        assert!(parse(&bad).unwrap_err().to_string().contains("fake"));
+    }
+
+    #[test]
+    fn lerobots_calibration_file_is_read_by_joint() {
+        let arm = parse(SO101).unwrap().arm;
+        let servo = |i: usize| {
+            format!(
+                r#""{}": {{"id": {}, "drive_mode": 0, "homing_offset": {},
+                    "range_min": 1000, "range_max": 3000}}"#,
+                JOINTS[i],
+                i + 1,
+                i * 10
+            )
+        };
+        // In any order.
+        let servos: Vec<_> = (0..N_SERVOS).rev().map(servo).collect();
+        let text = format!("{{{}}}", servos.join(", "));
+        let (calibration, homing) = parse_calibration(&text, &arm).unwrap();
+        assert_eq!(homing, [0, 10, 20, 30, 40, 50]);
+        let q = calibration.to_radians(&[2000, 2000, 2000, 2000, 2000, 3000]);
+        assert_eq!((q[0], q[5]), (0.0, arm.upper[5]));
+
+        let missing = text.replace("elbow_flex", "elbow");
+        let e = parse_calibration(&missing, &arm).unwrap_err().to_string();
+        assert!(e.contains("elbow_flex"), "{e}");
     }
 }

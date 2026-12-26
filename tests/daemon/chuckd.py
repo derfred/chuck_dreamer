@@ -55,7 +55,7 @@ class Chuckd:
     self.binary = binary
     self.sock   = directory / "sock"
     self.file   = directory / "config.toml"
-    config      = tomllib.loads(EXAMPLE.read_text())
+    config      = example()
     config["server"]["socket"] = str(self.sock)
     config["arm"]["urdf"]      = str((EXAMPLE.parent / config["arm"]["urdf"]).resolve())
     self.config = _merge(config, overrides or {})
@@ -100,6 +100,10 @@ class Chuckd:
   def kill(self) -> None:
     self.send_signal(signal.SIGKILL)
     self.wait()
+
+
+def example() -> dict[str, Any]:
+  return tomllib.loads(EXAMPLE.read_text())
 
 
 def _merge(into: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:

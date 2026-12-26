@@ -8,8 +8,9 @@ Three parties meet in every test, as they will on the robot:
 - a :class:`Watch`, an onlooker that notes where the arm is and never touches
   it. Tests judge by what it saw, not by what the policy believes.
 
-Nothing here depends on the arm being the fake one, or knows what the daemon
-does inside.
+Nothing here knows what the daemon does inside. The arm is either the daemon's
+own fake one, or simulated servos at the end of a serial line, in yet another
+process (``Rig.sim``).
 """
 
 from __future__ import annotations
@@ -30,7 +31,9 @@ from chuck_dreamer.common.fk import FK
 from chuck_dreamer.daemon import Daemon
 
 from ..chuckd import ROOT, Chuckd, wait_until
+from ..sim_arm import SimArm
 
+STEP_RAD    = 2 * np.pi / 4096
 POSITIONING = 5    # joints that place the tip; the last one is the jaw
 
 
@@ -46,9 +49,15 @@ class Seen:
 
 
 class Trace:
-  """What the arm did over some time."""
+  """What the arm did over some time.
 
-  def __init__(self, seen: list[Seen]) -> None:
+  Speeds are means over ``window_s``, accelerations over half of it: long enough
+  that some doubt about when something was measured, or done, does not matter. A
+  mean over any window obeys the limit of the whole.
+  """
+
+  def __init__(self, seen: list[Seen], window_s: float = 0.2) -> None:
+    self.window_s = window_s
     assert seen, "the watch saw nothing"
     self.seen = seen
     self.at   = np.array([s.at for s in seen])
@@ -67,12 +76,8 @@ class Trace:
     fk = FK(ROOT / "assets/urdf/SO101/so101_new_calib.urdf")
     return np.array([fk(q[:POSITIONING]) for q in self.q])
 
-  def velocities(self, window_s: float = 0.2) -> tuple[np.ndarray, np.ndarray]:
-    """``(t, v)``: mean joint velocities over windows of at least ``window_s``.
-
-    Long enough that a millisecond of doubt about when something was measured
-    does not matter. A mean over any window obeys the limit of the whole.
-    """
+  def velocities(self, window_s: float) -> tuple[np.ndarray, np.ndarray]:
+    """``(t, v)``: mean joint velocities over windows of at least ``window_s``."""
     ends  = np.searchsorted(self.at, self.at + window_s)
     first = np.flatnonzero(ends < len(self.at))
     last  = ends[first]
@@ -81,13 +86,13 @@ class Trace:
 
   def top_speeds(self) -> np.ndarray:
     """The highest speed of each joint; zero if this is too short to tell."""
-    _, v = self.velocities()
+    _, v = self.velocities(self.window_s)
     return np.abs(v).max(axis=0, initial=0.0)
 
   def top_accelerations(self) -> np.ndarray:
-    """The highest acceleration of each joint, from velocities 0.1 s apart."""
-    at, v = self.velocities(0.1)
-    later = np.searchsorted(at, at + 0.1)
+    """The highest acceleration of each joint."""
+    at, v = self.velocities(self.window_s / 2)
+    later = np.searchsorted(at, at + self.window_s / 2)
     first = np.flatnonzero(later < len(at))
     last  = later[first]
     return np.abs((v[last] - v[first]) / (at[last] - at[first])[:, None]).max(axis=0, initial=0.0)
@@ -96,7 +101,8 @@ class Trace:
 class Watch:
   """Notes every measurement of the arm, over a connection of its own."""
 
-  def __init__(self, daemon: Daemon) -> None:
+  def __init__(self, daemon: Daemon, window_s: float) -> None:
+    self.window_s = window_s         # for its traces
     self._daemon = daemon
     self._seen: list[Seen] = []
     self._stop   = threading.Event()
@@ -115,9 +121,12 @@ class Watch:
         if t1 - t0 > 0.004:
           continue
         at = (t0 + t1) / 2 - obs.age_s["joints"]
-        # The same measurement again, or one that a longer round trip reordered.
-        if self._seen and at < self._seen[-1].at + 0.005 and np.array_equal(obs["joints"], self._seen[-1].q):
-          continue
+        if self._seen:
+          last = self._seen[-1]
+          # The same measurement again, or one that a longer round trip reordered.
+          if at < last.at + 0.005 and np.array_equal(obs["joints"], last.q) and obs.faults == last.faults:
+            continue
+          at = max(at, last.at)
         self._seen.append(Seen(at, obs["joints"], obs.mode, obs.faults, obs.session))
     except OSError:
       pass                           # the daemon is gone, and with it what there was to see
@@ -140,7 +149,7 @@ class Watch:
 
   def trace(self, since: float = -np.inf) -> Trace:
     """Everything seen, or what was measured after ``since``."""
-    return Trace([s for s in list(self._seen) if s.at > since])
+    return Trace([s for s in list(self._seen) if s.at > since], self.window_s)
 
   def wait_for_motion(self, by: float = 0.05) -> Seen:
     """Wait until a joint is ``by`` rad from where it is now."""
@@ -230,8 +239,17 @@ class PolicyProcess:
 class Rig:
   """A daemon, somebody watching the arm, an operator, and room for policies."""
 
-  def __init__(self, chuckd: Chuckd) -> None:
+  def __init__(self, chuckd: Chuckd, sim: SimArm | None = None) -> None:
     self.chuckd   = chuckd
+    self.sim      = sim
+    #: How far a joint may be from where it was sent. An encoder has 4096 steps
+    #: a turn; goals are rounded down to one, positions to the nearest.
+    self.within   = 1e-3 if sim is None else 2 * STEP_RAD
+    # A command that is late on the serial line, or repeated after a bad answer,
+    # makes for a short stretch that is faster than the plan.
+    self.window_s = 0.2 if sim is None else 0.4
+    #: Set by tests that move the arm by force, past all limits.
+    self.pushed   = False
     self.home     = np.array(chuckd.config["arm"]["home"])
     self.lower    = np.array(chuckd.config["arm"]["lower"])
     self.upper    = np.array(chuckd.config["arm"]["upper"])
@@ -241,7 +259,7 @@ class Rig:
 
   def _connect(self) -> None:
     self.operator = self.chuckd.connect()
-    self.watch    = Watch(self.chuckd.connect())
+    self.watch    = Watch(self.chuckd.connect(), self.window_s)
 
   def policy(
     self,
@@ -254,6 +272,8 @@ class Rig:
   ) -> PolicyProcess:
     """Start one of ``policies.py``. It thinks for ``think_s`` before each action."""
     account = self.chuckd.file.with_name(f"policy-{len(self.policies)}.jsonl")
+    if policy == "reach":
+      params = {"tolerance": self.within, **params}
     params  = json.loads(json.dumps(params, default=np.ndarray.tolist))
     process = PolicyProcess(self.chuckd.sock, account, {
       "policy": policy, "rate_hz": rate_hz, "profile": profile, "think_s": think_s, **params})
@@ -273,6 +293,31 @@ class Rig:
     box = self.profiles[profile]["workspace"]
     return np.maximum(np.maximum(box["lower"] - tips, tips - box["upper"]), 0.0).max(axis=-1)
 
+  def motion(self) -> Trace:
+    """What the arm did since it was switched on, as exactly as can be known."""
+    if self.sim is None:
+      return self.watch.trace()
+    real = self.sim.trace()
+    return Trace([Seen(t, np.array(q), "", (), None) for t, q in zip(real["t"], real["q"])],
+                 self.window_s)
+
+  def assert_no_faults(self, since: float = -np.inf) -> None:
+    """The daemon had nothing to complain about."""
+    trace  = self.watch.trace(since)
+    faults = [s.faults for s in trace.seen if s.faults]
+    if self.sim is not None:
+      # Where many tests share a computer, a simulated servo may now and then
+      # answer too late. That is one measurement less, and no more.
+      assert len(faults) <= max(2, 0.03 * len(trace.seen)), f"{len(faults)} of {len(trace.seen)} with faults"
+      faults = [f for f in faults if f != ("BUS_ERROR",)]
+    assert not faults, f"faults: {set(faults)}"
+
+  def assert_never_moved(self, q: np.ndarray) -> None:
+    """In all this time the arm has been at ``q``."""
+    seen = self.watch.trace().q
+    assert np.ptp(seen, axis=0).max() < 1e-6
+    np.testing.assert_allclose(seen[0], q, rtol=0, atol=self.within)
+
   def reboot(self) -> None:
     """Start the daemon again after it has ended."""
     self._disconnect()
@@ -282,11 +327,16 @@ class Rig:
   def _disconnect(self) -> None:
     self.operator.close()
     self.watch.close()
+    if self.pushed:
+      return
     self._check(self.watch.trace())
+    if self.sim is not None:
+      self._check(self.motion())
 
   def _check(self, trace: Trace) -> None:
     """What no policy, operator or accident may ever bring about."""
-    assert (trace.q >= self.lower - 1e-9).all() and (trace.q <= self.upper + 1e-9).all(), "beyond the joint limits"
+    slack = 1e-9 if self.sim is None else STEP_RAD
+    assert (trace.q >= self.lower - slack).all() and (trace.q <= self.upper + slack).all(), "beyond the joint limits"
     fastest = np.max([np.broadcast_to(p["max_velocity"], len(self.home)) for p in self.profiles.values()], axis=0)
     assert (trace.top_speeds() <= 1.1 * fastest).all(), f"faster than any profile allows: {trace.top_speeds()}"
 

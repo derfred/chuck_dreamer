@@ -100,7 +100,7 @@ def test_a_policy_too_slow_for_its_observations_moves_nothing(rig):
   policy = rig.policy("lean", think_s=0.7, goal=far(rig))
   policy.wait_for_steps(3)
   assert {(step["accepted"], step["reason"]) for step in policy.steps} == {(False, "stale_observation")}
-  np.testing.assert_array_equal(rig.watch.trace().q, np.tile(rig.home, (len(rig.watch.trace().q), 1)))
+  rig.assert_never_moved(rig.home)
 
 
 @pytest.mark.parametrize("goal, code", [([0.0] * 5, "invalid_action"), ([float("nan")] * 6, "invalid_action")],
@@ -111,5 +111,5 @@ def test_a_policy_with_nonsense_for_actions_moves_nothing(rig, goal, code):
   assert policy.ended["code"] == code
   assert ended_as(rig)
   rig.watch.assert_stays()
-  np.testing.assert_array_equal(rig.watch.now.q, rig.home)
+  rig.assert_never_moved(rig.home)
   assert_the_next_policy_works(rig)

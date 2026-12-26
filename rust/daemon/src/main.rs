@@ -31,7 +31,7 @@ fn run(config: &Path) -> Result<(), Error> {
     // From here on a signal ends us in order rather than on the spot.
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
-    let backend = arm::open(&cfg.arm);
+    let backend = arm::open(&cfg.arm)?;
     let daemon = Daemon::start(cfg, backend, Log::start()?)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
     eprintln!("chuckd: ready on {}", socket.display());

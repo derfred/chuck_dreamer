@@ -372,20 +372,7 @@ impl Daemon {
     }
 
     fn fault_names(&self) -> Vec<&'static str> {
-        let bits = self.channel.state().map_or(0, |s| s.faults);
-        let mut names: Vec<_> = [
-            (faults::STALE_Q, "STALE_Q"),
-            (faults::READ_STARVED, "READ_STARVED"),
-            (faults::BUS_ERROR, "BUS_ERROR"),
-            (faults::SLOW_DEFERRED, "SLOW_DEFERRED"),
-            (faults::OVER_TEMP, "OVER_TEMP"),
-            (faults::OVER_LOAD, "OVER_LOAD"),
-            (faults::UNDER_VOLT, "UNDER_VOLT"),
-        ]
-        .into_iter()
-        .filter(|(bit, _)| bits & bit != 0)
-        .map(|(_, name)| name)
-        .collect();
+        let mut names = faults::names(self.channel.state().map_or(0, |s| s.faults));
         if self.control.timed_out() {
             names.push("POLICY_TIMEOUT");
         }

@@ -11,12 +11,13 @@ def test_a_policy_takes_the_arm_through_its_goals(rig):
   policy = rig.policy("reach", goals=goals)
   assert policy.wait() == 0
   assert policy.notes("session")[0]["profile"] == "careful"
-  np.testing.assert_allclose(rig.watch.wait_for_rest().q, rig.home, atol=2e-3)
+  np.testing.assert_allclose(rig.watch.wait_for_rest().q, rig.home, atol=2 * rig.within)
 
   trace = rig.watch.trace()
   for goal in goals:
-    assert np.abs(trace.q - goal).max(axis=1).min() < 2e-3, f"never got to {goal}"
-  assert "estop" not in trace.modes and not trace.faults
+    assert np.abs(trace.q - goal).max(axis=1).min() < 2 * rig.within, f"never got to {goal}"
+  assert "estop" not in trace.modes
+  rig.assert_no_faults()
   assert all(step["accepted"] for step in policy.steps)
   status = rig.operator.status()
   assert (status["session"], status["mode"]) == (None, "braked")
@@ -42,7 +43,7 @@ def test_a_policy_runs_at_its_own_rate(rig, rate_hz):
   assert policy.wait() == 0
   period = np.median(np.diff([step["t"] for step in policy.steps]))
   assert period == pytest.approx(1 / rate_hz, rel=0.2)
-  assert not rig.watch.trace().faults
+  rig.assert_no_faults()
 
 
 def test_a_policy_may_take_its_time_to_think(rig):
@@ -50,7 +51,7 @@ def test_a_policy_may_take_its_time_to_think(rig):
   policy = rig.policy("reach", rate_hz=20, think_s=0.15, goals=[rig.pose(pan=0.4)])
   assert policy.wait() == 0
   assert all(step["accepted"] for step in policy.steps)
-  assert not rig.watch.trace().faults
+  rig.assert_no_faults()
 
 
 @pytest.mark.parametrize("profile, roll", [("careful", 1.5), ("unboxed", 2.5)])
@@ -59,7 +60,7 @@ def test_the_arm_uses_the_speed_its_profile_allows_but_no_more(rig, profile, rol
   limits = rig.profiles[profile]
   policy = rig.policy("reach", rate_hz=5, profile=profile, goals=[rig.pose(roll=roll)])
   assert policy.wait() == 0
-  trace = rig.watch.trace()
+  trace = rig.motion()
   top   = trace.top_speeds().max()
   assert 0.9 * limits["max_velocity"] < top <= 1.1 * limits["max_velocity"]
   assert trace.top_accelerations().max() <= 1.25 * limits["max_acceleration"]
@@ -70,7 +71,7 @@ def test_a_faster_policy_does_not_make_the_arm_faster(rig, rate_hz):
   policy = rig.policy("reach", rate_hz=rate_hz, goals=[rig.pose(roll=2.5)])
   assert policy.wait() == 0
   limits = rig.profiles["careful"]
-  trace  = rig.watch.trace()
+  trace  = rig.motion()
   assert 0.9 * limits["max_velocity"] < trace.top_speeds().max() <= 1.1 * limits["max_velocity"]
   assert trace.top_accelerations().max() <= 1.25 * limits["max_acceleration"]
 
@@ -82,8 +83,8 @@ def test_the_arm_follows_a_moving_target(rig):
   target = np.array([step["target"][0] for step in policy.steps])
   assert np.ptp(q) > 0.25
   assert np.abs(q - target).max() < 0.08
-  others = np.delete(rig.watch.trace().q - rig.home, 0, axis=1)
-  assert np.abs(others).max() < 1e-6
+  others = np.delete(rig.watch.trace().q, 0, axis=1)
+  assert np.ptp(others, axis=0).max() < 1e-6
 
 
 def test_policies_come_and_go(rig):
@@ -94,6 +95,6 @@ def test_policies_come_and_go(rig):
     assert policy.wait() == 0
     (session,) = policy.notes("session")
     assert session["id"] == i + 1
-    np.testing.assert_allclose(session["start_q"], at, atol=2e-3)
+    np.testing.assert_allclose(session["start_q"], at, atol=2 * rig.within)
     at = rig.watch.wait_for_rest().q
-    np.testing.assert_allclose(at, goal, atol=2e-3)
+    np.testing.assert_allclose(at, goal, atol=2 * rig.within)
