@@ -36,6 +36,8 @@ pub enum Request {
     Resume,
     Estop(Estop),
     Release(Release),
+    Limp(Limp),
+    Hold,
     Status,
 }
 
@@ -139,6 +141,14 @@ pub struct Estop {
 pub struct Release {
     /// The e-stop this clears, from `status`.
     pub estop: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limp {
+    /// The e-stop this clears, from `status`, if the arm is stopped.
+    #[serde(default)]
+    pub estop: Option<u64>,
 }
 
 /// Elements in C order, little-endian.
@@ -399,6 +409,10 @@ pub enum Code {
     NotHolder,
     InvalidAction,
     NotPaused,
+    /// The arm has no torque; `hold` it first.
+    Limp,
+    /// Letting go of the arm, or holding it again, did not work.
+    TorqueFailed,
     NotEstopped,
     WrongEstop,
     ControlFailed,
@@ -486,6 +500,8 @@ fn parse(op: &str, args: &Value) -> Result<Request, Fault> {
         "resume" => read::<NoArgs>(op, args).map(|_| Request::Resume)?,
         "estop" => Request::Estop(read(op, args)?),
         "release" => Request::Release(read(op, args)?),
+        "limp" => Request::Limp(read(op, args)?),
+        "hold" => read::<NoArgs>(op, args).map(|_| Request::Hold)?,
         "status" => read::<NoArgs>(op, args).map(|_| Request::Status)?,
         _ => return Err(Fault::new(Code::UnknownOp, format!("unknown op {op:?}"))),
     })

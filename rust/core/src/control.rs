@@ -14,7 +14,7 @@ use crate::all_finite;
 use crate::channel::{Channel, lock};
 use crate::clock;
 use crate::fk::{ArmFk, TipModel, positioning};
-use crate::mode::{ControlMode, ModeMachine, NotBraked};
+use crate::mode::{ControlMode, LimpError, ModeMachine, NotBraked};
 use crate::safety::SafetyLimiter;
 use crate::state::{ControlState, faults};
 use crate::telemetry::{ControlRow, Event, Sink};
@@ -31,6 +31,9 @@ pub trait Backend: Send {
     /// Measure the arm, starting no work not expected to fit in `budget_s`.
     fn read_state(&mut self, budget_s: f64) -> Result<ControlState, BackendError>;
     fn write_positions(&mut self, q: &[f64]) -> Result<(), BackendError>;
+    /// Take the torque off the arm, or hold it where it is then. After an error
+    /// it may be limp in part.
+    fn set_limp(&mut self, limp: bool) -> Result<(), BackendError>;
     /// The loop was asked to end, and does not touch the arm after this. Not
     /// called when it has failed: the arm then stays as it is.
     fn finish(&mut self) -> Result<(), BackendError> {
@@ -136,6 +139,16 @@ impl Signal {
     }
 }
 
+/// What somebody wants done about the torque, and what became of it.
+#[derive(Debug, Clone, PartialEq)]
+enum Torque {
+    Settled,
+    /// Off, clearing the e-stop of this number if there is one.
+    LimpWanted(Option<u64>),
+    HoldWanted,
+    Failed(String),
+}
+
 /// What the control thread shares with everyone else.
 struct Shared {
     cfg: LoopConfig,
@@ -146,6 +159,7 @@ struct Shared {
     channel: Arc<Channel>,
     sink: Arc<dyn Sink>,
     failure: Mutex<Option<String>>,
+    torque: Mutex<Torque>,
 }
 
 impl Shared {
@@ -193,6 +207,7 @@ impl ControlLoop {
                 channel,
                 sink,
                 failure: Mutex::new(None),
+                torque: Mutex::new(Torque::Settled),
             }),
             run: Mutex::new(None),
         }
@@ -269,6 +284,27 @@ impl ControlLoop {
         self.shared.modes.release()
     }
 
+    /// Have the arm go limp. `estop` is the e-stop this clears, if there is one.
+    pub fn request_limp(&self, estop: Option<u64>) -> Result<(), LimpError> {
+        self.shared.modes.may_limp(estop)?;
+        *lock(&self.shared.torque) = Torque::LimpWanted(estop);
+        Ok(())
+    }
+
+    /// Have a limp arm hold the pose it is in.
+    pub fn request_hold(&self) {
+        *lock(&self.shared.torque) = Torque::HoldWanted;
+    }
+
+    /// What became of the last such request; `None` before it is done.
+    pub fn torque_result(&self) -> Option<Result<(), String>> {
+        match &*lock(&self.shared.torque) {
+            Torque::Settled => Some(Ok(())),
+            Torque::Failed(e) => Some(Err(e.clone())),
+            Torque::LimpWanted(_) | Torque::HoldWanted => None,
+        }
+    }
+
     pub fn modes(&self) -> &ModeMachine<Option<Breach>> {
         &self.shared.modes
     }
@@ -331,6 +367,11 @@ struct Controller<'a> {
     /// The last command written, which the next plan and step start from.
     /// `None` when nothing holds the arm there.
     q_cmd_last: Option<Vec<f64>>,
+    /// Whether the arm has no torque. It then gets no commands.
+    limp: bool,
+    /// The mode in which holding a limp arm has failed, not to be tried again
+    /// before the next one.
+    unheld: Option<ControlMode>,
     /// Whether the last command was slowed down.
     slowed: bool,
     /// Those of the last measurement.
@@ -353,6 +394,8 @@ impl<'a> Controller<'a> {
             shared,
             backend,
             q_cmd_last: None,
+            limp: false,
+            unheld: None,
             slowed: false,
             faults: 0,
             seq_last: None,
@@ -366,6 +409,8 @@ impl<'a> Controller<'a> {
         self.limits = Arc::clone(&lock(&shared.limits));
         let limits = Arc::clone(&self.limits);
         let tick = shared.ticks.load(Ordering::Relaxed);
+        // Before the measurement, so that an arm holds where it is by then.
+        let regained = self.follow_torque();
         let mut row = ControlRow {
             t_wall: clock::wall(),
             t_mono: clock::monotonic(),
@@ -401,6 +446,9 @@ impl<'a> Controller<'a> {
         }
 
         let mode = self.follow_mode(&state, &mut row)?;
+        if regained {
+            self.trajectory = Trajectory::hold(&state.q, &limits.trajectory)?;
+        }
 
         row.dt = dt;
         row.mode = mode.as_str();
@@ -419,13 +467,77 @@ impl<'a> Controller<'a> {
             self.trajectory = self.trajectory.brake(&limits.trajectory);
             reference = self.trajectory.tick(dt, &limits.trajectory);
         }
-        if let Some(reference) = reference {
+        if let Some(reference) = reference
+            && !self.limp
+        {
             self.command(&state, reference.q, mode, &mut row)?;
         }
 
         row.q_meas.clone_from(&state.q);
         shared.sink.row(row);
         shared.ticks.store(tick + 1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Let go of the arm, or hold it again, as requested or as the mode asks
+    /// for. Returns whether it has just begun to hold.
+    fn follow_torque(&mut self) -> bool {
+        let shared = self.shared;
+        let wanted = lock(&shared.torque).clone();
+        let result = match wanted {
+            Torque::LimpWanted(estop) => Some(self.let_go(estop)),
+            Torque::HoldWanted if self.limp => Some(self.backend.set_limp(false)),
+            Torque::HoldWanted => Some(Ok(())),
+            Torque::Settled | Torque::Failed(_) => None,
+        };
+        let mut regained = false;
+        if let Some(result) = result {
+            if wanted == Torque::HoldWanted && result.is_ok() {
+                regained = std::mem::take(&mut self.limp);
+                shared.modes.held();
+            }
+            *lock(&shared.torque) = match result {
+                Ok(()) => Torque::Settled,
+                Err(e) => {
+                    shared.event("torque_failed", e.to_string());
+                    Torque::Failed(e.to_string())
+                }
+            };
+        }
+        // An e-stop freezes an arm that was limp, too.
+        let mode = shared.modes.mode();
+        if self.limp && mode != ControlMode::Limp && self.unheld != Some(mode) {
+            match self.backend.set_limp(false) {
+                Ok(()) => {
+                    self.limp = false;
+                    regained = true;
+                }
+                Err(e) => {
+                    shared.event("torque_failed", e.to_string());
+                    self.unheld = Some(mode);
+                    // So that nobody takes it for an arm that can be driven.
+                    let _ = shared.modes.limp(None);
+                }
+            }
+        }
+        if !self.limp || mode == ControlMode::Limp {
+            self.unheld = None;
+        }
+        regained
+    }
+
+    fn let_go(&mut self, estop: Option<u64>) -> Result<(), BackendError> {
+        self.shared.modes.may_limp(estop)?;
+        let gone = self.backend.set_limp(true);
+        // Somebody else may have been faster.
+        let agreed = gone.and_then(|()| Ok(self.shared.modes.limp(estop)?));
+        if let Err(e) = agreed {
+            self.backend.set_limp(false)?;
+            return Err(e);
+        }
+        self.limp = true;
+        // It is moved by hand before the next command.
+        self.q_cmd_last = None;
         Ok(())
     }
 
@@ -606,6 +718,7 @@ mod tests {
     struct Echo {
         q: Vec<f64>,
         reads: usize,
+        limp: bool,
         fail_at: Option<(usize, Failure)>,
     }
 
@@ -631,7 +744,18 @@ mod tests {
             Ok(state)
         }
         fn write_positions(&mut self, q: &[f64]) -> Result<(), BackendError> {
+            assert!(!self.limp, "a command for a limp arm");
             self.q = q.to_vec();
+            Ok(())
+        }
+        /// While limp it is moved; past 1 rad it cannot hold.
+        fn set_limp(&mut self, limp: bool) -> Result<(), BackendError> {
+            if limp {
+                self.q[0] += 0.4;
+            } else if self.q[0] > 1.0 {
+                return Err("out of range".into());
+            }
+            self.limp = limp;
             Ok(())
         }
     }
@@ -675,6 +799,7 @@ mod tests {
         let backend = Echo {
             q,
             reads: 0,
+            limp: false,
             fail_at,
         };
         control.start(Box::new(backend)).unwrap();
@@ -721,6 +846,50 @@ mod tests {
         fn write_positions(&mut self, _: &[f64]) -> Result<(), BackendError> {
             Err("no arm".into())
         }
+        fn set_limp(&mut self, _: bool) -> Result<(), BackendError> {
+            Err("no arm".into())
+        }
+    }
+
+    fn settled(control: &ControlLoop) -> Result<(), String> {
+        wait_until(|| control.torque_result().is_some());
+        control.torque_result().unwrap()
+    }
+
+    #[test]
+    fn a_limp_arm_gets_no_commands_and_holds_where_it_was_left() {
+        let (control, channel, _) = start(None);
+        let at = || channel.state().unwrap().q[0];
+        assert!(control.request_limp(None).is_err(), "it may be moving");
+        control.modes().request_brake();
+        assert!(control.modes().wait_for(ControlMode::Braked, Some(SEC)));
+        control.request_limp(None).unwrap();
+        settled(&control).unwrap();
+        assert_eq!(control.modes().mode(), ControlMode::Limp);
+        control.request_hold();
+        settled(&control).unwrap();
+        assert_eq!(control.modes().mode(), ControlMode::Braked);
+        let ticks = control.ticks();
+        wait_until(|| control.ticks() > ticks + 5);
+        assert_eq!(at(), 0.4);
+        // An e-stop has it hold as well.
+        control.request_limp(None).unwrap();
+        settled(&control).unwrap();
+        control.modes().latch_estop("x", None);
+        let ticks = control.ticks();
+        wait_until(|| control.ticks() > ticks + 5);
+        assert_eq!(at(), 0.8);
+        // Out of its range it cannot, and nobody may take it for held.
+        control.request_limp(Some(1)).unwrap();
+        settled(&control).unwrap();
+        control.request_hold();
+        assert_eq!(settled(&control), Err("out of range".into()));
+        assert_eq!(control.modes().mode(), ControlMode::Limp);
+        let id = 2;
+        control.modes().latch_estop("y", None);
+        wait_until(|| control.modes().clear_estop(id).is_ok());
+        assert!(control.modes().wait_for(ControlMode::Limp, Some(SEC)));
+        assert!(control.running());
     }
 
     #[test]

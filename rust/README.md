@@ -32,6 +32,24 @@ of a serial line. `-k servos` runs only the latter, `-k "not servos"` all the re
 The client is `chuck_dreamer.daemon`, the messages are in
 `daemon/src/protocol.rs`.
 
+## At the bench
+
+```bash
+uv run python -m chuck_dreamer.daemon status      # also: info, pause, resume, end
+uv run python -m chuck_dreamer.daemon stop hand in the way
+uv run python -m chuck_dreamer.daemon release 3   # the number is in the status
+uv run python -m chuck_dreamer.daemon limp        # THE ARM DROPS: support it
+uv run python -m chuck_dreamer.daemon hold
+```
+
+`$CHUCKD_SOCKET` or `--socket` says where the daemon is. A limp arm has no
+torque and can be moved by hand; the box does not stop it. No session starts
+until it holds again. This is also the way to bring back an arm that is e-stopped
+outside its box: `limp` with the number of the e-stop, move it, `hold`.
+
+`scripts/lab/probe_box.py record` finds the box: touch the hazards with the limp
+arm, and it prints the table for the config.
+
 ## Arms
 
 | `arm.driver` | |
@@ -119,7 +137,7 @@ is told to end.
 | No action for `policy_timeout_s`, counted from the first | brakes, holds | goes on with the next action |
 | Pause | brakes, holds | goes on after `resume` |
 | Connection lost, or silent for `idle_timeout_s` | brakes, holds | ended |
-| E-stop, tip outside the box, control loop failure | freezes | ended |
+| E-stop, tip outside the box, control loop failure | freezes; a limp one holds again | ended |
 
 An e-stop is released by its number. The arm then still holds until the next
 session starts. After a control loop failure only a restart helps.

@@ -15,7 +15,7 @@ use chuck_rt_core::channel::{Channel, Setpoint};
 use chuck_rt_core::clock;
 use chuck_rt_core::control::{Backend, ControlLoop};
 use chuck_rt_core::fk::{ArmFk, TipModel};
-use chuck_rt_core::mode::{ClearError, ControlMode};
+use chuck_rt_core::mode::{ClearError, ControlMode, LimpError};
 use chuck_rt_core::state::{ControlState, faults};
 use chuck_rt_core::telemetry::{Event, Sink as _};
 
@@ -23,8 +23,8 @@ use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
 use crate::protocol::{
     Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
-    Estop, EstopInfo, Fault, Log, Modality, Observation, Observe, Refusal, Reply, Request, Sample,
-    SessionInfo, SessionStart, SessionStarted, Status, VERSION,
+    Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Refusal, Reply, Request,
+    Sample, SessionInfo, SessionStart, SessionStarted, Status, VERSION,
 };
 use crate::recording::{Acted, Observed as Seen, Recorder};
 
@@ -323,6 +323,10 @@ impl Daemon {
             let message = format!("e-stop {} is not released: {}", latch.id, latch.reason);
             return Err(Fault::new(Code::Estopped, message));
         }
+        if self.control.modes().mode() == ControlMode::Limp {
+            let message = "the arm is limp; hold it first";
+            return Err(Fault::new(Code::Limp, message));
+        }
         let q = self.measured()?.q.clone();
         if limits.safety().breached_at(&q) {
             let by = limits.safety().outside_by(&q);
@@ -522,6 +526,52 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// Take the torque off the arm, for somebody to move it.
+    fn limp(&self, r: Limp) -> Result<Status, Fault> {
+        {
+            let st = self.state_at_rest()?;
+            if let Some(s) = &st.session {
+                let message = format!("{} holds session {}", s.client, s.id);
+                return Err(Fault::new(Code::Busy, message));
+            }
+            if self.control.modes().mode() == ControlMode::Limp {
+                drop(st);
+                return Ok(self.status());
+            }
+            self.control.request_limp(r.estop).map_err(|e| {
+                let code = match (e, r.estop) {
+                    (LimpError::Unnamed(_), None) => Code::Estopped,
+                    (LimpError::Unnamed(_), Some(_)) => Code::WrongEstop,
+                    (LimpError::Mode(_), _) => Code::ControlFailed,
+                };
+                Fault::new(code, e.to_string())
+            })?;
+        }
+        self.torque_settled()?;
+        Ok(self.status())
+    }
+
+    /// Have a limp arm hold where it is. One that holds already goes on.
+    fn hold(&self) -> Result<Status, Fault> {
+        drop(self.state_at_rest()?);
+        self.control.request_hold();
+        self.torque_settled()?;
+        // Outside its box it is stopped at once.
+        self.settle();
+        Ok(self.status())
+    }
+
+    fn torque_settled(&self) -> Result<(), Fault> {
+        self.wait(|| self.control.torque_result().is_some());
+        match self.control.torque_result() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(Fault::new(Code::TorqueFailed, e)),
+            None => Err(control_failed("it does not respond")),
+        }
+    }
+}
+
 /// End void sessions even when nobody asks. Also ends with the daemon.
 fn watch(daemon: &Weak<Daemon>) {
     while let Some(d) = daemon.upgrade() {
@@ -585,6 +635,8 @@ impl Client {
             Request::Resume => d.resume().map(status),
             Request::Estop(r) => Ok(status(d.estop(r))),
             Request::Release(r) => d.release(r.estop).map(status),
+            Request::Limp(r) => d.limp(r).map(status),
+            Request::Hold => d.hold().map(status),
             Request::Status => Ok(status(d.status())),
         }
     }

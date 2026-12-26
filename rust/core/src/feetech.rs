@@ -30,6 +30,8 @@ pub trait ServoBus: Send {
     fn write_positions(&mut self, q: &[f64]) -> Result<(), BusError>;
     /// Let the arm go limp.
     fn disable_torque(&mut self) -> Result<(), BusError>;
+    /// Have a limp arm hold the pose it is in.
+    fn hold(&mut self) -> Result<(), BusError>;
 }
 
 /// One register within a block, as the STS3215 lays it out. A transport must
@@ -351,6 +353,15 @@ impl<B: ServoBus> Backend for Feetech<B> {
         Ok(())
     }
 
+    fn set_limp(&mut self, limp: bool) -> Result<(), BackendError> {
+        if limp {
+            self.bus.disable_torque()?;
+        } else {
+            self.bus.hold()?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), BackendError> {
         if self.cfg.limp_on_exit {
             self.bus.disable_torque()?;
@@ -403,6 +414,10 @@ mod tests {
         }
         fn disable_torque(&mut self) -> Result<(), BusError> {
             self.limp = true;
+            Ok(())
+        }
+        fn hold(&mut self) -> Result<(), BusError> {
+            self.limp = false;
             Ok(())
         }
     }

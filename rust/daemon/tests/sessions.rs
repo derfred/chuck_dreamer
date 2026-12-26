@@ -46,6 +46,9 @@ impl Backend for Arm {
         }
         Ok(())
     }
+    fn set_limp(&mut self, _: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
 
 struct Quiet;

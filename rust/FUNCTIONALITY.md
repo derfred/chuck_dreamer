@@ -36,7 +36,7 @@ with the fake arm and with simulated servos.
 | B3 | Units and jaw mapping, from lerobot's calibration file | daemon | done | all of them with servos; `servos`: `an_arm_that_is_not_the_calibrated_one_is_refused`; an inverted jaw only in unit tests |
 | B4 | Servo gains, torque on and off, limp on exit | daemon | done | `servos`: `an_arm_fresh_from_the_factory_is_set_up_without_a_jump`, `an_arm_is_set_up_over_a_bad_line`, `a_killed_daemon_leaves_the_arm_holding_and_the_next_takes_over`, `the_arm_goes_limp_on_an_orderly_exit_if_so_configured` |
 | B5 | Interactive calibration (lerobot) | separate Python tool | - | |
-| B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool, needs G5 | open | |
+| B6 | `probe_box.py`: finding the box by moving the limp arm | separate tool | done; no longer writes poses to try the box with | `by_hand`: `the_box_is_found_by_touching_its_walls` |
 
 ## C. Sensors and perception
 
@@ -84,8 +84,8 @@ with the fake arm and with simulated servos.
 | G1 | Sessions: one policy at a time; brake and hold when it is gone | daemon | done | `operator`: `the_arm_has_one_policy_at_a_time`; `failing_policies`: `a_killed_policy_leaves_the_arm_at_rest`, `a_policy_that_crashes_leaves_the_arm_at_rest`, `a_policy_silent_for_too_long_loses_the_arm`; `motion`: `policies_come_and_go` |
 | G2 | Policy timeout | daemon | done | see A4 |
 | G3 | Refusing invalid actions; an e-stop when the control loop fails | daemon | done | `failing_policies`: `a_policy_with_nonsense_for_actions_moves_nothing`; the failing loop only in `rust/daemon/tests` |
-| G4 | Pause, e-stop, release and taking the arm away, from any connection | daemon | partly: no command line tool | `operator`: `a_pause_holds_the_arm_until_it_is_resumed`, `an_operator_can_take_the_arm_away`, `onlookers_do_not_disturb_the_policy` |
-| G5 | Limp mode, to move the arm by hand | daemon | open | |
+| G4 | Pause, e-stop, release and taking the arm away, from any connection | daemon | done | `by_hand`: `the_arm_can_be_stopped_from_a_shell`; `operator`: `a_pause_holds_the_arm_until_it_is_resumed`, `an_operator_can_take_the_arm_away`, `onlookers_do_not_disturb_the_policy` |
+| G5 | Limp mode, to move the arm by hand | daemon | done | `by_hand`: `a_limp_arm_is_moved_by_hand_and_holds_where_it_is_left`, `an_arm_outside_its_box_is_brought_back_by_hand`, `an_arm_does_not_go_limp_under_a_policy`, `an_estop_has_a_limp_arm_hold` |
 | G6 | Changing the configuration while running | daemon | open | |
 | G7 | Network: transport, authentication, image compression | both | open | |
 | G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |

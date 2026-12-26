@@ -1,322 +1,201 @@
 #!/usr/bin/env python3
-"""Find the workspace box by touching its walls with the real SO-101 follower.
+"""Find the workspace box by touching its walls with the real arm.
 
-Torque is switched OFF right after connecting: you move the arm by hand and the
-script reads the tip through the same ``FeetechBackend`` + FK the runtime uses
-(same calibration, same ``runtime.fk`` correction, same frame: arm base,
-metres). So a box built from these numbers means the same thing as the
-``ws_breach_m`` / ``ee_pos`` the control loop reports.
+The daemon lets the arm go limp, you move it by hand, and it says where the tip
+is: with the kinematics, calibration and frame it later enforces the box in.
 
-SUPPORT THE ARM before starting: it goes limp.
+SUPPORT THE ARM before starting: it drops. When you are done it holds again
+wherever you leave it, unless you say ``--stay-limp``.
 
-Config selection works like ``main.py``: ``--config-dir``, ``-p``, ``-g``,
-``-c``, ``-o``. The rig variant supplies port, calibration id and home pose.
+  watch   Where the tip is, until Ctrl-C.
+  record  Hold the tip somewhere, type a tag and Enter. Tags:
 
-Modes:
+            x- x+ y- y+ z- z+   a hazard on that side (the table is z-, a back
+                                plate x-, a camera post on the left y+). The
+                                wall goes --clearance inside the worst touch.
+            in [note]           a point the task must reach: checked to be in
+                                the box, and out of the slowdown margin.
+            home                the tip at the rest pose, to see if it needs a
+                                funnel.
+            (empty)             where the tip is, without keeping it.
+            undo                forget the last point.
+            box                 the box so far.
+            q                   done: print the table for the daemon's config.
 
-  watch   Live tip readout (mm, arm frame). Ctrl-C to stop.
-  record  Prompted capture. Hold the tip where you want and type a tag + Enter;
-          the tip is averaged over ~0.5 s and stored. Tags:
+          Points are kept in --out (JSON) at once. The same --out goes on with
+          them.
 
-            x- x+ y- y+ z- z+   a hazard on that side of the box (table
-                                surface = z-, back plate = x-, camera post on
-                                the left = y+, ...). The box wall goes
-                                --clearance inside the most restrictive touch.
-            in                  a point the task must reach (object area
-                                corners, push start/end). Checked to be inside
-                                the box and outside the slowdown margin.
-            home                the tip at the rest pose (for the funnel check).
-            (empty)             just print the current tip, store nothing.
-            undo                drop the last stored point.
-            box                 print the box the points so far give.
-            q                   finish: print the box + YAML, save JSON.
-
-          Points are appended to --out (JSON) as you go, so a crash loses
-          nothing; re-running with the same --out continues the session.
-
-Example:
-
-  python scripts/lab/probe_box.py --config-dir ~/chuck -g rig=bench record \\
-      --out ~/chuck/probe/bench_box.json --clearance 0.02
+  python scripts/lab/probe_box.py record --out ~/chuck/bench_box.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-WALLS = {"x-": (0, -1), "x+": (0, +1), "y-": (1, -1), "y+": (1, +1), "z-": (2, -1), "z+": (2, +1)}
-AXES  = "xyz"
+from chuck_dreamer.daemon import Daemon, DaemonError
+from chuck_dreamer.daemon.__main__ import SOCKET
+
+WALLS  = {"x-": (0, -1), "x+": (0, +1), "y-": (1, -1), "y+": (1, +1), "z-": (2, -1), "z+": (2, +1)}
+STILL  = 0.002     # m, how far the tip may wander while it is measured
 
 
-# -- hardware ----------------------------------------------------------------
-
-
-def _compose(args):
-  from chuck_dreamer.config import load_composed
-
-  groups = list(args.group)
-  if args.sim:
-    groups.append("backend=sim")
-  elif not any(g.startswith("backend=") for g in groups):
-    groups.append("backend=feetech")
-  # The probe never commands motion and must run before any box exists.
-  overrides = [*args.override, "runtime.control_loop.safety.workspace=null"]
-  return load_composed(
-    list(args.config) or None, overrides,
-    profile=args.profile, groups=groups, config_dirs=list(args.config_dir),
-  ).cfg
-
-
-def _build(args):
-  from omegaconf import OmegaConf
-
-  from chuck_dreamer.runtime.workspace import build_ee_tracker
-
-  cfg    = _compose(args)
-  b      = cfg.runtime.backend
-  params = OmegaConf.to_container(b.get("params") or {}, resolve=True)
-  assert isinstance(params, dict)
-  if args.port:
-    params["port"] = args.port
-  if not args.sim:
-    if not params.get("port"):
-      sys.exit("no serial port: choose a rig (-g rig=<name>), set CHUCK_FOLLOWER_PORT, or pass --port")
-    if not params.get("calibration_id"):
-      print("[warn] no calibration_id in the rig: lerobot looks for 'None.json'. "
-            "Use the id you calibrated/teleop with, or the angles are meaningless.")
-    # Never run lerobot's interactive calibration from here: a mismatch should
-    # be seen, not papered over mid-probe.
-    params["calibrate"] = False
-  if params.get("home_qpos") is None:
-    sys.exit("no home_qpos: choose a rig (-g rig=<name>) that sets runtime.rig.home_qpos")
-
-  from importlib import import_module
-  mod, _, name = str(b.target).partition(":")
-  backend = getattr(import_module(mod), name).from_config(cfg, **params)
-  return cfg, backend, build_ee_tracker(cfg.runtime)
-
-
-def _go_limp(backend) -> None:
-  bus = getattr(getattr(backend, "_follower", None), "bus", None)
-  if bus is not None and hasattr(bus, "disable_torque"):
-    bus.disable_torque()
-    print("torque OFF -- the arm is limp, move it by hand.")
-  else:
-    print("[sim] no torque to disable; the simulated arm stays where it is.")
-
-
-def _tip(backend, tracker, n: int = 1, dt: float = 0.0) -> tuple[np.ndarray, np.ndarray, float]:
-  """Mean tip (m) and q over ``n`` reads, plus the tip's spread (m, max axis std)."""
-  qs, ps = [], []
-  for _ in range(n):
-    q = backend.read_state().q
-    qs.append(q)
-    ps.append(tracker(q))
-    if dt:
-      time.sleep(dt)
-  ps_a = np.asarray(ps)
-  return ps_a.mean(axis=0), np.mean(qs, axis=0), float(ps_a.std(axis=0).max())
-
-
-def _mm(p) -> str:
+def mm(p: Any) -> str:
   return "[" + ", ".join(f"{v * 1000:+7.1f}" for v in p) + "] mm"
 
 
-# -- box from points ---------------------------------------------------------
+# -- the box from the points -----------------------------------------------------
 
-
-def suggest_box(points: list[dict], clearance: float):
-  """Per-axis bounds from tagged hazard touches, ``None`` where no touch yet."""
-  lower: list[float | None] = [None, None, None]
-  upper: list[float | None] = [None, None, None]
-  for pt in points:
-    if pt["tag"] not in WALLS:
-      continue
-    axis, sign = WALLS[pt["tag"]]
-    v = pt["tip"][axis]
-    if sign < 0:   # wall below/behind: the box starts clearance above the highest touch
-      lower[axis] = v + clearance if lower[axis] is None else max(lower[axis], v + clearance)
-    else:
-      upper[axis] = v - clearance if upper[axis] is None else min(upper[axis], v - clearance)
+def suggest_box(points: list[dict[str, Any]], clearance: float) -> tuple[np.ndarray, np.ndarray]:
+  """Its corners, NaN where nothing has been touched yet."""
+  lower, upper = np.full(3, np.nan), np.full(3, np.nan)
+  for point in points:
+    if point["tag"] in WALLS:
+      axis, sign = WALLS[point["tag"]]
+      if sign < 0:
+        lower[axis] = np.fmax(lower[axis], point["tip"][axis] + clearance)
+      else:
+        upper[axis] = np.fmin(upper[axis], point["tip"][axis] - clearance)
   return lower, upper
 
 
-def report(points: list[dict], clearance: float, margin: float, funnel: float | None) -> None:
+def report(points: list[dict[str, Any]], clearance: float, margin: float, funnel: float) -> str:
+  """The box, what is wrong with it, and the table for the config."""
   lower, upper = suggest_box(points, clearance)
-  print(f"\nbox from {sum(p['tag'] in WALLS for p in points)} hazard touches "
-        f"(clearance {clearance * 1000:.0f} mm):")
-  for i, a in enumerate(AXES):
-    lo = "  ???  " if lower[i] is None else f"{lower[i]:+.3f}"
-    hi = "  ???  " if upper[i] is None else f"{upper[i]:+.3f}"
-    print(f"  {a}: {lo} .. {hi} m")
-  missing = [f"{a}{s}" for i, a in enumerate(AXES) for s, v in (("-", lower[i]), ("+", upper[i])) if v is None]
+  missing      = [tag for tag, (axis, sign) in WALLS.items() if np.isnan((lower if sign < 0 else upper)[axis])]
   if missing:
-    print(f"  missing walls: {' '.join(missing)} -- touch something on those sides (or a reach limit).")
-    return
-  lo, hi = np.asarray(lower), np.asarray(upper)
-  if np.any(hi - lo <= 2 * margin):
-    print(f"  ! box is not wider than 2x the slowdown margin ({margin * 1000:.0f} mm) on some axis: "
-          f"the arm would crawl everywhere. Lower workspace_margin_m or re-probe.")
-  if np.any(hi <= lo):
-    print("  ! box is empty on some axis: the hazards overlap after clearance.")
-    return
+    return f"still to be touched, or at the end of the arm's reach: {' '.join(missing)}"
+  if (upper <= lower).any():
+    return f"no box: with a clearance of {clearance * 1000:.0f} mm the hazards leave nothing between them"
 
-  for pt in points:
-    if pt["tag"] != "in":
-      continue
-    p   = np.asarray(pt["tip"])
-    gap = float(np.min(np.minimum(p - lo, hi - p)))
-    state = "OUTSIDE" if gap < 0 else ("inside, in slowdown margin" if gap < margin else "inside")
-    print(f"  in-point {pt.get('note') or ''} {_mm(p)}: {state} (nearest wall {gap * 1000:+.0f} mm)")
+  out = []
+  if (upper - lower <= 2 * margin).any():
+    out.append(f"! it is slow everywhere: less than twice the margin of {margin * 1000:.0f} mm across")
+  needs_funnel = False
+  for point in points:
+    tip = np.asarray(point["tip"])
+    gap = float(np.minimum(tip - lower, upper - tip).min())
+    if point["tag"] == "in":
+      state = "OUTSIDE" if gap < 0 else "in the slowdown margin" if gap < margin else "fine"
+      out.append(f"in {point['note'] or '-'}: {state}, {gap * 1000:+.0f} mm to the nearest wall")
+    elif point["tag"] == "home":
+      needs_funnel = gap < 0
 
-  homes = [pt for pt in points if pt["tag"] == "home"]
-  need_funnel = False
-  if homes:
-    p   = np.asarray(homes[-1]["tip"])
-    out = float(np.max(np.maximum(np.maximum(lo - p, p - hi), 0.0)))
-    if out > 0:
-      need_funnel = True
-      print(f"  home tip {_mm(p)} is {out * 1000:.0f} mm outside the box: a home funnel is needed.")
-    else:
-      print(f"  home tip {_mm(p)} is inside the box: no funnel needed.")
-
-  f = funnel if funnel is not None else 0.03
-  print("\n# ---- paste into <config dir>/safety/<name>.yaml ----")
-  print(f"# Probed {time.strftime('%Y-%m-%d')}: hazards inset by {clearance * 1000:.0f} mm. Arm frame, metres.")
-  print(f"workspace: [[{lo[0]:.3f}, {lo[1]:.3f}, {lo[2]:.3f}], [{hi[0]:.3f}, {hi[1]:.3f}, {hi[2]:.3f}]]")
-  print(f"workspace_margin_m: {margin:.3f}")
-  if need_funnel or funnel is not None:
-    print(f"workspace_funnel_m: {f:.3f}")
-  print("# ----------------------------------------------------")
+  corner = lambda p: "[" + ", ".join(f"{v:.3f}" for v in p) + "]"     # noqa: E731
+  out += ["", f"# Probed {time.strftime('%Y-%m-%d')}, {clearance * 1000:.0f} mm inside the hazards.",
+          "[safety.profiles.careful.workspace]", f"lower = {corner(lower)}", f"upper = {corner(upper)}",
+          f"margin_m = {margin:.3f}"]
+  if needs_funnel:
+    out.append(f"funnel_m = {funnel:.3f}         # the rest pose is outside")
+  return "\n".join(out)
 
 
-# -- modes -------------------------------------------------------------------
+# -- the arm -----------------------------------------------------------------------
+
+def measure(daemon: Daemon, for_s: float) -> tuple[np.ndarray, np.ndarray, float]:
+  """Mean tip, m, and joints, rad, and how far the tip wandered, m."""
+  tips, joints = [], []
+  until = time.monotonic() + for_s
+  while True:
+    obs = daemon.observe(["tip/arm", "joints"])
+    tips.append(obs["tip/arm"])
+    joints.append(obs["joints"])
+    if time.monotonic() >= until:
+      return np.mean(tips, axis=0), np.mean(joints, axis=0), float(np.ptp(tips, axis=0).max())
+    time.sleep(0.03)
 
 
-def cmd_watch(backend, tracker, rate_hz: float) -> None:
-  print("Ctrl-C to stop.\n        tip x/y/z (arm frame)")
+def watch(daemon: Daemon) -> None:
   try:
     while True:
-      p, _, _ = _tip(backend, tracker)
-      print(f"\r  {_mm(p)}   ", end="", flush=True)
-      time.sleep(1.0 / rate_hz)
+      tip, _, _ = measure(daemon, 0.0)
+      print(f"\r  {mm(tip)}   ", end="", flush=True)
+      time.sleep(0.1)
   except KeyboardInterrupt:
     print()
 
 
-def cmd_record(backend, tracker, args) -> None:
-  out = Path(args.out).expanduser()
-  points: list[dict] = json.loads(out.read_text())["points"] if out.exists() else []
+def record(daemon: Daemon, args: argparse.Namespace) -> None:
+  out    = Path(args.out).expanduser()
+  points = json.loads(out.read_text())["points"] if out.exists() else []
   if points:
-    print(f"continuing {out}: {len(points)} points already stored")
+    print(f"going on with the {len(points)} points of {out}")
 
   def save() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"points": points, "clearance": args.clearance}, indent=1))
+    out.write_text(json.dumps({"points": points}, indent=1))
 
-  print("tags: x- x+ y- y+ z- z+ | in [note] | home | undo | box | q   (empty line: show tip)")
+  print("x- x+ y- y+ z- z+ | in [note] | home | undo | box | q    (empty: show the tip)")
   while True:
     try:
-      line = input("tag> ").strip()
+      tag, _, note = input("tag> ").strip().partition(" ")
     except (EOFError, KeyboardInterrupt):
       print()
       break
-    tag, _, note = line.partition(" ")
     if tag == "q":
       break
     if tag == "box":
-      report(points, args.clearance, args.margin, args.funnel)
+      print(report(points, args.clearance, args.margin, args.funnel))
       continue
     if tag == "undo":
       if points:
-        print(f"dropped {points.pop()}")
+        gone = points.pop()
+        print(f"  forgot {gone['tag']} {mm(gone['tip'])}")
         save()
       continue
-    p, q, spread = _tip(backend, tracker, n=10, dt=0.05)
+    if tag not in ("", "in", "home", *WALLS):
+      print(f"  no tag {tag!r}")
+      continue
+    tip, joints, wandered = measure(daemon, 0.5)
     if tag == "":
-      print(f"  tip {_mm(p)}")
-      continue
-    if tag not in WALLS and tag not in ("in", "home"):
-      print(f"  unknown tag {tag!r}")
-      continue
-    if spread > 0.002:
-      print(f"  ! tip moved {spread * 1000:.1f} mm during the capture: hold still and repeat. Not stored.")
-      continue
-    points.append({"tag": tag, "note": note, "tip": p.tolist(), "q": q.tolist(), "t": time.time()})
-    save()
-    print(f"  stored #{len(points)} {tag} {note} tip {_mm(p)}")
-  save()
-  report(points, args.clearance, args.margin, args.funnel)
-  print(f"\npoints saved to {out}")
-  write_test_overlays(points, out)
+      print(f"  tip {mm(tip)}")
+    elif wandered > STILL:
+      print(f"  ! not kept: the tip moved by {wandered * 1000:.1f} mm. Hold still and repeat.")
+    else:
+      points.append({"tag": tag, "note": note, "tip": tip.tolist(), "q": joints.tolist()})
+      save()
+      print(f"  {len(points)}: {tag} {note} {mm(tip)}")
+  print(report(points, args.clearance, args.margin, args.funnel))
 
 
-def _pose_overlay(poses: list[list[float]], comment: str, move_s: float) -> str:
-  rows = "\n".join("        - [" + ", ".join(f"{v:+.4f}" for v in q) + "]" for q in poses)
-  return (f"# {comment}\n# Absolute joint targets recorded by probe_box.py (radians, follower order).\n"
-          "runtime:\n  policy:\n    target: \"chuck_dreamer.runtime.sources:PoseSequence\"\n"
-          f"    params:\n      relative: false\n      move_s: {move_s}\n      hold_s: 3.0\n"
-          f"      poses:\n{rows}\n")
-
-
-def write_test_overlays(points: list[dict], out: Path) -> None:
-  """Overlay files (-c) that drive the arm at what was probed, for validation.
-
-  walls: per wall, the most restrictive hazard touch -- the arm is commanded
-  *to the hazard* and must stop ``clearance`` short of it. reach: every
-  ``in`` point -- the arm must get there.
-  """
-  walls = []
-  for tag, (axis, sign) in WALLS.items():
-    touches = [p for p in points if p["tag"] == tag]
-    if touches:
-      worst = (max if sign < 0 else min)(touches, key=lambda p: p["tip"][axis])
-      walls.append(worst["q"])
-  reach = [p["q"] for p in points if p["tag"] == "in"]
-  for name, poses, comment in (
-    ("walls", walls, "Wall test: each pose is a hazard touch; the box must stop the tip short of it."),
-    ("reach", reach, "Reach test: each pose is a point the task needs; the arm must get there."),
-  ):
-    if poses:
-      path = out.with_name(f"{out.stem}_{name}.yaml")
-      path.write_text(_pose_overlay(poses, comment, move_s=6.0))
-      print(f"wrote {path} ({len(poses)} poses)")
-
-
-def main() -> None:
+def main() -> int:
   ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-  ap.add_argument("--config-dir", action="append", default=[], help="personal config dir (repeatable)")
-  ap.add_argument("-p", "--profile", default=None)
-  ap.add_argument("-g", "--group", action="append", default=[], help="group=variant (repeatable)")
-  ap.add_argument("-c", "--config", action="append", default=[], help="YAML overlay (repeatable)")
-  ap.add_argument("-o", "--override", action="append", default=[], help="key=value (repeatable)")
-  ap.add_argument("--port", help="serial port (overrides the rig's)")
-  ap.add_argument("--sim", action="store_true", help="dry run against the simulated SO-101")
-  ap.add_argument("--rate", type=float, default=10.0, help="watch refresh rate, Hz")
-  ap.add_argument("--out", default="probe_box.json", help="record: points file (JSON)")
-  ap.add_argument("--clearance", type=float, default=0.02, help="record: wall inset from a hazard touch, m")
-  ap.add_argument("--margin", type=float, default=0.05, help="record: slowdown margin to suggest, m")
-  ap.add_argument("--funnel", type=float, default=None, help="record: funnel half-width to suggest, m")
+  ap.add_argument("--socket", default=os.environ.get("CHUCKD_SOCKET", SOCKET), help="of the daemon")
+  ap.add_argument("--stay-limp", action="store_true", help="do not have the arm hold at the end")
+  ap.add_argument("--out", default="probe_box.json", help="file of the points")
+  ap.add_argument("--clearance", type=float, default=0.02, help="from a hazard to the wall, m")
+  ap.add_argument("--margin", type=float, default=0.05, help="slowdown margin to suggest, m")
+  ap.add_argument("--funnel", type=float, default=0.03, help="funnel_m to suggest if the rest pose is outside")
   ap.add_argument("mode", choices=("watch", "record"))
   args = ap.parse_args()
-
-  _, backend, tracker = _build(args)
-  backend.start()
   try:
-    _go_limp(backend)
-    if args.mode == "watch":
-      cmd_watch(backend, tracker, args.rate)
-    else:
-      cmd_record(backend, tracker, args)
-  finally:
-    backend.stop()
+    with Daemon(args.socket) as daemon:
+      stop = daemon.status()["estop"]
+      if stop is not None:
+        print(f"this clears e-stop {stop['id']}: {stop['reason']}")
+      input("The arm will drop. Support it, then press Enter. ")
+      daemon.limp(None if stop is None else stop["id"])
+      try:
+        if args.mode == "watch":
+          watch(daemon)
+        else:
+          record(daemon, args)
+      finally:
+        if not args.stay_limp:
+          daemon.hold()
+          print("the arm holds where it is")
+  except (DaemonError, OSError) as e:
+    print(e, file=sys.stderr)
+    return 1
+  return 0
 
 
 if __name__ == "__main__":
-  main()
+  sys.exit(main())
