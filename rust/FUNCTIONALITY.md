@@ -88,4 +88,5 @@ with the fake arm and with simulated servos.
 | G5 | Limp mode, to move the arm by hand | daemon | done | `by_hand`: `a_limp_arm_is_moved_by_hand_and_holds_where_it_is_left`, `an_arm_outside_its_box_is_brought_back_by_hand`, `an_arm_does_not_go_limp_under_a_policy`, `an_estop_has_a_limp_arm_hold` |
 | G6 | Changing the configuration while running | daemon: `reload` | done for safety, timeouts and recordings; the rest needs a restart | `reload`: all |
 | G7 | Network: transport, authentication, image compression | both | done, not encrypted | `network`: all |
+| G9 | Going home, or to a separate ready pose, slowly from any state | daemon | done | `return`: all |
 | G8 | Safety profiles that a session picks by name | daemon | done | `motion`: `the_arm_uses_the_speed_its_profile_allows_but_no_more`; `safety`: `the_same_goal_is_reached_without_a_box` |
