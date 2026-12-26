@@ -2,7 +2,7 @@
 // flags and the workspace breach behind a latched e-stop.
 //
 // The data rides inside /api/state's `jetson` pass-through (the Jetson's own
-// GET /state, served by the runtime's `status_server`), which stays opaque to
+// GET /state, served by chuckd), which stays opaque to
 // the StateResponse schema. So the `arm` block is validated HERE, against the
 // generated ArmState schema: a Jetson that sends no `arm` (the J3.1 contract
 // predates it) or an off-contract one renders "Arm state unknown" rather than

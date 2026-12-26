@@ -10,24 +10,25 @@ of a lost camera, the policy is not asked, and the arm stays where it was sent.
 
 from __future__ import annotations
 
-import inspect
 import logging
+import shlex
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import numpy as np
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from ..policy import Action, ActionSpaceError, Policy
-from ..runtime.harness import _accepted_params, _params_dict, _registry_spec, build_leader, recording_metadata
 from ..runtime.modalities import (
   EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
 )
 from ..runtime.perception import PerceptionModule, PerceptionPipeline
-from ..runtime.recording import component_name
-from ..runtime.registry import POLICY_SHORTHANDS, construct, import_symbol
+from ..runtime.registry import (
+  POLICY_SHORTHANDS, accepted_params, component_name, construct, import_symbol, params_dict, registry_spec,
+)
 from ..runtime.teleop import LeaderReader, LeaderState
 from .client import ActResult, Arm, Daemon, Observation
 
@@ -39,13 +40,6 @@ SOURCES: dict[str, tuple[str, ...]] = {
 }
 CAMERA = "camera/"
 LEADER = "leader"
-
-
-@dataclass(frozen=True)
-class _Offer:
-  """What is there without any perception, in the form of a sensor."""
-
-  produces: tuple[str, ...]
 
 
 @dataclass
@@ -121,11 +115,10 @@ class Drive:
     if self.leader is not None:
       made.add(LEADER_QPOS)
     translate = translation(daemon.info["modalities"], needed - made, self.camera)
-    offer     = _Offer(tuple({T, *translate.names, *translate.wanted}))
     if self.leader is None and LEADER_QPOS in needed - translate.names:
       raise ModalityError("a leader is needed: the daemon has none, and runtime.leader.enabled is not set")
     check_required(required, compose_modalities(
-      [cast(Any, offer)], self.perception, leader_present=self.leader is not None))
+      {*translate.names, *translate.wanted}, self.perception, leader_present=self.leader is not None))
     if self.leader is None:
       self._session(daemon, translate, None)
       return
@@ -214,11 +207,9 @@ def from_config(cfg: DictConfig) -> Drive:
   from ..config_compose import component_list
 
   rt     = cfg.runtime
-  spec   = _registry_spec(rt.policy)
-  params = _accepted_params(import_symbol(spec["target"]), spec["params"], spec["target"])
+  spec   = registry_spec(rt.policy)
+  params = accepted_params(import_symbol(spec["target"]), spec["params"], spec["target"])
   name   = component_name(spec["target"], POLICY_SHORTHANDS)
-  if component_list(rt.get("sensors"), "runtime.sensors"):
-    logger.warning("runtime.sensors is ignored: the daemon has the cameras")
   recording = {"prefix": rt.logging.get("prefix") or name, "metadata": recording_metadata(cfg)}
   return Drive(
     policy=cast(Policy, construct({"target": spec["target"], "params": params})),
@@ -235,11 +226,51 @@ def from_config(cfg: DictConfig) -> Drive:
 
 
 def _perception_module(cfg: DictConfig, entry: Mapping[str, Any]) -> PerceptionModule:
-  target, params = str(entry["target"]), _params_dict(entry.get("params"))
+  target, params = str(entry["target"]), params_dict(entry.get("params"))
   factory        = import_symbol(target)
   build          = getattr(factory, "from_config", None)
-  if "backend" in inspect.signature(build or factory).parameters:
-    raise ValueError(f"{target} reads the in-process backend, which there is none of here; the daemon offers `ee` itself")
   if callable(build):
     return cast(PerceptionModule, build(cfg, **params))
   return cast(PerceptionModule, construct({"target": target, "params": params}))
+
+
+def build_leader(cfg: DictConfig, jaw_lower: float, jaw_upper: float) -> LeaderReader:
+  """The reader under ``runtime.leader``, whether enabled or not."""
+  leader_cfg           = cfg.runtime.leader
+  target               = str(leader_cfg.target)
+  params               = params_dict(leader_cfg.get("params"))
+  spec: dict[str, Any] = {"target": target, "params": params}
+
+  # One construction contract (LeaderReader docstring): the resolved jaw
+  # bounds are injected on *every* path, so a config-aware reader can never
+  # silently miss the limits of its jaw. from_config is preferred (it also
+  # absorbs params leaked from a previous target after a config merge);
+  # readers without one get a direct construct with the same injection.
+  factory     = import_symbol(target)
+  from_config = getattr(factory, "from_config", None)
+  if callable(from_config):
+    return cast(LeaderReader, from_config(cfg, jaw_lower=jaw_lower, jaw_upper=jaw_upper, **params))
+  return cast(LeaderReader, construct(spec, jaw_lower=jaw_lower, jaw_upper=jaw_upper))
+
+
+def recording_metadata(cfg: DictConfig) -> dict[str, str]:
+  """How the run was set up, as ``{key: text}``; the daemon writes it into the recording.
+
+  ``config`` is the fully merged config (defaults, groups, ``-c``, ``-o``).
+  The command line and seed are kept because they are invisible afterwards.
+  """
+  meta = {"config": _to_yaml(cfg), "command": shlex.join(sys.argv)}
+  if cfg.get("composition") is not None:
+    meta["composition"] = OmegaConf.to_yaml(cfg.composition)
+  if cfg.get("seed") is not None:
+    meta["seed"] = str(cfg.seed)
+  return meta
+
+
+def _to_yaml(node) -> str:
+  """``node`` as YAML, resolved where it can be."""
+  try:
+    return OmegaConf.to_yaml(node, resolve=True)
+  except Exception:                                      # noqa: BLE001
+    # An interpolation that does not resolve yet must not cost the recording.
+    return OmegaConf.to_yaml(node)

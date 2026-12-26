@@ -24,23 +24,18 @@ The config is composed from layers. Each layer merges on top of the ones before 
    | group        | mounts at                        | variants                                  |
    |--------------|----------------------------------|-------------------------------------------|
    | `machine`    | top level                        | `h200`                                    |
-   | `rig`        | `runtime.rig`                    | `example` (home pose, serial ports)       |
-   | `backend`    | `runtime.backend`                | `fake`, `sim`, `mujoco`, `feetech`        |
-   | `safety`     | `runtime.control_loop.safety`    | `example_box`, `unboxed`                  |
-   | `perception` | `runtime`                        | `webcam`, `sim_camera`, `sim_camera_ee`   |
 
-   A variant can build on another one in the same group (`defaults: [sim_camera]`) and can declare `requires: {backend: mujoco}`. If two groups set the same key, that is an error unless the later one lists the key under `override:`.
-3. **Profile** (`-p NAME`, from `profiles/NAME.yaml`): a named setup that spans topics. It chooses group variants in its `defaults:` list (`- backend: fake`), can inherit from other profiles (`- other_profile`), and can override any key.
+   A variant can build on another one in the same group (`defaults: [h200]`) and can declare `requires: {other_group: variant}`. If two groups set the same key, that is an error unless the later one lists the key under `override:`.
+3. **Profile** (`-p NAME`, from `profiles/NAME.yaml`): a named setup that spans topics. It chooses group variants in its `defaults:` list (`- machine: h200`), can inherit from other profiles (`- other_profile`), and can override any key.
 4. **Files** (`-c FILE`, repeatable): ad-hoc overlays of the whole tree. They can also have a `defaults:` list.
-5. **Command line**: command options such as `--policy` and `--backend`, then `-o key=value`.
+5. **Command line**: command options such as `--policy`, then `-o key=value`.
 
-Group choices are resolved before anything is merged. A `-g` on the command line beats the profile's choice, which beats the group default. `--backend X` is shorthand for `-g backend=X` when the variant exists.
+Group choices are resolved before anything is merged. A `-g` on the command line beats the profile's choice, which beats the group default.
 
-Personal variants and profiles live outside the repo. Add their directory with `--config-dir DIR` (repeatable) or `CHUCK_CONFIG_PATH=dir1:dir2`. These directories are searched before `configs/`, so a file there with the same name shadows the repo's file. Use the same layout: `DIR/safety/my_box.yaml`, `DIR/profiles/bench.yaml`. A group that exists only in your directory needs a `_group.yaml`.
+Personal variants and profiles live outside the repo. Add their directory with `--config-dir DIR` (repeatable) or `CHUCK_CONFIG_PATH=dir1:dir2`. These directories are searched before `configs/`, so a file there with the same name shadows the repo's file. Use the same layout: `DIR/machine/my_box.yaml`, `DIR/profiles/bench.yaml`. A group that exists only in your directory needs a `_group.yaml`.
 
 ```bash
-python main.py --config-dir ~/chuck -p bench -g safety=my_box run
-python main.py -p webcam_smoke run      # webcam + fake arm, no hardware needed
+python main.py --config-dir ~/chuck -p bench drive
 python main.py -g machine=h200 train    # big-GPU training settings
 ```
 
@@ -48,8 +43,8 @@ Inspecting the result:
 
 ```bash
 python main.py config groups                         # groups, variants, profiles
-python main.py -p bench config show runtime.control_loop.safety
-python main.py -p bench config show runtime.control_loop.safety --explain   # which file set each key
+python main.py -p bench config show runtime.policy
+python main.py -p bench config show runtime.policy --explain   # which file set each key
 python main.py config rebuild run.rrd                # the command line that reproduces a recording/checkpoint
 ```
 
@@ -57,10 +52,9 @@ Every composed config records its own recipe under `composition`: profile, files
 
 Some details:
 
-- `runtime.sensors` and `runtime.perception` are **named maps** (`sensors: {front: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`front: null`) entries. Entries run in `order`, then in definition order.
-- Changing the `target` of `runtime.backend`, `runtime.policy`, or `runtime.leader` discards the old `params`. Params the new target does not take are an error.
-- A physical arm (`backend: feetech`) will not start without a workspace box. Choose a safety variant with a box, or use `-g safety=unboxed` to run without one on purpose.
-- The machine-specific settings (home pose, serial ports, calibration id) belong to a `rig` variant in your own config dir. See `configs/rig/example.yaml`. The ports can also come from `CHUCK_FOLLOWER_PORT`/`CHUCK_LEADER_PORT`.
+- `runtime.perception` is a **named map** (`perception: {object: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`object: null`) entries. Entries run in `order`, then in definition order.
+- Changing the `target` of `runtime.policy` or `runtime.leader` discards the old `params`. Params the new target does not take are an error.
+- The arm, its cameras and the safety limits are not part of this config. They belong to the daemon, which has a TOML file of its own (`configs/daemon/`, [rust/README.md](rust/README.md)).
 
 ## How to get started
 
@@ -167,9 +161,10 @@ This command will execute the template notebooks in `src/chuck_dreamer/evals` on
 
 The inference topic is last because it is the least developed aspect of this project. The first step is to calibrate the camera and robot for the particular setup. Using the `python main.py annotate-live --output my_local_calibration.yaml` command you will be guided through process of calibrating the extrinsics of the camera and position of the robot arm relative to the world frame.
 
-Given this calibration, you can then come to the main event:
+The robot is driven by a daemon, `chuckd`, that has the arm, the cameras and the safety limits. A policy is a Python process that connects to it:
 ```
-python main.py run --checkpoint PATH_TO_CHECKPOINT --port /dev/tty.YOUR_SO101_PORT --policy cem # or dreamer if you extend the trainer
+cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/so101.toml   # or fake.toml, without a robot
+python main.py drive --policy my.module:MyPolicy --camera front
 ```
 
-The `run` command will show a window with the live camera feed and provide basic control over the robot.
+[rust/README.md](rust/README.md) has the details, also on simulating the robot. There is no ready-made policy yet that drives the robot from a checkpoint.

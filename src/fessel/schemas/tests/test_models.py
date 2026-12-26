@@ -160,7 +160,7 @@ def test_anomaly_recording_metadata_is_listing_compatible():
 
 
 def test_arm_state_from_a_runtime_state_body():
-  # The `arm` block chuck_dreamer's runtime.status_server serves under GET /state.
+  # The `arm` block chuckd serves under GET /state.
   arm = ArmState.model_validate({
     "mode": "estop",
     "faults": ["OVER_TEMP"],

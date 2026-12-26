@@ -37,9 +37,8 @@ class GoToPose:
 
   Holds ``q_goal`` once ``t >= duration_s``. ``q_goal`` may be a per-joint
   list/array, or ``None`` to mean "wherever :meth:`reset` anchors us" — the
-  runtime resets against the backend's home pose, so ``q_goal: null`` is how
-  config says "go to home" without the harness having to resolve a sentinel on
-  the policy's behalf.
+  runner resets with the arm's home pose, so ``q_goal: null`` is how config says
+  "go to home".
   """
 
   def __init__(self, q_goal: Any = None, duration_s: float = 3.0) -> None:
@@ -76,13 +75,12 @@ class ManualPolicy:
   """Pass-through teleop: command the leader joints carried on the observation.
 
   The leader-reader (:mod:`chuck_dreamer.runtime.teleop`) feeds
-  ``obs.leader_qpos`` via the policy loop — :class:`ManualPolicy` does *not* own
-  the reader (M2 modality decision, spec §3.8). :meth:`act` returns that reading
+  ``obs.leader_qpos``, or the daemon does — :class:`ManualPolicy` does *not* own
+  the reader. :meth:`act` returns that reading
   as the joint-space action. When the leader reading is absent (no leader
   configured, or before its first poll) it returns a safe no-op — the last pose
-  it commanded, falling back to the measured pose at boot — so the kernel simply
-  holds. The kernel's slew + clamp shapes and bounds the motion exactly as for a
-  scripted setpoint, so teleop respects the M1 envelope unchanged.
+  it commanded, falling back to the measured pose at boot — so the arm simply
+  holds. The daemon limits the motion as for any other policy.
   """
 
   #: What the daemon's runner must have before it asks this policy.
@@ -249,6 +247,28 @@ class PoseSequence:
     return Action(obs, q=self.target_at(obs.t))
 
 
+class _Tip:
+  """Where the tip is for a joint vector, by Pinocchio, in the arm frame.
+
+  ``model`` is a URDF, by default the repository's; ``dq_dir`` has the
+  ``fk_dq.json`` with the zero offsets of this arm, if there is one.
+  """
+
+  def __init__(self, model: str | None, dq_dir: str | None) -> None:
+    from ..common import FK_MODEL_PATH
+    from ..common.fk import FK, load_fk_dq
+
+    self._fk = FK(model or FK_MODEL_PATH)
+    self._dq = None if dq_dir is None else np.asarray(load_fk_dq(dq_dir), dtype=np.float64).reshape(5)
+
+  def __call__(self, q: np.ndarray) -> np.ndarray:
+    return np.asarray(self._fk(q[:5], self._dq), dtype=np.float64).reshape(3)
+
+  def jacobian(self, q: np.ndarray) -> np.ndarray:
+    """``(3, 5)``: the jaw does not move the tip."""
+    return np.asarray(self._fk.jacobian(q[:5], self._dq), dtype=np.float64)
+
+
 class FigureEight:
   """Trace a figure-eight with the tip, solved to joints by position-only IK.
 
@@ -299,7 +319,7 @@ class FigureEight:
     center                                     = _param(center)
     self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64).reshape(3)
     self._center: np.ndarray | None = None
-    self._fk_cfg = {"model": fk_model, "dq_dir": dq_dir}
+    self._fk_model, self._dq_dir = fk_model, dq_dir
     self._tracker: Any = None
     self._q0 = np.zeros(0)
     self._q  = np.zeros(0)
@@ -309,10 +329,8 @@ class FigureEight:
     if self.action_space != "joints":
       return                         # around where the first observation has the tip
 
-    from .workspace import build_ee_tracker
-
     if self._tracker is None:
-      self._tracker = build_ee_tracker(OmegaConf.create({"fk": self._fk_cfg}))
+      self._tracker = _Tip(self._fk_model, self._dq_dir)
     self._q0     = _start_qpos(scene_or_q0).copy()
     self._q      = self._q0.copy()
     self._center = self._tracker(self._q0) if self._center_cfg is None else self._center_cfg
