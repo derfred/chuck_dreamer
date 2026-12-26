@@ -97,6 +97,7 @@ impl Rig {
     }
 
     /// Check that the arm stands still.
+    #[track_caller]
     fn assert_holds(&self) {
         let at = self.pan();
         sleep(Duration::from_millis(100));
@@ -199,6 +200,7 @@ fn end(force: bool) -> Request {
     Request::SessionEnd(SessionEnd { force })
 }
 
+#[track_caller]
 fn wait_until(done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
