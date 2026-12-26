@@ -105,7 +105,7 @@ class Drive:
   camera:        str | None               = None
   duration_s:    float | None             = None           # None: the policy's own, or for ever
   recording:     bool | Mapping[str, Any] = False
-  #: One that is read here rather than by the daemon.
+  #: One that stands in for the daemon's.
   leader:        LeaderReader | None      = None
 
   def run(self, daemon: Daemon) -> None:
@@ -123,10 +123,9 @@ class Drive:
     if self.leader is None:
       self._session(daemon, translate, None)
       return
-    limits = daemon.info["arm"]
     translate.needed.update({LEADER_QPOS} & needed)
     try:
-      self.leader.start((limits["lower"][-1], limits["upper"][-1]))
+      self.leader.start()
       self._session(daemon, translate, self.leader)
     finally:
       self.leader.stop()
@@ -240,7 +239,7 @@ def run(
   of the class. ``duration_s``: by default the policy's own, or for ever.
   ``safety`` is one of the daemon's profiles, by default the daemon's default.
   ``camera`` is only needed to choose one of several. ``perception`` runs in
-  this order before every action. ``leader`` is for one on this computer.
+  this order before every action. ``leader`` stands in for the daemon's.
   """
   args = arguments().parse_args() if args is None else args
   logging.basicConfig(level=logging.INFO)
