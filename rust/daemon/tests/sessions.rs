@@ -53,8 +53,14 @@ impl Backend for Arm {
 
 struct Quiet;
 impl Sink for Quiet {
-    fn row(&self, _: ControlRow) {}
-    fn event(&self, _: Event) {}
+    fn row(&self, r: ControlRow) {
+        if r.dt > 0.03 {
+            eprintln!("{:.3} tick {} dt {:.4}", clock::monotonic(), r.tick, r.dt);
+        }
+    }
+    fn event(&self, e: Event) {
+        eprintln!("{:.3} {e:?}", clock::monotonic());
+    }
 }
 
 struct Rig {
