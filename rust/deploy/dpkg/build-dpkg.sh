@@ -17,10 +17,11 @@ FESSEL="$REPO/src/fessel/schemas/pyproject.toml"
 VERSION="${1:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$FESSEL" | head -n1)}"
 [ -n "$VERSION" ] || { echo "no version in $FESSEL" >&2; exit 1; }
 ARCH="$(dpkg --print-architecture)"
-TARGET="${CARGO_TARGET_DIR:-$REPO/rust/target}"
+TARGET="$(realpath -m "${CARGO_TARGET_DIR:-$REPO/rust/target}")"
 
-CHUCKD_VERSION="$VERSION" CARGO_TARGET_DIR="$TARGET" \
-  cargo build --release --locked --bin chuckd --manifest-path "$REPO/rust/Cargo.toml"
+# From there, since that is where rustup looks for rust-toolchain.toml.
+(cd "$REPO/rust" && CHUCKD_VERSION="$VERSION" CARGO_TARGET_DIR="$TARGET" \
+  cargo build --release --locked --bin chuckd)
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
