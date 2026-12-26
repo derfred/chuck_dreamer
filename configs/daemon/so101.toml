@@ -13,7 +13,9 @@ idle_timeout_s = 30.0     # a session whose client is silent this long is ended
 [arm]
 driver = "feetech"
 # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
-home  = [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]
+home  = [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]      # the rest pose; without it, the same as ready
+# Where work starts from; without it, the same as home. Inside the box.
+# ready = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]
 lower = [-1.92, -3.32, -0.174, -1.66, -2.79, -0.174]
 upper = [1.92, 0.174, 3.14, 1.66, 2.79, 1.75]
 urdf  = "../../assets/urdf/SO101/so101_new_calib.urdf"
@@ -67,6 +69,7 @@ stale_hold_s = 0.1        # longest measurement age the arm keeps moving on
 
 [safety]
 default = "careful"       # in force until a session names another
+return_velocity = 0.2     # rad/s, when the arm goes home or to its ready pose by itself
 
 [safety.profiles.careful]
 max_velocity = 0.8        # rad/s, one number or one per joint

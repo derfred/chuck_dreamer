@@ -59,6 +59,12 @@ impl<M: TipModel> SafetyLimiter<M> {
         })
     }
 
+    /// The same without its envelope.
+    pub fn unbounded(mut self) -> Self {
+        self.workspace = None;
+        self
+    }
+
     pub fn n_joints(&self) -> usize {
         self.lower.len()
     }

@@ -37,6 +37,7 @@ pub enum Request {
     Estop(Estop),
     Release(Release),
     Limp(Limp),
+    Return(Return),
     Hold,
     /// Read the config file again.
     Reload,
@@ -170,6 +171,33 @@ pub struct Limp {
     pub estop: Option<u64>,
 }
 
+/// Have the arm go to one of its own poses: slowly, from whatever it is doing,
+/// and whether or not its tip is inside the box. Ends the session.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Return {
+    pub to: Pose,
+    /// The e-stop this clears, from `status`, if the arm is stopped.
+    #[serde(default)]
+    pub estop: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pose {
+    Home,
+    Ready,
+}
+
+impl Pose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Ready => "ready",
+        }
+    }
+}
+
 /// Elements in C order, little-endian.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -264,10 +292,11 @@ pub struct Discovery {
 pub struct ArmInfo {
     pub driver: &'static str,
     pub joints: Vec<&'static str>,
-    /// Joint bounds and rest pose, rad.
+    /// Joint bounds, rest pose and the one to start work from, rad.
     pub lower: Vec<f64>,
     pub upper: Vec<f64>,
     pub home: Vec<f64>,
+    pub ready: Vec<f64>,
     pub control_rate_hz: f64,
 }
 
@@ -373,6 +402,8 @@ pub struct Status {
     pub mode: &'static str,
     pub paused: bool,
     pub faults: Vec<&'static str>,
+    /// Where the arm is going by itself.
+    pub returning: Option<Pose>,
     pub ticks: i64,
     /// The one in force, which outlasts its session.
     pub profile: String,
@@ -542,6 +573,7 @@ fn parse(op: &str, args: &Value) -> Result<Request, Fault> {
         "estop" => Request::Estop(read(op, args)?),
         "release" => Request::Release(read(op, args)?),
         "limp" => Request::Limp(read(op, args)?),
+        "return" => Request::Return(read(op, args)?),
         "hold" => read::<NoArgs>(op, args).map(|_| Request::Hold)?,
         "reload" => read::<NoArgs>(op, args).map(|_| Request::Reload)?,
         "status" => read::<NoArgs>(op, args).map(|_| Request::Status)?,

@@ -21,7 +21,8 @@ SOCKET = "/tmp/chuckd.sock"
 
 def describe(status: dict[str, Any]) -> str:
   """What an operator wants to know, a line each."""
-  lines = [("arm", status["mode"] + (", paused" if status["paused"] else ""))]
+  going = f" to its {status['returning']} pose" if status["returning"] else ""
+  lines = [("arm", status["mode"] + going + (", paused" if status["paused"] else ""))]
   if status["failure"]:
     lines.append(("failure", f"{status['failure']}; restart the daemon"))
   if status["faults"]:
@@ -63,7 +64,10 @@ def parser() -> argparse.ArgumentParser:
   release.add_argument("estop", type=int, help="its number, from status")
   limp = sub.add_parser("limp", help="take the torque off, to move the arm by hand. IT DROPS: support it")
   limp.add_argument("estop", type=int, nargs="?", help="the number of the e-stop this clears, if there is one")
-  sub.add_parser("hold", help="have a limp arm hold the pose it is in")
+  for pose, what in (("home", "rest"), ("ready", "ready")):
+    go = sub.add_parser(pose, help=f"send the arm to its {what} pose, slowly. IT MOVES in any state, box or not, and ends the session")
+    go.add_argument("estop", type=int, nargs="?", help="the number of the e-stop this clears, if there is one")
+  sub.add_parser("hold", help="have an arm that is limp, or on its way home, hold the pose it is in")
   sub.add_parser("reload", help="read the config file again; pause the policy first, if there is one")
   return ap
 
@@ -81,6 +85,8 @@ def run(daemon: Daemon, args: argparse.Namespace) -> dict[str, Any]:
       return {"changed": daemon.reload()}
     case "release" | "limp":
       return dict(getattr(daemon, args.command)(args.estop))
+    case "home" | "ready":
+      return daemon.return_to(args.command, args.estop)
     case simple:                     # status, pause, resume, hold
       return dict(getattr(daemon, simple)())
 

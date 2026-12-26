@@ -1,7 +1,8 @@
 //! Who may move the arm, and what every request does.
 //!
 //! At most one client holds a session, and only a session has the arm in
-//! `normal` mode: between sessions it is braked, and holds. Every look at the
+//! `normal` mode: between sessions it is braked, and holds, unless somebody sends
+//! it home or to its ready pose, which it goes to by itself. Every look at the
 //! state goes through [`Daemon::state`], which first ends a session that an
 //! e-stop, from wherever, or a silent client has made void. So nobody acts on
 //! one that should be over.
@@ -13,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use chuck_rt_core::channel::{Channel, Setpoint};
 use chuck_rt_core::clock;
-use chuck_rt_core::control::{Backend, ControlLoop, MotionLimits};
+use chuck_rt_core::control::{Backend, ControlLoop, MotionLimits, Return};
 use chuck_rt_core::fk::{ArmFk, positioning};
 use chuck_rt_core::ik::{Ik, Solution, TipTarget};
-use chuck_rt_core::mode::{ClearError, ControlMode, LimpError};
+use chuck_rt_core::mode::{ClearError, ControlMode, LimpError, ReturnError};
 use chuck_rt_core::state::{ControlState, faults};
 use chuck_rt_core::telemetry::{Event, Sink as _};
 
@@ -26,9 +27,10 @@ use crate::camera::Cameras;
 use crate::config::{Config, Error, JOINTS, Profile};
 use crate::leader::{self, Leader};
 use crate::protocol::{
-    Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype, EndedSession,
-    Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Refusal, Reply, Request,
-    Sample, Sent, SessionInfo, SessionStart, SessionStarted, Status, VERSION,
+    self, Act, ActResult, ActionSpace, ArmInfo, Array, BreachInfo, Code, Discovery, Dtype,
+    EndedSession, Estop, EstopInfo, Fault, Limp, Log, Modality, Observation, Observe, Pose,
+    Refusal, Reply, Request, Sample, Sent, SessionInfo, SessionStart, SessionStarted, Status,
+    VERSION,
 };
 use crate::recording::{Acted, Observed as Seen, Recorder};
 
@@ -69,6 +71,8 @@ struct State {
     setpoints: i64,
     /// The one in force.
     profile: String,
+    /// Where the arm last went by itself.
+    returned_to: Pose,
     closing: bool,
 }
 
@@ -151,6 +155,7 @@ impl Daemon {
                 observations: 0,
                 setpoints: 0,
                 profile,
+                returned_to: Pose::Home,
                 closing: false,
             }),
         });
@@ -274,6 +279,7 @@ impl Daemon {
                 lower: arm.lower.to_vec(),
                 upper: arm.upper.to_vec(),
                 home: arm.home.to_vec(),
+                ready: arm.ready.to_vec(),
                 control_rate_hz: rate_hz,
             },
             action_spaces: self.action_spaces(),
@@ -394,9 +400,13 @@ impl Daemon {
             let message = format!("e-stop {} is not released: {}", latch.id, latch.reason);
             return Err(Fault::new(Code::Estopped, message));
         }
-        if self.control.modes().mode() == ControlMode::Limp {
-            let message = "the arm is limp; hold it first";
-            return Err(Fault::new(Code::Limp, message));
+        match self.control.modes().mode() {
+            ControlMode::Limp => {
+                let message = "the arm is limp; hold it first";
+                return Err(Fault::new(Code::Limp, message));
+            }
+            ControlMode::Returning => return Err(returning(&st)),
+            _ => {}
         }
         let q = self.check_inside(name, &limits)?;
 
@@ -511,6 +521,7 @@ impl Daemon {
             mode: mode.as_str(),
             paused: st.session.as_ref().is_some_and(|s| s.paused_at.is_some()),
             faults: self.fault_names(),
+            returning: (mode == ControlMode::Returning).then_some(st.returned_to),
             ticks: self.control.ticks(),
             profile: st.profile.clone(),
             session: st.session.as_ref().map(|s| SessionInfo {
@@ -540,6 +551,11 @@ impl Daemon {
         {
             let mut st = self.state();
             let Some(session) = &mut st.session else {
+                if self.control.modes().mode() == ControlMode::Returning {
+                    self.control.modes().request_brake();
+                    drop(st);
+                    return Ok(self.status());
+                }
                 return Err(no_session());
             };
             if session.paused_at.is_none() {
@@ -656,7 +672,60 @@ impl Daemon {
     }
 }
 
+fn returning(st: &State) -> Fault {
+    let to = st.returned_to.as_str();
+    let message = format!("the arm is going to its {to} pose; hold it first");
+    Fault::new(Code::Busy, message)
+}
+
 impl Daemon {
+    /// Have the arm go to one of its own poses, whatever it is doing.
+    fn return_to(&self, r: &protocol::Return) -> Result<Status, Fault> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            let mut st = self.state();
+            if let Some(e) = self.control.failure() {
+                return Err(control_failed(&e));
+            }
+            if st.closing {
+                let message = "the daemon is shutting down";
+                return Err(Fault::new(Code::ShuttingDown, message));
+            }
+            let cfg = self.cfg();
+            let q = match r.to {
+                Pose::Home => &cfg.arm.home,
+                Pose::Ready => &cfg.arm.ready,
+            };
+            let invalid = |e: Error| Fault::new(Code::InvalidConfig, e.to_string());
+            let limits = cfg.return_limits().map_err(invalid)?;
+            let name = r.to.as_str();
+            if st.session.is_some() {
+                let reason = format!("somebody sent the arm to its {name} pose");
+                self.end(&mut st, &reason);
+            }
+            let q = q.to_vec();
+            match self.control.request_return(Return { q, limits }, r.estop) {
+                Ok(()) => {
+                    st.returned_to = r.to;
+                    self.event("return", format!("to the {name} pose"));
+                    break;
+                }
+                Err(ReturnError::Pending) if Instant::now() < deadline => {}
+                Err(ReturnError::Pending) => return Err(control_failed("it does not respond")),
+                Err(e @ ReturnError::Unnamed(_)) => {
+                    let code = match r.estop {
+                        None => Code::Estopped,
+                        Some(_) => Code::WrongEstop,
+                    };
+                    return Err(Fault::new(code, e.to_string()));
+                }
+            }
+            drop(st);
+            thread::sleep(POLL);
+        }
+        Ok(self.status())
+    }
+
     /// Take the torque off the arm, for somebody to move it.
     fn limp(&self, r: Limp) -> Result<Status, Fault> {
         {
@@ -665,9 +734,13 @@ impl Daemon {
                 let message = format!("{} holds session {}", s.client, s.id);
                 return Err(Fault::new(Code::Busy, message));
             }
-            if self.control.modes().mode() == ControlMode::Limp {
-                drop(st);
-                return Ok(self.status());
+            match self.control.modes().mode() {
+                ControlMode::Limp => {
+                    drop(st);
+                    return Ok(self.status());
+                }
+                ControlMode::Returning => return Err(returning(&st)),
+                _ => {}
             }
             self.control.request_limp(r.estop).map_err(|e| {
                 let code = match (e, r.estop) {
@@ -682,8 +755,15 @@ impl Daemon {
         Ok(self.status())
     }
 
-    /// Have a limp arm hold where it is. One that holds already goes on.
+    /// Have an arm that is limp, or going somewhere by itself, hold where it is.
+    /// One that holds already goes on.
     fn hold(&self) -> Result<Status, Fault> {
+        {
+            let _st = self.state();
+            if self.control.modes().mode() == ControlMode::Returning {
+                self.control.modes().request_brake();
+            }
+        }
         drop(self.state_at_rest()?);
         self.control.request_hold();
         self.torque_settled()?;
@@ -844,6 +924,7 @@ impl Client {
             Request::Estop(r) => Ok(status(d.estop(r))),
             Request::Release(r) => d.release(r.estop).map(status),
             Request::Limp(r) => d.limp(r).map(status),
+            Request::Return(r) => d.return_to(&r).map(status),
             Request::Hold => d.hold().map(status),
             Request::Reload => d.reload().map(|changed| Reply::Reloaded { changed }),
             Request::Status => Ok(status(d.status())),

@@ -14,7 +14,7 @@ use crate::all_finite;
 use crate::channel::{Channel, lock};
 use crate::clock;
 use crate::fk::{ArmFk, TipModel, positioning};
-use crate::mode::{ControlMode, LimpError, ModeMachine, NotBraked};
+use crate::mode::{ControlMode, LimpError, ModeMachine, NotBraked, ReturnError};
 use crate::safety::SafetyLimiter;
 use crate::state::{ControlState, faults};
 use crate::telemetry::{ControlRow, Event, Sink};
@@ -97,6 +97,21 @@ impl MotionLimits {
     pub fn safety(&self) -> &SafetyLimiter<ArmFk> {
         &self.safety
     }
+
+    /// The same without the workspace envelope.
+    fn unbounded(&self) -> Self {
+        let mut limits = self.clone();
+        limits.safety = limits.safety.unbounded();
+        limits
+    }
+}
+
+/// A pose for the arm to go to by itself.
+#[derive(Debug, Clone)]
+pub struct Return {
+    pub q: Vec<f64>,
+    /// How fast. Their envelope, if there is one, does not count.
+    pub limits: MotionLimits,
 }
 
 #[derive(Debug, Error)]
@@ -160,6 +175,8 @@ struct Shared {
     sink: Arc<dyn Sink>,
     failure: Mutex<Option<String>>,
     torque: Mutex<Torque>,
+    /// Where to return to.
+    going_to: Mutex<Option<Arc<Return>>>,
 }
 
 impl Shared {
@@ -208,6 +225,7 @@ impl ControlLoop {
                 sink,
                 failure: Mutex::new(None),
                 torque: Mutex::new(Torque::Settled),
+                going_to: Mutex::new(None),
             }),
             run: Mutex::new(None),
         }
@@ -302,6 +320,17 @@ impl ControlLoop {
         Ok(())
     }
 
+    /// Have the arm go to a pose, whatever it is doing and wherever its tip is.
+    /// What moves comes to rest first, and an arm that is limp holds. `estop`
+    /// is the e-stop this clears, if there is one.
+    pub fn request_return(&self, to: Return, estop: Option<u64>) -> Result<(), ReturnError> {
+        let mut going_to = lock(&self.shared.going_to);
+        self.shared.modes.request_return(estop)?;
+        let limits = to.limits.unbounded();
+        *going_to = Some(Arc::new(Return { limits, ..to }));
+        Ok(())
+    }
+
     /// Have a limp arm hold the pose it is in.
     pub fn request_hold(&self) {
         *lock(&self.shared.torque) = Torque::HoldWanted;
@@ -391,6 +420,8 @@ struct Controller<'a> {
     /// When the last setpoint was picked up; `None` until the first one after
     /// any change of mode.
     setpoint_at: Option<f64>,
+    /// What the planned return leads to; `None` before it is planned.
+    going_to: Option<Arc<Return>>,
 }
 
 impl<'a> Controller<'a> {
@@ -411,6 +442,7 @@ impl<'a> Controller<'a> {
             faults: 0,
             seq_last: None,
             setpoint_at: None,
+            going_to: None,
         })
     }
 
@@ -456,10 +488,12 @@ impl<'a> Controller<'a> {
             shared.event("read_degraded", detail);
         }
 
-        let mode = self.follow_mode(&state, &mut row)?;
         if regained {
             self.trajectory = Trajectory::hold(&state.q, &limits.trajectory)?;
         }
+        let mode = self.follow_mode(&state, &mut row)?;
+        // Those of a return are its own.
+        let limits = Arc::clone(&self.limits);
 
         row.dt = dt;
         row.mode = mode.as_str();
@@ -528,6 +562,7 @@ impl<'a> Controller<'a> {
                     self.unheld = Some(mode);
                     // So that nobody takes it for an arm that can be driven.
                     let _ = shared.modes.limp(None);
+                    shared.modes.stayed_limp();
                 }
             }
         }
@@ -576,6 +611,7 @@ impl<'a> Controller<'a> {
             ControlMode::Braking if self.trajectory.stationary(cfg) => {
                 self.shared.modes.braked();
             }
+            ControlMode::Returning => self.go_back(state, entered)?,
             ControlMode::Normal => {
                 self.watch_policy(state);
                 self.follow_setpoint(state, row);
@@ -583,6 +619,37 @@ impl<'a> Controller<'a> {
             _ => {}
         }
         Ok(mode)
+    }
+
+    /// Come to rest, then go to where the arm is to return to.
+    fn go_back(&mut self, state: &ControlState, entered: bool) -> Result<(), BackendError> {
+        if entered {
+            self.going_to = None;
+            self.trajectory = self.trajectory.brake(&self.limits.trajectory);
+        }
+        let Some(to) = self.going_to.clone() else {
+            // No faster than whatever moved it was allowed to be.
+            let at_rest = !entered && self.trajectory.stationary(&self.limits.trajectory);
+            self.limits = Arc::new(self.limits.unbounded());
+            let to = lock(&self.shared.going_to).clone();
+            if let Some(to) = to
+                && at_rest
+                && !self.limp
+            {
+                let from = self.q_cmd_last.as_ref().unwrap_or(&state.q);
+                self.trajectory = Trajectory::between(from, &to.q, &to.limits.trajectory)?;
+                self.limits = Arc::new(to.limits.clone());
+                self.going_to = Some(to);
+            }
+            return Ok(());
+        };
+        self.limits = Arc::new(to.limits.clone());
+        let q = self.trajectory.eval().q;
+        let there = q.iter().zip(&to.q).all(|(a, b)| (a - b).abs() < 1e-6);
+        if there && self.trajectory.stationary(&to.limits.trajectory) {
+            self.shared.modes.arrived();
+        }
+        Ok(())
     }
 
     /// Brake, once, when setpoints have stopped coming.
@@ -683,7 +750,7 @@ impl<'a> Controller<'a> {
             tick: row.tick,
             t_wall: clock::wall(),
         };
-        if modes.latch_estop("workspace breach", Some(latest.clone())) {
+        if modes.latch_breach("workspace breach", Some(latest.clone())) {
             let ee = latest.ee_pos.map(|v| (v * 1e4).round_ties_even() / 1e4);
             let detail = format!("ee={ee:?} outside_by={:.4}m", ws.breach_m);
             self.shared.event("workspace_breach", detail);
@@ -901,6 +968,54 @@ mod tests {
         wait_until(|| control.modes().clear_estop(id).is_ok());
         assert!(control.modes().wait_for(ControlMode::Limp, Some(SEC)));
         assert!(control.running());
+    }
+
+    fn go(control: &ControlLoop, q: f64, estop: Option<u64>) -> Result<(), ReturnError> {
+        let to = Return {
+            q: vec![q; 6],
+            limits: limits(0.5, 60.0),
+        };
+        control.request_return(to, estop)
+    }
+
+    #[test]
+    fn the_arm_returns_slowly_from_a_motion_an_estop_and_limp() {
+        let (control, channel, log) = start(None);
+        wait_until(|| channel.state().is_some());
+        let at = || channel.state().unwrap().q[0];
+        let back = |q: f64| {
+            assert!(control.modes().wait_for(ControlMode::Braked, Some(SEC)));
+            wait_until(|| (at() - q).abs() < 1e-6);
+        };
+        channel.publish(setpoint(1, vec![1.0; 6]));
+        wait_until(|| at() > 0.3);
+        go(&control, 0.1, None).unwrap();
+        back(0.1);
+
+        control.modes().latch_estop("x", None);
+        assert_eq!(go(&control, 0.0, None), Err(ReturnError::Unnamed(1)));
+        wait_until(|| go(&control, 0.0, Some(1)).is_ok());
+        back(0.0);
+
+        control.request_limp(None).unwrap();
+        settled(&control).unwrap();
+        assert_eq!(at(), 0.4);
+        go(&control, 0.2, None).unwrap();
+        back(0.2);
+
+        // Somewhere else on the way, then no further.
+        go(&control, -1.0, None).unwrap();
+        wait_until(|| at() < 0.1);
+        go(&control, 1.0, None).unwrap();
+        wait_until(|| at() > 0.2);
+        control.modes().request_brake();
+        assert!(control.modes().wait_for(ControlMode::Braked, Some(SEC)));
+        assert!(at() < 0.5);
+        assert!(control.stop(SEC));
+        let rows = &lock(&log.0).0;
+        let slow = |r: &&ControlRow| r.mode == "returning" && r.tick > 1000;
+        assert!(rows.iter().filter(slow).all(|r| !r.slowed && !r.clamped));
+        assert_eq!(control.failure(), None);
     }
 
     #[test]
