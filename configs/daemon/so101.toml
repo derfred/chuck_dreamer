@@ -38,8 +38,8 @@ lost_after_s = 1.0        # e-stop for good when the servos are silent this long
 # A camera called x is offered to policies as camera/x. Leave this out if there
 # is none; add more tables for more cameras.
 [cameras.front]
-driver = "v4l2"
-device = "/dev/video0"    # better: one of /dev/v4l/by-id/
+driver = "v4l2"           # on macOS: "avfoundation"
+device = "/dev/video0"    # better: one of /dev/v4l/by-id/; on macOS a name or ID from chuckd --cameras
 # Exactly a mode of the camera: v4l2-ctl -d /dev/video0 --list-formats-ext
 width  = 640
 height = 480

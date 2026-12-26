@@ -103,6 +103,10 @@ struct Raw<'a> {
 
 /// Open all cameras, and wait until each has delivered a frame.
 pub fn open(cameras: &BTreeMap<String, config::Camera>) -> Result<Cameras, Error> {
+    if (cameras.values()).any(|c| c.driver == CameraDriver::Avfoundation) {
+        // Now, since the user may take longer to answer than a first frame may.
+        chuck_webcam::authorize()?;
+    }
     let opened = (cameras.iter())
         .map(|(name, cfg)| Camera::start(name, cfg.clone()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -243,6 +247,7 @@ fn run(camera: &Weak<Camera>, first: SyncSender<Opened>) {
         };
         let ended = match cfg.driver {
             CameraDriver::V4l2 => v4l2::capture(&cfg, first_time, &mut put),
+            CameraDriver::Avfoundation => avfoundation(&cfg, first_time, &mut put),
             // By now a simulated one is a socket (`Config::simulated_in`).
             CameraDriver::Socket | CameraDriver::Mujoco => socket::capture(&cfg, &mut put),
         };
@@ -268,6 +273,7 @@ fn decode(raw: &Raw) -> Result<Array, String> {
         b"MJPG" => return decode_jpeg(raw.data),
         b"YUYV" if width.is_multiple_of(2) => width.checked_mul(2),
         b"RGB3" | b"BGR3" => width.checked_mul(3),
+        b"BGRA" => width.checked_mul(4),
         other => {
             let code = other.escape_ascii();
             return Err(format!("cannot decode {code}, {width} pixels wide"));
@@ -289,6 +295,9 @@ fn decode(raw: &Raw) -> Result<Array, String> {
         b"RGB3" => lines.for_each(|l| rgb.extend_from_slice(l)),
         b"BGR3" => lines.for_each(|l| {
             rgb.extend(l.as_chunks::<3>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+        }),
+        b"BGRA" => lines.for_each(|l| {
+            rgb.extend(l.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
         }),
         _ => lines.for_each(|l| {
             for p in l.as_chunks::<4>().0 {
@@ -359,6 +368,31 @@ fn decode_jpeg(data: &[u8]) -> Result<Array, String> {
         return Err("a JPEG that is not RGB".into());
     }
     Ok(image(width, height, rgb))
+}
+
+/// Webcams on macOS.
+fn avfoundation(
+    cfg: &config::Camera,
+    announce: bool,
+    put: &mut dyn FnMut(Raw) -> ControlFlow<()>,
+) -> std::io::Result<()> {
+    let device = cfg.device().to_string_lossy();
+    let wanted = chuck_webcam::Wanted {
+        device: &device,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+    };
+    chuck_webcam::capture(&wanted, announce, &mut |frame| {
+        put(Raw {
+            fourcc: *b"BGRA",
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            data: frame.data,
+            age_s: frame.age_s,
+        })
+    })
 }
 
 /// Frames from another program, such as a simulation: the daemon connects to
@@ -600,6 +634,9 @@ mod tests {
         assert_eq!(got.shape, [2, 2, 3]);
         assert_eq!(got.data, (1..=12).collect::<Vec<u8>>());
         assert_eq!(raw(b"RGB3", (2, 2, 8), &bgr).unwrap().data[..3], [3, 2, 1]);
+        let bgra = [3, 2, 1, 255, 0, 0, 6, 5, 4, 255];
+        let got = raw(b"BGRA", (1, 2, 6), &bgra).unwrap();
+        assert_eq!(got.data, [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

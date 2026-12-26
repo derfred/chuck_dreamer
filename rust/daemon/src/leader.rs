@@ -120,6 +120,12 @@ impl Leader {
 
 /// Read the leader for as long as somebody has it.
 fn run(leader: &Weak<Leader>, bus: SerialBus) {
+    if let Some(leader) = leader.upgrade() {
+        let period = Duration::from_secs_f64(1.0 / leader.cfg.rate_hz);
+        if let Err(e) = chuck_realtime::wake_in_time(period) {
+            eprintln!("chuckd: leader: {e}");
+        }
+    }
     let mut bus = Some(bus);
     let mut answered = Instant::now();
     loop {

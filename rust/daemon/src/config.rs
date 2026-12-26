@@ -674,8 +674,8 @@ pub struct Recording {
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     pub driver: CameraDriver,
-    /// The device node, or the socket of the program that has the frames. Not
-    /// for the driver `mujoco`.
+    /// The device node, or the socket of the program that has the frames. With
+    /// `avfoundation`, the camera's ID or name. Not for the driver `mujoco`.
     pub device: Option<PathBuf>,
     /// Of its images. It has to have a mode with just this size.
     pub width: usize,
@@ -696,6 +696,8 @@ pub struct Camera {
 pub enum CameraDriver {
     /// A USB camera, on Linux.
     V4l2,
+    /// A webcam, on macOS.
+    Avfoundation,
     /// Another program, such as a simulation.
     Socket,
     /// The scene's camera, with the arm's driver `mujoco`.
@@ -737,7 +739,7 @@ impl Camera {
             (CameraDriver::Mujoco, Some(_)) => {
                 return Err("the driver mujoco takes no device".into());
             }
-            (CameraDriver::V4l2 | CameraDriver::Socket, None) => {
+            (CameraDriver::V4l2 | CameraDriver::Avfoundation | CameraDriver::Socket, None) => {
                 return Err("device is missing".into());
             }
             _ => {}
@@ -795,6 +797,9 @@ impl Config {
         cfg.arm.table = cfg.arm.table.map(|t| dir.join(t));
         cfg.recording.dir = cfg.recording.dir.map(|d| dir.join(d));
         for camera in cfg.cameras.values_mut() {
+            if camera.driver == CameraDriver::Avfoundation {
+                continue; // Its device is no path.
+            }
             camera.device = camera.device.as_ref().map(|d| dir.join(d));
         }
         cfg.check()?;
@@ -1128,6 +1133,25 @@ mod tests {
         }
         let nameless = format!("{EXAMPLE}\n{}", camera.replace("front", "\"a/b\""));
         assert!(parse(&nameless).unwrap_err().to_string().contains("a/b"));
+    }
+
+    #[test]
+    fn only_a_device_that_is_a_path_is_relative_to_the_file() {
+        for (driver, device) in [("v4l2", "/etc/cam"), ("avfoundation", "cam")] {
+            let camera = format!(
+                "[cameras.x]\ndriver = {driver:?}\ndevice = \"cam\"\nwidth = 64\nheight = 48\n"
+            );
+            let text = format!("{EXAMPLE}\n{camera}");
+            let text = text.replace(
+                "../../assets",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets"),
+            );
+            let cfg = Config::parse(&text, Path::new("/etc")).unwrap();
+            assert_eq!(cfg.cameras["x"].device(), Path::new(device));
+            let without = text.replace("device = \"cam\"\n", "");
+            let e = parse(&without).unwrap_err().to_string();
+            assert!(e.contains("device is missing"), "{e}");
+        }
     }
 
     #[test]

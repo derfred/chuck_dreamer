@@ -14,17 +14,50 @@ use signal_hook::iterator::Signals;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [config] = &args[..] else {
-        eprintln!("usage: chuckd CONFIG.toml");
+    let [arg] = &args[..] else {
+        eprintln!(
+            "usage: chuckd CONFIG.toml\n       chuckd --cameras    (on macOS: list the webcams)"
+        );
         return ExitCode::from(2);
     };
-    match run(Path::new(config)) {
+    let done = if arg == "--cameras" {
+        list_cameras()
+    } else {
+        run(Path::new(arg))
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("chuckd: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// What `device`, `width`, `height` and `fps` can be with `avfoundation`.
+fn list_cameras() -> Result<(), Error> {
+    let cameras = chuck_webcam::list()?;
+    if cameras.is_empty() {
+        println!("no cameras");
+    }
+    for camera in cameras {
+        println!("{:?}, ID {:?}", camera.name, camera.id);
+        let mut modes: Vec<_> = (camera.modes.iter())
+            .map(|m| {
+                let rates = if m.max_fps - m.min_fps < 0.01 {
+                    format!("{:.2}", m.max_fps)
+                } else {
+                    format!("{:.2} to {:.2}", m.min_fps, m.max_fps)
+                };
+                format!("  {}x{}, {rates} fps", m.width, m.height)
+            })
+            .collect();
+        // The camera may have the same in several formats.
+        let mut seen = std::collections::BTreeSet::new();
+        modes.retain(|m| seen.insert(m.clone()));
+        println!("{}", modes.join("\n"));
+    }
+    Ok(())
 }
 
 fn run(config: &Path) -> Result<(), Error> {

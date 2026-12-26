@@ -6,6 +6,12 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 - `core/`: the control loop, trajectory planner, mode machine, forward
   kinematics and safety limiters. Knows nothing about clients.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
+- `webcam/`: webcams on macOS.
+- `realtime/`: has the control loop wake up in time on macOS, which otherwise puts
+  off timers by up to 160 ms.
+
+The last two have `unsafe` code, which the others forbid: what they call in macOS
+cannot be called without.
 
 What runs in the policy's process is in `src/chuck_dreamer/policies/`: policies,
 leaders and perception modules. [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what
@@ -201,6 +207,7 @@ a session, and gets the latest image of each with every observation.
 | `driver` | `device` |
 |---|---|
 | `v4l2` | A USB camera on Linux, such as `/dev/v4l/by-id/...`. **Not yet run with a real one.** Building it needs libclang |
+| `avfoundation` | A webcam on macOS: its name or ID, from `chuckd --cameras`. **Not yet run with a real one** |
 | `socket` | The Unix socket of a program that has the images, such as a simulation: `chuck_dreamer.sim_camera` |
 
 ```bash
@@ -208,6 +215,11 @@ uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
 # and in the config, under [cameras.front]: driver = "socket", device = "/tmp/camera"
 ```
 
+- On macOS, start `chuckd` from a terminal the first time: macOS then asks whether
+  the terminal may use the camera, and `chuckd` waits up to a minute for the answer.
+  A name has to be unique; of two cameras of the same model, take the IDs. macOS
+  decodes the images, so recordings and remote policies get a JPEG that the daemon
+  has made, not the camera's own.
 - The daemon starts only when every camera delivers images of the configured
   size, and does not touch the arm before.
 - The age of an image counts from when it was taken.
