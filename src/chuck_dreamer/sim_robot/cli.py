@@ -29,7 +29,9 @@ DRAW_S = 1 / 30
 @override_option
 @click.pass_context
 def simulate_cmd(ctx, directory, start, jaw, size, fps, viewer, control, overrides):
-  """Simulate the robot for a daemon with configs/daemon/mujoco.toml.
+  """Simulate the robot alone, for a daemon with the drivers `feetech` and `socket`.
+
+  With configs/daemon/mujoco.toml the daemon does this by itself.
 
   The scene is one of the training scenes (`env`, `seed`)."""
   from ..sim.scene_builder import SceneBuilder

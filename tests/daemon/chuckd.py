@@ -71,7 +71,7 @@ class Chuckd:
     assert not self.running
     # Its log goes to our stderr, which pytest shows when a test fails.
     self.process = subprocess.Popen([str(self.binary), str(self.file)])
-    wait_until(self._answers, "chuckd to get ready")
+    wait_until(self._answers, "chuckd to get ready", 60)      # it may start a simulation
     return self
 
   def _answers(self) -> bool:
