@@ -114,6 +114,14 @@ pub enum OpenError {
     Layout(&'static str),
 }
 
+/// The baud rate to ask for at `port`. macOS refuses any for a pseudo-terminal,
+/// which is what simulated servos are behind; 0 has `serialport` not ask.
+fn settable(port: &str, baudrate: u32) -> u32 {
+    let simulated = cfg!(target_os = "macos")
+        && std::fs::canonicalize(port).is_ok_and(|p| p.to_string_lossy().starts_with("/dev/ttys"));
+    if simulated { 0 } else { baudrate }
+}
+
 pub struct SerialBus {
     bus: Bus,
     definition: ServoDefinition,
@@ -134,7 +142,7 @@ impl SerialBus {
     ) -> Result<Self, OpenError> {
         let definition = sts3215::DEFINITION;
         check_layout(&definition)?;
-        let serial = serialport::new(port, baudrate)
+        let serial = serialport::new(port, settable(port, baudrate))
             .timeout(timeout)
             .open()
             .map_err(|source| OpenError::Port {
