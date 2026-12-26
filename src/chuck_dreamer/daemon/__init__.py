@@ -10,5 +10,8 @@
 
 from .client import ActResult, Arm, Daemon, Observation
 from .protocol import DaemonError, SessionEnded
+from .robot import ArmInfo, Box, Modality, Profile, Robot
 
-__all__ = ["ActResult", "Arm", "Daemon", "DaemonError", "Observation", "SessionEnded"]
+__all__ = [
+  "ActResult", "Arm", "ArmInfo", "Box", "Daemon", "DaemonError", "Modality", "Observation", "Profile", "Robot", "SessionEnded",
+]

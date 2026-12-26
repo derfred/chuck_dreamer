@@ -20,7 +20,7 @@ import shlex
 import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,9 +28,10 @@ import numpy as np
 
 from ..daemon.client import ActResult, Arm, Daemon, Observation
 from ..daemon.protocol import SOCKET, DaemonError
+from ..daemon.robot import CAMERA
 from ..policy import Action, ActionSpaceError, Policy
 from .modalities import (
-  EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
+  EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, Unsupported, check_required, compose_modalities,
 )
 from .perception import PerceptionModule, PerceptionPipeline
 from .teleop import LeaderReader, LeaderState
@@ -41,7 +42,6 @@ logger = logging.getLogger(__name__)
 SOURCES: dict[str, tuple[str, ...]] = {
   Q_MEAS: ("joints",), JOINTS: ("joints",), PROPRIO: ("joints",), EE: ("tip/arm", "tip_quat/arm"),
 }
-CAMERA = "camera/"
 LEADER = "leader"
 
 
@@ -110,12 +110,20 @@ class Drive:
 
   def run(self, daemon: Daemon) -> None:
     """Until the policy is done or the time is up. Raises when the daemon ends it."""
+    robot = daemon.robot
+    if self.profile is not None:
+      if self.profile not in robot.profiles:
+        raise Unsupported(f"no safety profile {self.profile!r}; there are {', '.join(robot.profiles)}")
+      robot = replace(robot, profile=robot.profiles[self.profile])
+    # What it says about itself, such as `requires`, may depend on the robot.
+    if callable(setup := getattr(self.policy, "setup", None)):
+      setup(robot)
     required  = frozenset(getattr(self.policy, "requires", ()))
     needed    = required | {c for m in self.perception for c in m.consumes}
     made      = {e for m in self.perception for e in m.emits}
     if self.leader is not None:
       made.add(LEADER_QPOS)
-    translate = translation(daemon.info["modalities"], needed - made, self.camera)
+    translate = translation(robot.modalities, needed - made, self.camera)
     if self.leader is None and LEADER_QPOS in needed - translate.names:
       raise ModalityError("a leader is needed: the daemon has none, and the script gives none")
     check_required(required, compose_modalities(
@@ -267,7 +275,7 @@ def run(
     logger.info("stopped; the arm holds")
   except DaemonError as e:
     sys.exit(f"{e} (or give --no-log)" if e.code == "recording_unavailable" else str(e))
-  except ModalityError as e:
+  except Unsupported as e:
     sys.exit(str(e))
   except ConnectionError as e:
     sys.exit(f"lost the daemon: {e}")

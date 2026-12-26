@@ -16,6 +16,7 @@ import numpy as np
 
 from . import protocol
 from .protocol import SessionEnded
+from .robot import Robot
 
 
 @dataclass(frozen=True)
@@ -75,11 +76,16 @@ class Daemon:
     self._broken  = False
     self._sock    = _connect(str(address), remote, timeout_s)
     try:
-      #: What the daemon offers: arm, action spaces, safety profiles, modalities.
+      #: What the daemon offers, as it says it; `robot` is the same with types.
       self.info = self.request("hello", **self._hello)
     except BaseException:
       self._sock.close()
       raise
+
+  @property
+  def robot(self) -> Robot:
+    """What the daemon offers: arm, modalities, action spaces, safety profiles."""
+    return Robot.from_info(self.info)
 
   def request(self, op: str, **fields: Any) -> dict[str, Any]:
     """Send one request and return the fields of its reply."""

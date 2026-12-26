@@ -78,6 +78,13 @@ def test_the_jaw_stays_where_a_cartesian_policy_sent_it(rig):
   assert rig.watch.wait_for_rest().q[5] == pytest.approx(0.4, abs=0.02)
 
 
+def test_a_policy_sets_itself_up_for_the_robot(rig):
+  rig.drive("run(Settler())", "--duration", "3", "--no-log").ends()
+  q = rig.watch.wait_for_rest().q
+  np.testing.assert_allclose(rig.watch.trace().tips()[-1], [0.3, 0.0, 0.16], atol=5e-3)
+  assert q[5] == pytest.approx(rig.upper[5] / 2, abs=0.02)
+
+
 def test_the_recording_keeps_the_script_and_its_options(rig):
   code = "run(SineSweep(0.1), name='wave', safety='careful', duration_s=30)"
   rig.drive(code, "--duration", "1").ends()              # the command line wins
@@ -132,6 +139,7 @@ def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
   ("run(SineSweep())", ["--safety", "reckless"], "reckless"),
   ("run(SineSweep(), safety='reckless')", [], "reckless"),
   ("run(Mislabelled())", [], "cartesian/arm"),
+  ("run(Settler())", ["--safety", "unboxed"], "unboxed has none"),
   ("run(SineSweep())", ["--socket", "/nowhere/chuckd.sock"], "no daemon on /nowhere"),
 ])
 def test_what_cannot_work_is_refused_with_a_reason(rig, script, args, said):

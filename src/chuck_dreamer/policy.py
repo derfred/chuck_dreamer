@@ -245,6 +245,16 @@ class Policy(Protocol):
   type is deliberately open: sim hands over a ``SceneConfig``, the runner of
   the daemon a joint vector (the arm's home pose). Implementations accept the forms
   they support -- see ``policies.sources._start_qpos``, which takes either.
+
+  On the arm a policy may also have:
+
+  * ``setup(robot)``, called once before the session starts, with the
+    :class:`~chuck_dreamer.daemon.Robot` it is to run on. It may set the two
+    below, or raise :class:`~chuck_dreamer.policies.Unsupported`. It sees the
+    safety profiles, but only the script and its user choose one.
+  * ``requires``, the modalities without which it is not asked, besides joints
+    and tip.
+  * ``action_space``, if it is not ``"joints"``.
   """
   def reset(self, start: Any) -> None: ...
   def act(self, obs: Any) -> "Action": ...

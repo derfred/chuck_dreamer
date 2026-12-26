@@ -531,6 +531,8 @@ const RETURN_ACCELERATION: f64 = 0.5;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    /// What it is for, for those who choose one.
+    pub description: Option<String>,
     /// rad/s
     pub max_velocity: PerJoint,
     /// rad/s^2
@@ -1009,6 +1011,7 @@ impl Config {
 impl Profile {
     pub fn info(&self) -> ProfileInfo {
         ProfileInfo {
+            description: self.description.clone(),
             max_velocity: self.max_velocity.values(),
             max_acceleration: self.max_acceleration.values(),
             policy_timeout_s: self.policy_timeout_s,
