@@ -20,11 +20,11 @@ from omegaconf import OmegaConf
 # Short names for the bundled policies: --policy accepts them, and recordings
 # are named after them.
 POLICY_SHORTHANDS = {
-  "go_to_pose":   "chuck_dreamer.runtime.sources:GoToPose",
-  "sine_sweep":   "chuck_dreamer.runtime.sources:SineSweep",
-  "manual":       "chuck_dreamer.runtime.sources:ManualPolicy",
-  "poses":        "chuck_dreamer.runtime.sources:PoseSequence",
-  "figure_eight": "chuck_dreamer.runtime.sources:FigureEight",
+  "go_to_pose":   "chuck_dreamer.policies.sources:GoToPose",
+  "sine_sweep":   "chuck_dreamer.policies.sources:SineSweep",
+  "manual":       "chuck_dreamer.policies.sources:ManualPolicy",
+  "poses":        "chuck_dreamer.policies.sources:PoseSequence",
+  "figure_eight": "chuck_dreamer.policies.sources:FigureEight",
 }
 
 
@@ -83,8 +83,8 @@ def registry_spec(node) -> dict[str, Any]:
     return {"target": node, "params": {}}
   if node is None or node.get("target") is None:
     raise ValueError(
-      "runtime.policy needs a 'target' import path, e.g. "
-      "'chuck_dreamer.runtime.sources:SineSweep'")
+      "policies.policy needs a 'target' import path, e.g. "
+      "'chuck_dreamer.policies.sources:SineSweep'")
   return {"target": str(node.target), "params": params_dict(node.get("params"))}
 
 
@@ -107,7 +107,7 @@ def accepted_params(factory, params: dict[str, Any], target: str) -> dict[str, A
   if unknown:
     raise ValueError(
       f"{target} does not take the params {unknown} (it takes {sorted(accepted)}); "
-      "check runtime.policy.params for typos")
+      "check policies.policy.params for typos")
   return params
 
 

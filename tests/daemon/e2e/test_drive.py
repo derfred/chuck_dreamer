@@ -13,25 +13,25 @@ from chuck_dreamer.sim_camera import SimCamera, bar
 from ..chuckd import wait_until
 from .test_recordings import Recording
 
-SOURCES = "chuck_dreamer.runtime.sources"
+SOURCES = "chuck_dreamer.policies.sources"
 EYES    = f"{__package__}.eyes"
-FIND    = "runtime.perception={bar: {target: '" + EYES + ":BarFinder'}}"
+FIND    = "policies.perception={bar: {target: '" + EYES + ":BarFinder'}}"
 
 
 def poses(*q) -> str:
-  return "runtime.policy.params.poses=" + str([[float(x) for x in p] for p in q])
+  return "policies.policy.params.poses=" + str([[float(x) for x in p] for p in q])
 
 
 def test_go_to_pose_gets_there(rig):
   goal = rig.pose(pan=0.5, elbow=-0.4, jaw=0.3)
   rig.drive("--policy", f"{SOURCES}:GoToPose", "--duration", "2.5", "--no-log", options=[
-    f"runtime.policy.params.q_goal={[float(x) for x in goal]}", "runtime.policy.params.duration_s=1.0"]).ends()
+    f"policies.policy.params.q_goal={[float(x) for x in goal]}", "policies.policy.params.duration_s=1.0"]).ends()
   np.testing.assert_allclose(rig.watch.wait_for_rest().q, goal, atol=2 * rig.within)
 
 
 def test_a_sine_goes_both_ways_until_ctrl_c(rig):
   sine = rig.drive("--policy", f"{SOURCES}:SineSweep", "--rate", "20", "--no-log", options=[
-    "runtime.policy.params.amplitude=[0.3,0,0,0,0,0]", "runtime.policy.params.freq_hz=0.5"])
+    "policies.policy.params.amplitude=[0.3,0,0,0,0,0]", "policies.policy.params.freq_hz=0.5"])
   pan = lambda: rig.watch.trace().q[:, 0] - rig.home[0]    # noqa: E731
   wait_until(lambda: pan().max() > 0.2 and pan().min() < -0.2, "both ends of the sine", 20)
   sine.interrupt()
@@ -43,8 +43,8 @@ def test_a_sine_goes_both_ways_until_ctrl_c(rig):
 def test_a_pose_sequence_ends_by_itself_back_at_the_start(rig):
   first, second = rig.pose(pan=0.4), rig.pose(roll=-0.5)
   rig.drive("--policy", f"{SOURCES}:PoseSequence", "--no-log", options=[
-    poses(first, second), "runtime.policy.params.relative=false",
-    "runtime.policy.params.move_s=1.0", "runtime.policy.params.hold_s=0.6"]).ends()
+    poses(first, second), "policies.policy.params.relative=false",
+    "policies.policy.params.move_s=1.0", "policies.policy.params.hold_s=0.6"]).ends()
   q = rig.watch.trace().q
   for goal in (first, second):
     assert np.abs(q - goal).max(axis=1).min() < 0.02
@@ -56,8 +56,8 @@ def test_a_figure_eight_is_the_same_by_the_ik_of_either_side(rig, cartesian):
   """The policy solves for the joints itself, or leaves that to the daemon."""
   center = np.array([0.24, 0.0, 0.14])
   rig.drive("--policy", f"{SOURCES}:FigureEight", "--rate", "25", "--duration", "9", "--no-log", options=[
-    f"runtime.policy.params.cartesian={str(cartesian).lower()}", f"runtime.policy.params.center={center.tolist()}",
-    "runtime.policy.params.width_m=0.08", "runtime.policy.params.height_m=0.04", "runtime.policy.params.period_s=4"]).ends()
+    f"policies.policy.params.cartesian={str(cartesian).lower()}", f"policies.policy.params.center={center.tolist()}",
+    "policies.policy.params.width_m=0.08", "policies.policy.params.height_m=0.04", "policies.policy.params.period_s=4"]).ends()
   trace = rig.watch.trace()
   ended = max(s.at for s in trace.seen if s.session is not None)
   tips  = trace.tips()[(trace.at > ended - 4) & (trace.at < ended)] - center
@@ -70,7 +70,7 @@ def test_a_figure_eight_is_the_same_by_the_ik_of_either_side(rig, cartesian):
 
 
 def test_the_jaw_stays_where_a_cartesian_policy_sent_it(rig):
-  rig.drive("--policy", f"{EYES}:Grasp", "--duration", "2.5", "--no-log", options=["runtime.policy.params.jaw=0.4"]).ends()
+  rig.drive("--policy", f"{EYES}:Grasp", "--duration", "2.5", "--no-log", options=["policies.policy.params.jaw=0.4"]).ends()
   assert rig.watch.wait_for_rest().q[5] == pytest.approx(0.4, abs=0.02)
 
 
@@ -78,7 +78,7 @@ def test_a_config_file_says_what_to_run_and_the_recording_keeps_it(rig, tmp_path
   config = tmp_path / "wave.yaml"
   config.write_text(f"""
 daemon: {{safety_profile: careful}}
-runtime:
+policies:
   duration_s: 1.0
   logging: {{prefix: wave}}
   policy: {{target: "{SOURCES}:SineSweep", params: {{amplitude: 0.1}}}}
@@ -105,7 +105,7 @@ def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
     rig = make_rig(cameras={"front": {"driver": "socket", "device": str(camera.device), "width": 64, "height": 48,
                                       "stale_after_s": 0.3}})
     looking = rig.drive("--policy", f"{EYES}:LookAtBar", options=[
-      FIND, "runtime.required_modalities=[bar]", "runtime.logging.prefix=look"])
+      FIND, "policies.required_modalities=[bar]", "policies.logging.prefix=look"])
     pan = lambda: rig.watch.now.q[0] - rig.home[0]    # noqa: E731
     wait_until(lambda: pan() > 0.4, "the arm to turn to the bar", 20)
     shown["at"] = 0.0
@@ -128,7 +128,7 @@ def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
 
 @pytest.mark.parametrize("args, options, said", [
   (["--policy", f"{EYES}:LookAtBar"], [FIND], "an image is needed"),
-  (["--policy", f"{EYES}:LookAtBar"], ["runtime.required_modalities=[bar]"], "bar"),
+  (["--policy", f"{EYES}:LookAtBar"], ["policies.required_modalities=[bar]"], "bar"),
   (["--camera", "side"], [], "no camera/side"),
   (["--safety", "reckless"], [], "reckless"),
   (["--policy", f"{EYES}:Mislabelled"], [], "cartesian/arm"),

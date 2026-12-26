@@ -1,6 +1,6 @@
 # What a policy's process does (python main.py drive). The arm, the cameras and
 # the safety limits are the daemon's; configs/base/daemon.yaml says which one.
-runtime:
+policies:
   policy_rate_hz: 10
 
   # null -> until the policy is done, or Ctrl-C
@@ -8,7 +8,7 @@ runtime:
 
   # Perception modules, run in turn before every action. A named map,
   # `name: {target, params, order}`, so that layers can add an entry, change
-  # one entry's params (-o runtime.perception.object.params.x=1) or drop one
+  # one entry's params (-o policies.perception.object.params.x=1) or drop one
   # (`object: null`). Sorted by `order` (default 0; ties keep the order they
   # were written in). A list in an overlay works too, and replaces the map.
   perception: {}
@@ -23,25 +23,25 @@ runtime:
   # them, so switching policy never inherits the old policy's params; a
   # param the policy does not accept is an error.
   policy:
-    target: "chuck_dreamer.runtime.sources:SineSweep"
+    target: "chuck_dreamer.policies.sources:SineSweep"
     params:
       amplitude: 0.3          # rad; scalar (all joints) or per-joint list
       freq_hz:   0.25         # Hz; scalar or per-joint
       phase:     0.0          # rad; scalar or per-joint
     # Ramp to a pose and hold:
-    #   target: "chuck_dreamer.runtime.sources:GoToPose"
+    #   target: "chuck_dreamer.policies.sources:GoToPose"
     #   params: { q_goal: null, duration_s: 3.0 }   # null -> the home pose
     # Tip figure-eight (lemniscate) through the start tip, solved by IK:
-    #   target: "chuck_dreamer.runtime.sources:FigureEight"
+    #   target: "chuck_dreamer.policies.sources:FigureEight"
     #   params: { width_m: 0.12, height_m: 0.06, period_s: 4.0, plane: "yz" }
     # Follow a leader, the daemon's or the one below:
-    #   target: "chuck_dreamer.runtime.sources:ManualPolicy"
+    #   target: "chuck_dreamer.policies.sources:ManualPolicy"
 
   # A leader read here, on the policy's computer. The daemon can also have one
   # (rust/README.md), which needs nothing here.
   leader:
     enabled: false
-    target: "chuck_dreamer.runtime.teleop:FakeLeaderReader"
+    target: "chuck_dreamer.policies.teleop:FakeLeaderReader"
     params:
       # Constant follower-ordered radians pose; null -> latest() is None and a
       # consuming policy holds. Override for a non-trivial fake pose in tests.
@@ -52,7 +52,7 @@ runtime:
     # per leg (len(waypoints) - 1). loop: true restarts the script instead of
     # holding the last waypoint. The daemon's limits still apply.
     #   enabled: true
-    #   target: "chuck_dreamer.runtime.teleop:ScriptedLeaderReader"
+    #   target: "chuck_dreamer.policies.teleop:ScriptedLeaderReader"
     #   params:
     #     waypoints:
     #       - [ 0.0, -1.57,  1.48, 0.0, 0.0, 0.79]
@@ -62,7 +62,7 @@ runtime:
     #     loop: true
     # Real device:
     #   enabled: true
-    #   target: "chuck_dreamer.runtime.teleop:LerobotLeaderReader"
+    #   target: "chuck_dreamer.policies.teleop:LerobotLeaderReader"
     #   params: { port: "/dev/tty.usbmodemXXX", calibration_id: null,
     #             use_degrees: true }
 

@@ -1,4 +1,4 @@
-"""The runtime perception pipeline.
+"""The perception pipeline.
 
 A perception module declares the modalities it ``consumes`` and ``emits`` and
 transforms a per-step modality dict in place. The pipeline runs the configured

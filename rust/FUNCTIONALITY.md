@@ -44,7 +44,7 @@ with the fake arm and with simulated servos.
 |---|---|---|---|---|
 | C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test |
 | C2 | Leader arm, with age and health | daemon | done, but not yet run with a real leader | `leader`: `the_arm_follows_the_leader`, `a_lost_leader_stops_the_arm_until_it_is_back`, `only_who_needs_the_leader_is_refused_without_it`, `a_leader_that_is_not_the_calibrated_one_is_refused` |
-| C3 | Scripted and fake leaders | policy, `runtime.leader` | done | `leader`: `a_policy_can_bring_a_leader_of_its_own` |
+| C3 | Scripted and fake leaders | policy, `policies.leader` | done | `leader`: `a_policy_can_bring_a_leader_of_its_own` |
 | C4 | Perception, including the SAM2 object localizer | policy | done; the localizer itself has not run with the daemon | `drive`: `a_policy_acts_on_what_perception_finds` |
 | C5 | Pose of the end effector | daemon | done, in arm and table coordinates | `cartesian`: `the_pose_of_the_tip_is_told_in_both_frames` |
 | C6 | Observations: what the daemon offers, and what a session asks for | daemon offers, policy picks | done | `motion`: `a_policy_sees_what_the_arm_does`; `cameras`: `the_daemon_tells_what_its_cameras_offer`, `the_age_of_an_image_counts_from_when_it_was_taken` |
