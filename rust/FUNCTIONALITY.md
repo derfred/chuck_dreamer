@@ -42,7 +42,7 @@ with the fake arm and with simulated servos.
 
 | # | Function | Where | State | Test |
 |---|---|---|---|---|
-| C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test |
+| C1 | Webcam capture, mode negotiation, dropping stale frames | daemon | done, but not yet run with a real camera | `cameras`: all but one use a simulated camera; reading USB cameras has no automatic test, on macOS only its parts (`rust/webcam`) |
 | C2 | Leader arm, with age and health | daemon | done, but not yet run with a real leader | `leader`: `the_arm_follows_the_leader`, `a_lost_leader_stops_the_arm_until_it_is_back`, `only_who_needs_the_leader_is_refused_without_it`, `a_leader_that_is_not_the_calibrated_one_is_refused` |
 | C3 | Scripted and fake leaders | policy, `policies.leader` | done | `leader`: `a_policy_can_bring_a_leader_of_its_own` |
 | C4 | Perception, including the SAM2 object localizer | policy | done; the localizer itself has not run with the daemon | `drive`: `a_policy_acts_on_what_perception_finds` |
@@ -99,7 +99,6 @@ What the Python runtime could do and the daemon does not, or not in full. It was
 
 | Function | Instead |
 |---|---|
-| Webcams on macOS, through OpenCV | `driver = "socket"` and a program that has the images; none is included for webcams |
 | Recordings named by a template, with a suffix, a date format or the seed | a prefix |
 | A recording of where the simulated arm really was, every millisecond | the daemon's recording, with what it measured |
 | Slow or failing transactions of the simulated bus, by config | the commands of `chuck_dreamer.sim_arm --control`, for tests |
