@@ -1,24 +1,22 @@
 """Object localizer perception module — wraps the SAM2 + pose-fit estimator.
 
-This is M3's "first real perception module": it wraps the existing
+It wraps the existing
 ``ObjectPoseEstimator`` (``chuck_dreamer.perception.estimator``) behind
 the runtime :class:`~chuck_dreamer.runtime.perception.PerceptionModule`
 protocol, emitting world-frame object position (``object_xy``) and its image
 projection (``object_uv``).
 
 It is **wired but off by default** (the ``runtime.perception`` config list is
-empty). Two real dependencies keep it out of the default sim loop:
+empty), for two reasons:
 
-* **Calibration is an M4 deliverable.** ``load_calibration`` is strict —
+* **It needs a calibration.** ``load_calibration`` is strict —
   it raises if intrinsics/extrinsics aren't in the artifact store — so this
   module's ``from_config`` fails fast with a clear message when calibration
   is absent.
 * **It is not real-time** (the estimator's CPU rasterization + SAM2 are slow).
-  That is acceptable per spec §3.2/§4.1 — inline perception reduces the policy
-  rate while the control loop keeps slewing — but it is why M3 ships the cheap
-  ``EePoseModule`` for the runnable sim path and leaves this for later.
+  Inline perception only reduces the policy's rate, not the control loop's.
 
-Because there is no UI until M7, the first-frame SAM2 prompt is a required
+There is no UI to click the object, so the first-frame SAM2 prompt is a required
 ``first_frame_prompt: [u, v]`` from config; subsequent frames warm-start from
 the previous pose (held as module state, cleared each episode by ``reset``).
 """
@@ -57,7 +55,7 @@ class ObjectLocalizerModule:
     if prompt is None:
       raise ValueError(
         "ObjectLocalizerModule requires 'first_frame_prompt: [u, v]' in its "
-        "params (no UI to click the object at M3)")
+        "params (there is no UI to click the object)")
     dataset_id = params.get("dataset_id")
     if dataset_id is None:
       raise ValueError(
@@ -71,7 +69,7 @@ class ObjectLocalizerModule:
         "ObjectLocalizerModule reads calibration from the artifact store; "
         "set store.root in the config")
     # Strict load — raises MissingArtifact if intrinsics/extrinsics are not
-    # in the store (calibration is the M4 deliverable; surface that here).
+    # in the store.
     calibration, _versions = load_calibration(
       ArtifactStore(Path(store_root)), str(dataset_id))
     estimator = ObjectPoseEstimator(

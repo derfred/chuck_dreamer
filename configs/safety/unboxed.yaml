@@ -1,3 +1,0 @@
-# No workspace box, on purpose: lets a physical arm run without one.
-workspace: null
-allow_no_workspace: true

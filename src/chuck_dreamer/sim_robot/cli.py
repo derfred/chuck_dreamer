@@ -32,11 +32,10 @@ def simulate_cmd(ctx, directory, start, jaw, size, fps, viewer, control, overrid
   """Simulate the robot for a daemon with configs/daemon/mujoco.toml.
 
   The scene is one of the training scenes (`env`, `seed`)."""
-  from ..runtime.sim_so101 import BusTiming
   from ..sim.scene_builder import SceneBuilder
   from ..sim.scene_generator import SceneGenerator
   from ..sim_arm.__main__ import run
-  from ..sim_arm.port import SerialPort
+  from ..sim_arm.port import BusTiming, SerialPort
   from ..sim_arm.servos import Calibration, Servos
   from .arm import ARM_IN_BASE, MujocoArm
   from .camera import CameraProcess
