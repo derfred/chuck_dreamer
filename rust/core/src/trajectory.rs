@@ -260,6 +260,36 @@ impl Trajectory {
         }
     }
 
+    /// From rest at `from` to rest at `to`, all joints arriving together and
+    /// the first of them at its limit on the way.
+    pub fn between(
+        from: &[f64],
+        to: &[f64],
+        cfg: &TrajectoryConfig,
+    ) -> Result<Self, TrajectoryError> {
+        check_joints("from", from, cfg)?;
+        check_joints("to", to, cfg)?;
+        // The peaks of a quintic from rest to rest over one metre and second.
+        let (v_peak, a_peak) = (1.875, 10.0 / 3f64.sqrt());
+        let limits = cfg.v_max.iter().zip(&cfg.a_max);
+        let t = (from.iter().zip(to).zip(limits))
+            .map(|((a, b), (v, acc))| {
+                let d = (b - a).abs();
+                (v_peak * d / v).max((a_peak * d / acc).sqrt())
+            })
+            .fold(cfg.t_brake, f64::max);
+        let start: Vec<Boundary> = from.iter().map(|&q| (q, 0.0, 0.0)).collect();
+        Ok(Self {
+            c: plan(&start, to, &vec![0.0; to.len()], t),
+            duration: t,
+            s: 0.0,
+            q_end: to.to_vec(),
+            q_prev_end: None,
+            t_target: None,
+            p_est: cfg.p_nominal,
+        })
+    }
+
     pub fn duration(&self) -> f64 {
         self.duration
     }
@@ -502,6 +532,21 @@ mod tests {
         // At rest on the very tick that completes the coast.
         while b.tick(0.02, &cfg).is_some() {}
         assert!(b.stationary(&cfg));
+    }
+
+    #[test]
+    fn a_long_way_at_low_speed_keeps_to_the_limits_and_uses_them() {
+        let cfg = TrajectoryConfig::new(vec![0.05; 2], vec![0.5; 2], 0.02);
+        let mut t = Trajectory::between(&[3.0, 0.1], &[-3.0, 0.0], &cfg).unwrap();
+        let mut fastest = 0.0_f64;
+        while let Some(r) = t.tick(0.02, &cfg) {
+            fastest = fastest.max(r.qd[0].abs());
+            assert!(r.qdd[0].abs() <= 0.5);
+        }
+        assert!(fastest <= 0.05 + 1e-12 && fastest > 0.0499);
+        assert!((t.eval().q[0] + 3.0).abs() < 1e-9 && t.stationary(&cfg));
+        let still = Trajectory::between(&[1.0; 2], &[1.0; 2], &cfg).unwrap();
+        assert_eq!(still.eval().q, [1.0; 2]);
     }
 
     #[test]

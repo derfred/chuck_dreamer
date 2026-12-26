@@ -88,8 +88,12 @@ fn idle_timeout_s() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub driver: Driver,
-    /// The rest pose.
+    /// The rest pose; `ready` if not given.
+    #[serde(default = "not_given")]
     pub home: Joints,
+    /// Where work starts from; `home` if not given.
+    #[serde(default = "not_given")]
+    pub ready: Joints,
     pub lower: Joints,
     pub upper: Joints,
     pub urdf: PathBuf,
@@ -103,6 +107,11 @@ pub struct Arm {
     pub fake_start: Option<Joints>,
     /// For the driver `feetech`, and only for that.
     pub feetech: Option<Servos>,
+}
+
+/// Not a pose. Replaced when the config is read.
+fn not_given() -> Joints {
+    [f64::NAN; JOINTS.len()]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -449,8 +458,18 @@ impl Default for Control {
 pub struct Safety {
     /// The profile in force until a session names another.
     pub default: String,
+    /// How fast the arm goes home or to its ready pose by itself, rad/s.
+    #[serde(default = "return_velocity")]
+    pub return_velocity: PerJoint,
     pub profiles: BTreeMap<String, Profile>,
 }
+
+fn return_velocity() -> PerJoint {
+    PerJoint::All(0.2)
+}
+
+/// rad/s^2
+const RETURN_ACCELERATION: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -677,6 +696,13 @@ impl Config {
 
     pub fn parse(text: &str, dir: &Path) -> Result<Self, Error> {
         let mut cfg: Self = toml::from_str(text)?;
+        let given = |pose: &Joints| !pose[0].is_nan();
+        match (given(&cfg.arm.home), given(&cfg.arm.ready)) {
+            (true, false) => cfg.arm.ready = cfg.arm.home,
+            (false, true) => cfg.arm.home = cfg.arm.ready,
+            (false, false) => return Err("arm.ready is missing".into()),
+            (true, true) => {}
+        }
         cfg.server.socket = dir.join(&cfg.server.socket);
         cfg.arm.urdf = dir.join(&cfg.arm.urdf);
         if let Some(servos) = &mut cfg.arm.feetech {
@@ -714,6 +740,7 @@ impl Config {
         }
         let poses = [
             ("home", Some(&arm.home)),
+            ("ready", Some(&arm.ready)),
             ("fake_start", arm.fake_start.as_ref()),
         ];
         for (name, pose) in poses {
@@ -742,9 +769,17 @@ impl Config {
         for (name, p) in &self.safety.profiles {
             let within = |e: Error| format!("safety.profiles.{name}: {e}");
             positive("max_observation_age_s", p.max_observation_age_s).map_err(within)?;
-            self.limits(name, 1.0 / self.control.rate_hz, &fk)
+            let limits = self
+                .limits(name, 1.0 / self.control.rate_hz, &fk)
                 .map_err(within)?;
+            let by = limits.safety().outside_by(&arm.ready);
+            if by > 0.0 {
+                let message = format!("at arm.ready the tip is {by:.3} m outside the box");
+                return Err(within(message.into()).into());
+            }
         }
+        self.return_limits()
+            .map_err(|e| format!("safety.return_velocity: {e}"))?;
         Ok(())
     }
 
@@ -791,6 +826,10 @@ impl Config {
         );
         live(self.recording == new.recording, "recording");
         live(self.safety.default == new.safety.default, "safety.default");
+        live(
+            self.safety.return_velocity == new.safety.return_velocity,
+            "safety.return_velocity",
+        );
         let (was, is) = (&self.safety.profiles, &new.safety.profiles);
         let names: BTreeSet<_> = was.keys().chain(is.keys()).collect();
         for name in names {
@@ -812,6 +851,18 @@ impl Config {
             budget_s: self.control.read_budget_s.unwrap_or(f64::INFINITY),
             fk: Some(fk.clone()),
         }
+    }
+
+    /// Those for the arm's own way home. They have no box.
+    pub fn return_limits(&self) -> Result<MotionLimits, Error> {
+        let v_max = self.safety.return_velocity.values();
+        let a_max = vec![RETURN_ACCELERATION; v_max.len()];
+        let mut trajectory = TrajectoryConfig::new(v_max.clone(), a_max, 0.1);
+        trajectory.t_brake = self.control.coast_to_stop_s;
+        let (lower, upper) = (self.arm.lower.to_vec(), self.arm.upper.to_vec());
+        let safety = SafetyLimiter::new(lower, upper, v_max, self.control.stale_hold_s, None)?;
+        // No policy has a part in it.
+        Ok(MotionLimits::new(trajectory, safety, 1.0)?)
     }
 
     /// The limits of a profile, for a policy with the given period.
@@ -890,6 +941,23 @@ mod tests {
         let cfg = parse(EXAMPLE).unwrap();
         assert!(cfg.safety.profiles["careful"].info().workspace.is_some());
         assert!(cfg.safety.profiles["unboxed"].info().workspace.is_none());
+    }
+
+    #[test]
+    fn home_and_ready_stand_in_for_each_other() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.arm.ready, cfg.arm.home);
+        let ready = parse(&EXAMPLE.replace("home  =", "ready =")).unwrap();
+        assert_eq!(
+            (ready.arm.home, ready.arm.ready),
+            (cfg.arm.home, cfg.arm.home)
+        );
+        let line = "home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
+        assert!(error(line, "").contains("arm.ready"));
+        let e = error(line, "ready = [0.0]\n");
+        assert!(e.contains("ready"), "{e}");
+        let e = error("[safety]\n", "[safety]\nreturn_velocity = 0.0\n");
+        assert!(e.contains("return_velocity"), "{e}");
     }
 
     #[test]
