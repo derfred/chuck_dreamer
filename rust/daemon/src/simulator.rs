@@ -109,7 +109,7 @@ fn arguments(cfg: &Config, mujoco: &Mujoco) -> Vec<String> {
     let (arm, jaw) = (&cfg.arm, cfg.arm.lower.len() - 1);
     // With `=`, since a list may start with a minus.
     let mut args = vec![
-        format!("--start={}", list(&arm.home)),
+        format!("--start={}", list(&arm.rest)),
         format!("--jaw={}", list(&[arm.lower[jaw], arm.upper[jaw]])),
     ];
     let filmed = (cfg.cameras.values()).find(|c| c.driver == CameraDriver::Mujoco);

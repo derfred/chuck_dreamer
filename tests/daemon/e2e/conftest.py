@@ -30,7 +30,7 @@ def driver(request) -> str:
 
 @pytest.fixture
 def make_rig(start, driver, tmp_path) -> Iterator[Callable[..., Rig]]:
-  """A rig whose arm is at first in the pose ``at``, or else at home. Keyword
+  """A rig whose arm is at first in the pose ``at``, or else at rest. Keyword
   arguments are tables of the daemon's config: ``make_rig(server={...})``.
   ``prepare`` gets the simulated servos before the daemon does."""
   rigs: list[Rig] = []
@@ -39,7 +39,7 @@ def make_rig(start, driver, tmp_path) -> Iterator[Callable[..., Rig]]:
   def make(at=None, prepare: Callable[[SimArm], Any] | None = None,
            arm: dict[str, Any] | None = None, **overrides) -> Rig:
     table = example()["arm"]
-    pose  = [float(x) for x in (table["home"] if at is None else at)]
+    pose  = [float(x) for x in (table["rest"] if at is None else at)]
     sim   = None
     if driver == "servos":
       directory = tmp_path / str(len(arms))

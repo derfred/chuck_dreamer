@@ -280,7 +280,8 @@ class Rig:
     self.window_s = 0.2 if sim is None else 0.4
     #: Set by tests that move the arm by force, past all limits.
     self.pushed   = False
-    self.home     = np.array(chuckd.config["arm"]["home"])
+    self.rest     = np.array(chuckd.config["arm"]["rest"])
+    self.home     = np.array(chuckd.config["arm"].get("home", self.rest))
     self.lower    = np.array(chuckd.config["arm"]["lower"])
     self.upper    = np.array(chuckd.config["arm"]["upper"])
     self.profiles = chuckd.config["safety"]["profiles"]
