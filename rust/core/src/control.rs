@@ -275,13 +275,24 @@ impl ControlLoop {
     /// Let a braked arm move, within `limits`. They stay in force after it
     /// has stopped again.
     pub fn resume_with(&self, limits: MotionLimits) -> Result<(), NotBraked> {
-        // Only while it holds: a planned motion belongs to its limits.
         match self.shared.modes.mode() {
             ControlMode::Braked => {}
             mode => return Err(NotBraked(mode)),
         }
-        *lock(&self.shared.limits) = Arc::new(limits);
+        self.change_limits(limits)?;
         self.shared.modes.release()
+    }
+
+    /// Put other limits in force for an arm that does not move: a planned
+    /// motion belongs to the limits it was planned with.
+    pub fn change_limits(&self, limits: MotionLimits) -> Result<(), NotBraked> {
+        match self.shared.modes.mode() {
+            ControlMode::Braked | ControlMode::Estop | ControlMode::Limp => {
+                *lock(&self.shared.limits) = Arc::new(limits);
+                Ok(())
+            }
+            mode => Err(NotBraked(mode)),
+        }
     }
 
     /// Have the arm go limp. `estop` is the e-stop this clears, if there is one.
@@ -954,6 +965,8 @@ mod tests {
     fn limits_only_change_while_the_arm_is_braked() {
         let (control, channel, log) = start(None);
         let refused = control.resume_with(limits(0.2, 60.0));
+        assert_eq!(refused, Err(NotBraked(ControlMode::Normal)));
+        let refused = control.change_limits(limits(0.2, 60.0));
         assert_eq!(refused, Err(NotBraked(ControlMode::Normal)));
         control.modes().request_brake();
         assert!(control.modes().wait_for(ControlMode::Braked, Some(SEC)));

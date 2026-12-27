@@ -38,6 +38,8 @@ pub enum Request {
     Release(Release),
     Limp(Limp),
     Hold,
+    /// Read the config file again.
+    Reload,
     Status,
 }
 
@@ -226,6 +228,7 @@ pub enum Reply {
     Observe(Observation),
     Act(ActResult),
     Status(Box<Status>),
+    Reloaded { changed: Vec<String> },
     Done {},
 }
 
@@ -420,6 +423,9 @@ pub enum Code {
     NotEstopped,
     WrongEstop,
     ControlFailed,
+    InvalidConfig,
+    /// The new config has changes that a running daemon cannot take over.
+    RestartNeeded,
     ShuttingDown,
 }
 
@@ -506,6 +512,7 @@ fn parse(op: &str, args: &Value) -> Result<Request, Fault> {
         "release" => Request::Release(read(op, args)?),
         "limp" => Request::Limp(read(op, args)?),
         "hold" => read::<NoArgs>(op, args).map(|_| Request::Hold)?,
+        "reload" => read::<NoArgs>(op, args).map(|_| Request::Reload)?,
         "status" => read::<NoArgs>(op, args).map(|_| Request::Status)?,
         _ => return Err(Fault::new(Code::UnknownOp, format!("unknown op {op:?}"))),
     })

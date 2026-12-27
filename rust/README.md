@@ -34,7 +34,7 @@ The client is `chuck_dreamer.daemon`, the messages are in
 ## At the bench
 
 ```bash
-uv run python -m chuck_dreamer.daemon status      # also: info, pause, resume, end
+uv run python -m chuck_dreamer.daemon status      # also: info, pause, resume, end, reload
 uv run python -m chuck_dreamer.daemon stop hand in the way
 uv run python -m chuck_dreamer.daemon release 3   # the number is in the status
 uv run python -m chuck_dreamer.daemon limp        # THE ARM DROPS: support it
@@ -45,6 +45,12 @@ uv run python -m chuck_dreamer.daemon hold
 torque and can be moved by hand; the box does not stop it. No session starts
 until it holds again. This is also the way to bring back an arm that is e-stopped
 outside its box: `limp` with the number of the e-stop, move it, `hold`.
+
+`reload` has the daemon read its config file again: safety profiles, timeouts and
+the recording directory. All of it takes effect or, if there is a mistake or a
+change that needs a restart, nothing. A policy has to be paused for it, and goes
+on with the new limits after `resume`. An arm that is e-stopped because its box
+was wrong can be freed that way: correct the box, `reload`, `release`.
 
 `scripts/lab/probe_box.py record` finds the box: touch the hazards with the limp
 arm, and it prints the table for the config. It also writes poses to try the box
