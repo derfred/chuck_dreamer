@@ -28,11 +28,11 @@ h1:before{content:"";width:16px;height:16px;border-radius:50%;background:var(--c
 .b[disabled]{opacity:.4;cursor:default}
 #acts p{flex:1 1 320px;margin:0;font-weight:600}
 #said{color:var(--bad);padding:10px 20px;border-bottom:1px solid var(--line);margin:0}
-.two{display:grid;grid-template-columns:1.1fr 1fr}
-.two>section{padding:16px 20px;min-width:0}
-.two>section+section{border-left:1px solid var(--line)}
+.two{display:grid;grid-template:auto 1fr/1.1fr 1fr}
+.two>section{padding:16px 20px;min-width:0;container-type:inline-size}
+#see{grid-area:1/2/3/3;border-left:1px solid var(--line)}
+#log{padding-top:2px}
 h2{font-size:14px;font-weight:600;margin:0 0 8px}
-h2:not(:first-child){margin-top:18px}
 table{border-collapse:collapse;width:100%}
 th{font-weight:400;font-size:13px;color:var(--mut);text-align:right;padding:0 0 4px 12px}
 td{padding:5px 0 5px 12px;text-align:right;white-space:nowrap}
@@ -42,10 +42,11 @@ td.w{width:55%}
 .bar i{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:var(--fg);margin-left:-2px}
 .bar u{position:absolute;top:-2px;width:2px;height:12px;background:var(--mut);margin-left:-1px}
 .hint{font-size:13px;color:var(--mut)}
-svg{display:block;width:100%;height:auto}
+svg{display:block;width:100%;height:auto;max-height:300px;overflow:visible}
 svg text{font:17px system-ui,sans-serif;fill:var(--mut)}
+@container(max-width:400px){svg text{font-size:23px}}
 #cam{margin-top:16px}
-#cam img{display:block;width:100%;border-radius:8px;background:var(--track);min-height:80px}
+#cam img{display:block;width:100%;border-radius:8px;background:var(--track);min-height:80px;max-height:75vh;object-fit:contain}
 #cam.lost img{opacity:.3}
 #cams{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 #cams button{border:1px solid var(--line);background:none;border-radius:6px;padding:4px 10px;font-size:13px}
@@ -54,13 +55,24 @@ svg text{font:17px system-ui,sans-serif;fill:var(--mut)}
 #events li{display:flex;gap:12px;padding:2px 0;overflow-wrap:anywhere}
 #events span{color:var(--mut);flex:none}
 footer{display:flex;flex-wrap:wrap;gap:6px 22px;padding:12px 20px;border-top:1px solid var(--line);font-size:14px}
+footer span,#word,#next,#said,#near,#camsaid{min-width:0;overflow-wrap:anywhere}
 footer .y:before{content:"✓ ";color:var(--ok);font-weight:700}
 footer .n{color:var(--bad);font-weight:600}
 footer .n:before{content:"! "}
 .off .two,.off footer{opacity:.35}
-@media(max-width:700px){body{padding:0}main{border:0;border-radius:0}.two{grid-template-columns:1fr}
-.two>section+section{border-left:0;border-top:1px solid var(--line)}h1{font-size:22px}
-.band{padding:12px 16px}#stop{padding:0 20px}}
+@media(pointer:coarse),(max-width:700px){#cams button{min-height:44px;padding:4px 14px}}
+/* Little room: only the word and STOP stay in view, the explanation scrolls away. */
+@media(max-width:700px),(max-width:1000px) and (max-height:480px){
+body{padding:0}main{border:0;border-radius:0}
+.band,.band>div{display:contents}
+h1,#next{background:color-mix(in srgb,var(--c) 14%,var(--card))}
+h1{font-size:22px;position:sticky;top:0;z-index:1;min-height:80px;padding:8px 140px 8px 16px}
+#next{margin:0;max-width:none;min-height:34px;padding:0 16px 12px;border-bottom:1px solid var(--line)}
+#stop{position:fixed;top:8px;right:16px;z-index:2;width:112px;min-height:64px;padding:0}
+#acts,.two>section,footer,#said{padding-left:16px;padding-right:16px}}
+@media(max-width:700px){.two{grid-template:none/minmax(0,1fr)}#see{grid-area:auto;border-left:0}
+#see,#log{border-top:1px solid var(--line)}#log{padding-top:16px}}
+@media(max-width:480px){#acts{display:grid;grid-template-columns:1fr 1fr}#acts p{grid-column:1/-1}.b{padding:0 8px;line-height:1.2}}
 </style>
 </head>
 <body>
@@ -69,14 +81,12 @@ footer .n:before{content:"! "}
 <div id="acts"></div>
 <p id="said" role="alert" hidden></p>
 <div class="two">
-<section>
-<h2>Joints</h2><table id="joints"></table><div class="hint" id="marks"></div>
-<h2>Recent</h2><ul id="events"></ul>
-</section>
-<section>
+<section><h2>Joints</h2><table id="joints"></table><div class="hint" id="marks"></div></section>
+<section id="see">
 <h2>Tip in its box</h2><div id="box"></div><div id="near"></div>
 <div id="cam" hidden><div id="cams"></div><img alt="Camera image"><div class="hint" id="camsaid"></div></div>
 </section>
+<section id="log"><h2>Recent</h2><ul id="events"></ul></section>
 </div>
 <footer id="health"></footer>
 </main>
