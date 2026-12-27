@@ -89,7 +89,7 @@ def test_a_lost_leader_stops_the_arm_until_it_is_back(follower, leader, cut):
   assert follower.operator.status()["leader"]["trouble"] is None
   assert leader.sim.state()["torque"] == LIMP
   driving.interrupt()
-  assert "waiting for leader_qpos" in driving.ends()
+  assert "waiting for leader" in driving.ends()
 
 
 def test_only_who_needs_the_leader_is_refused_without_it(follower, leader):
@@ -109,7 +109,7 @@ def test_a_policy_can_bring_a_leader_of_its_own(rig):
 
 
 def test_without_a_leader_there_is_no_teleoperation(rig):
-  assert "a leader is needed" in rig.drive("run(ManualPolicy())", "--no-log").ends(1)
+  assert "leader_qpos is needed, but the daemon has no leader, nor does the script give one" in rig.drive("run(ManualPolicy())", "--no-log").ends(1)
   rig.assert_never_moved(rig.home)
 
 

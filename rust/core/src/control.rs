@@ -377,6 +377,9 @@ fn run_loop(
     backend: Box<dyn Backend>,
     signal: &Signal,
 ) -> Result<(), BackendError> {
+    if let Err(e) = chuck_realtime::wake_in_time(shared.cfg.period) {
+        shared.event("not_realtime", e.to_string());
+    }
     let mut controller = Controller::prime(shared, backend)?;
     let mut deadline = Instant::now();
     while !signal.stop_requested() {

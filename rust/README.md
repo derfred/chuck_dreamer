@@ -6,6 +6,12 @@ connects to it, and can crash, stall or be restarted while the arm holds.
 - `core/`: the control loop, trajectory planner, mode machine, forward
   kinematics and safety limiters. Knows nothing about clients.
 - `daemon/`: `chuckd`: config, sessions and the protocol.
+- `webcam/`: webcams on macOS.
+- `realtime/`: has the control loop wake up in time on macOS, which otherwise puts
+  off timers by up to 160 ms.
+
+The last two have `unsafe` code, which the others forbid: what they call in macOS
+cannot be called without.
 
 What runs in the policy's process is in `src/chuck_dreamer/policies/`: policies,
 leaders and perception modules. [FUNCTIONALITY.md](FUNCTIONALITY.md) lists what
@@ -81,36 +87,48 @@ uv run python examples/go_to_pose.py 0 -0.6 0.6 1.2 0 0.3 --duration 10 --no-log
 
 - Every script has the options `--socket`, `--token-file`, `--images`, `--safety`,
   `--camera`, `--rate`, `--duration` and `--no-log`, which win over what it gives
-  `run`. For options of its own it adds them to `arguments()`, as
-  `examples/go_to_pose.py` does. Without `--socket` or `$CHUCKD_SOCKET` the daemon
-  is the one on this computer.
+  `run`, and those of the survey below. For options of its own it adds them to
+  `arguments()`, as `examples/go_to_pose.py` does. Without `--socket` or
+  `$CHUCKD_SOCKET` the daemon is the one on this computer.
 - A policy is a class with `reset(q)` and `act(obs) -> Action`
   (`src/chuck_dreamer/policy.py`).
 - One that sends the tip's position instead of joints says so with an attribute
   `action_space`, as in the table below.
 - An attribute `requires` names what it needs beyond joints and tip: a modality of
   the daemon, `image` for the only or the chosen camera, or what a module in
-  `run(..., perception=[...])` makes. While something needed is missing, the policy
-  is not asked and the arm holds.
-- `setup(robot)`, if it has that, is called once before the session starts, with what
-  the daemon offers:
+  `run(..., perception=[...])` makes; `a|b` for the first of these there is. While
+  something required is missing, the policy is not asked and the arm holds.
+  `prefers` names what it takes if there is one, and goes on without.
+- A `Survey` lets the script choose from what the daemon offers before it makes
+  the policy, and decide itself what to do when something is not there:
 
   ```python
-  def setup(self, robot):
-    if "cartesian/table" not in robot.action_spaces:
-      raise Unsupported("I need to know where the table is")
-    self.action_space = "cartesian/table"
-    self.requires     = ("tip/table", "camera/front")
-    self.open_jaw     = robot.arm.upper[-1]
+  with Survey() as survey:
+    wrist = survey.prefer("camera/wrist")                    # None if there is none
+    front = survey.require("camera/front")                   # or it raises Unsupported
+    space = survey.prefer_action_space("cartesian/table", "cartesian/arm") or "joints"
+    if survey.profile.workspace is None:
+      raise Unsupported(f"not without a box, and {survey.profile.name} has none")
+    survey.run(Grasp(camera=wrist or front, action_space=space))
   ```
 
-  `robot` has `arm` (joints, limits, home, rest), `modalities` (shape, unit, frame,
-  rate, and `trouble` if there is none at the moment), `cameras`, `action_spaces`,
-  `profiles`, and the `profile` in force. A policy may refuse a profile, but cannot
-  choose one: that is for the script and `--safety`.
-  `python -m chuck_dreamer.daemon info` shows the same.
+  Each `prefer...` (`prefer`, `prefer_action_space`, `prefer_profile`) gives the
+  first of its arguments there is, or None; each `require...` the same, or raises
+  `Unsupported` with the reason, which in `with` ends the script with it.
+  `survey.why_not(name)` says why something is not there, `survey.robot` is all the
+  daemon offers: `arm` (joints, limits, home, rest), `modalities` (shape, unit,
+  frame, rate, and `trouble` if there is none at the moment), `cameras`,
+  `action_spaces` and `profiles`. `use_perception`, `use_leader` and `use_camera`
+  say where modalities come from. What is required, the policy is never asked
+  without; what is preferred, it is given when there is one.
+  The command line has the last word: `--without` hides a modality, `--action-space`,
+  `--safety` and `--camera` replace what the script asks for, `--require` and
+  `--prefer` add to it, and `--dry-run` says what would be asked of the daemon, and
+  moves nothing. A policy may refuse a profile, but cannot choose one: that is for
+  the script and `--safety`. `python -m chuck_dreamer.daemon info` shows what the
+  daemon offers.
 - The recording has the script and its command line, and what
-  `run(..., metadata={"checkpoint": ...})` adds.
+  `run(..., metadata={"checkpoint": ...})` or `survey.run` adds.
 - In `act`, `obs.log(cost=1.2, plan=points, phase="approach")` records numbers,
   arrays and strings as `metrics/<name>`, at the time of the observation. They are
   sent after the action, and what cannot be sent costs a warning, not the run.
@@ -236,6 +254,7 @@ a session, and gets the latest image of each with every observation.
 | `driver` | `device` |
 |---|---|
 | `v4l2` | A USB camera on Linux, such as `/dev/v4l/by-id/...`. **Not yet run with a real one.** Building it needs libclang |
+| `avfoundation` | A webcam on macOS: its name or ID, from `chuckd --cameras`. **Not yet run with a real one** |
 | `socket` | The Unix socket of a program that has the images, such as a simulation: `chuck_dreamer.sim_camera` |
 
 ```bash
@@ -243,6 +262,11 @@ uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
 # and in the config, under [cameras.front]: driver = "socket", device = "/tmp/camera"
 ```
 
+- On macOS, start `chuckd` from a terminal the first time: macOS then asks whether
+  the terminal may use the camera, and `chuckd` waits up to a minute for the answer.
+  A name has to be unique; of two cameras of the same model, take the IDs. macOS
+  decodes the images, so recordings and remote policies get a JPEG that the daemon
+  has made, not the camera's own.
 - The daemon starts only when every camera delivers images of the configured
   size, and does not touch the arm before.
 - The age of an image counts from when it was taken.

@@ -16,6 +16,15 @@ from .test_recordings import Recording
 
 EXAMPLES = ROOT / "examples"
 LOOK     = "run(LookAtBar(), name='look', perception=[BarFinder()])"
+#: Goes to the middle of the box, or not at all.
+SETTLE   = """
+with Survey() as survey:
+  box = survey.profile.workspace
+  if box is None:
+    raise Unsupported(f"not without a box, and {survey.profile.name} has none")
+  survey.prefer("camera/front")
+  survey.run(Settler((box.lower + box.upper) / 2, jaw=survey.robot.arm.upper[-1] / 2))
+"""
 
 
 def numbers(q) -> list[float]:
@@ -79,10 +88,21 @@ def test_the_jaw_stays_where_a_cartesian_policy_sent_it(rig):
 
 
 def test_a_policy_sets_itself_up_for_the_robot(rig):
-  rig.drive("run(Settler())", "--duration", "3", "--no-log").ends()
+  rig.drive(SETTLE, "--duration", "3", "--no-log").ends()
   q = rig.watch.wait_for_rest().q
   np.testing.assert_allclose(rig.watch.trace().tips()[-1], [0.3, 0.0, 0.16], atol=5e-3)
   assert q[5] == pytest.approx(rig.upper[5] / 2, abs=0.02)
+
+
+def test_a_dry_run_says_what_was_found_and_moves_nothing(rig):
+  said = rig.drive(SETTLE, "--dry-run").ends()
+  assert "action space:   cartesian/arm" in said and "missing:        camera/front: the daemon has no camera/front" in said
+  rig.assert_never_moved(rig.home)
+
+
+def test_a_policy_goes_on_without_what_it_only_prefers(rig):
+  script = "with Survey() as survey:\n  assert survey.prefer('camera/front') is None\n  survey.run(Glance())"
+  assert "sees False" in rig.drive(script, "--duration", "1", "--no-log").ends()
 
 
 def test_the_recording_keeps_the_script_and_its_options(rig):
@@ -142,7 +162,7 @@ def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
     shown["at"] = 1.0
     wait_until(lambda: pan() > 0.4, "the arm to go on", 20)
     looking.interrupt()
-    assert "waiting for image" in looking.ends()
+    assert "waiting for camera/front" in looking.ends()
     file, = (rig.chuckd.file.parent / "recordings").glob("look-*.rrd")
     assert np.ptp(Recording(file).values("metrics/bar")) > 1.8
   finally:
@@ -152,13 +172,17 @@ def test_a_policy_acts_on_what_perception_finds(make_rig, tmp_path):
 
 
 @pytest.mark.parametrize("script, args, said", [
-  (LOOK, [], "an image is needed"),
-  ("run(LookAtBar())", [], "bar"),
+  (LOOK, [], "bar is needed, but bar_finder makes it from image, but the daemon has no camera"),
+  ("run(LookAtBar())", [], "bar is needed, but the daemon has no bar"),
+  ("run(SineSweep())", ["--require", "camera/wrist|tip/world"], "one of camera/wrist, tip/world is needed"),
+  ("run(SineSweep())", ["--action-space", "cartesian/world"], "cannot act in cartesian/world"),
+  ("run(Grasp(jaw=0.4))", ["--action-space", "joints"], "acts in cartesian/arm, but joints"),
   ("run(SineSweep())", ["--camera", "side"], "no camera/side"),
   ("run(SineSweep())", ["--safety", "reckless"], "reckless"),
   ("run(SineSweep(), safety='reckless')", [], "reckless"),
   ("run(Mislabelled())", [], "cartesian/arm"),
-  ("run(Settler())", ["--safety", "unboxed"], "unboxed has none"),
+  (SETTLE, ["--safety", "unboxed"], "unboxed has none"),
+  (SETTLE, ["--require", "camera/front"], "camera/front is needed, but the daemon has no camera/front"),
   ("run(SineSweep())", ["--socket", "/nowhere/chuckd.sock"], "no daemon on /nowhere"),
 ])
 def test_what_cannot_work_is_refused_with_a_reason(rig, script, args, said):
