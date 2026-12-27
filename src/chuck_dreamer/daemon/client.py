@@ -171,7 +171,7 @@ class Daemon:
     return self.request("limp", estop=estop)
 
   def return_to(self, pose: str, estop: int | None = None) -> dict[str, Any]:
-    """Have the arm go to its ``home`` or ``ready`` pose by itself, slowly.
+    """Have the arm go to its ``home`` or ``rest`` pose by itself, slowly.
 
     IT MOVES WHATEVER ITS STATE: this ends a session, clears the e-stop if it is
     named, has a limp arm hold, and does not mind the box. Returns at once;
@@ -221,7 +221,7 @@ class Arm:
     self.id        = int(started["session"])
     self.profile   = str(started["profile"])
     self.start_q   = np.asarray(started["q"], dtype=np.float64)     # rad, where the arm is
-    self.home_q    = np.asarray(started["home"], dtype=np.float64)  # rad, its rest pose
+    self.home_q    = np.asarray(started["home"], dtype=np.float64)  # rad, where experiments start
     self.recording = started["recording"]                           # its name, or None
     self.action_space = action_space
     self._period   = 1.0 / rate_hz
