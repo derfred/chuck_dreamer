@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+chuck-realtime = { path = "../realtime" }
 nalgebra = "0.35"
 roxmltree = "0.21"
 rustypot = "=1.16.0"
