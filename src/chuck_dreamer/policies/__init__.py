@@ -23,9 +23,7 @@ from .teleop import (
   FakeLeaderReader,
   LeaderReader,
   LeaderState,
-  LerobotLeaderReader,
   ScriptedLeaderReader,
-  leader_action_to_follower_qpos,
 )
 
 __all__ = [
@@ -45,8 +43,6 @@ __all__ = [
   "ManualPolicy",
   "LeaderReader",
   "FakeLeaderReader",
-  "LerobotLeaderReader",
   "ScriptedLeaderReader",
   "LeaderState",
-  "leader_action_to_follower_qpos",
 ]
