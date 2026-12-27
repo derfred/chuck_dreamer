@@ -194,7 +194,7 @@ fn press(daemon: &Daemon, button: &str) -> (u16, Value) {
 
 fn in_a_word(status: &Status) -> &'static str {
     match status.mode {
-        "normal" => "active",
+        "normal" | "returning" => "active",
         "estop" => "stopped",
         _ => "paused",
     }

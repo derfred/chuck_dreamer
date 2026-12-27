@@ -88,8 +88,10 @@ fn idle_timeout_s() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub driver: Driver,
-    /// The rest pose.
-    pub home: Joints,
+    /// A safe pose, in which the arm can go limp without support.
+    pub rest: Joints,
+    /// Where an experiment starts; `rest` if not given.
+    home: Option<Joints>,
     pub lower: Joints,
     pub upper: Joints,
     pub urdf: PathBuf,
@@ -99,7 +101,7 @@ pub struct Arm {
     /// Where the table is: the file that `extract-table-to-arm` keeps, or one
     /// like it. Without it there are no table coordinates.
     pub table: Option<PathBuf>,
-    /// Where the fake arm is when the daemon starts; home if not given.
+    /// Where the fake arm is when the daemon starts; `rest` if not given.
     pub fake_start: Option<Joints>,
     /// For the driver `feetech`, and only for that.
     pub feetech: Option<Servos>,
@@ -400,6 +402,10 @@ fn parse_table(text: &str) -> Result<Isometry3<f64>, Error> {
 }
 
 impl Arm {
+    pub fn home(&self) -> &Joints {
+        self.home.as_ref().unwrap_or(&self.rest)
+    }
+
     /// From arm to table coordinates, if the daemon knows them.
     pub fn table(&self) -> Result<Option<Isometry3<f64>>, Error> {
         let Some(path) = &self.table else {
@@ -449,8 +455,18 @@ impl Default for Control {
 pub struct Safety {
     /// The profile in force until a session names another.
     pub default: String,
+    /// How fast the arm goes home or to its rest pose by itself, rad/s.
+    #[serde(default = "return_velocity")]
+    pub return_velocity: PerJoint,
     pub profiles: BTreeMap<String, Profile>,
 }
+
+fn return_velocity() -> PerJoint {
+    PerJoint::All(0.2)
+}
+
+/// rad/s^2
+const RETURN_ACCELERATION: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -524,9 +540,9 @@ pub struct WorkspaceBox {
 
 impl WorkspaceBox {
     /// Where the corridor leaves the box, if there is one.
-    fn face(&self, home: &Vector3<f64>) -> Result<Option<Face>, Error> {
+    fn face(&self, rest: &Vector3<f64>) -> Result<Option<Face>, Error> {
         let Some(named) = &self.funnel_face else {
-            return Ok(Face::towards(self.lower, self.upper, home));
+            return Ok(Face::towards(self.lower, self.upper, rest));
         };
         if self.funnel_m.is_none() {
             return Err("funnel_face does nothing without funnel_m".into());
@@ -535,31 +551,31 @@ impl WorkspaceBox {
             "no face {named:?}; there are x-, x+, y-, y+, z-, z+"
         ))?;
         // A rest pose inside needs no corridor, whatever its face would be.
-        Ok(Face::towards(self.lower, self.upper, home).map(|_| face))
+        Ok(Face::towards(self.lower, self.upper, rest).map(|_| face))
     }
 
-    /// `home`: the tip at the rest pose, which has to be inside.
-    fn pieces(&self, home: &Vector3<f64>) -> Result<Vec<ConvexPiece>, Error> {
+    /// `rest`: the tip at the rest pose, which has to be inside.
+    fn pieces(&self, rest: &Vector3<f64>) -> Result<Vec<ConvexPiece>, Error> {
         let only_box = ConvexPiece::from_box(self.lower, self.upper)?;
         if let Some(radius) = self.funnel_m {
             positive("funnel_m", radius)?;
         }
-        let Some(face) = self.face(home)? else {
+        let Some(face) = self.face(rest)? else {
             return Ok(vec![only_box]);
         };
         let Some(radius) = self.funnel_m else {
             return Err(format!(
-                "at arm.home the tip is at [{:.3}, {:.3}, {:.3}], beyond the face {} of the box. \
+                "at arm.rest the tip is at [{:.3}, {:.3}, {:.3}], beyond the face {} of the box. \
                  Make the box larger, or set funnel_m for a corridor to it",
-                home.x,
-                home.y,
-                home.z,
+                rest.x,
+                rest.y,
+                rest.z,
                 face.name()
             )
             .into());
         };
         Ok(ConvexPiece::box_with_corridor(
-            self.lower, self.upper, face, home, radius,
+            self.lower, self.upper, face, rest, radius,
         )?)
     }
 }
@@ -713,7 +729,8 @@ impl Config {
             leader.check(servos)?;
         }
         let poses = [
-            ("home", Some(&arm.home)),
+            ("rest", Some(&arm.rest)),
+            ("home", arm.home.as_ref()),
             ("fake_start", arm.fake_start.as_ref()),
         ];
         for (name, pose) in poses {
@@ -742,9 +759,17 @@ impl Config {
         for (name, p) in &self.safety.profiles {
             let within = |e: Error| format!("safety.profiles.{name}: {e}");
             positive("max_observation_age_s", p.max_observation_age_s).map_err(within)?;
-            self.limits(name, 1.0 / self.control.rate_hz, &fk)
+            let limits = self
+                .limits(name, 1.0 / self.control.rate_hz, &fk)
                 .map_err(within)?;
+            let by = limits.safety().outside_by(arm.home());
+            if by > 0.0 {
+                let message = format!("at arm.home the tip is {by:.3} m outside the box");
+                return Err(within(message.into()).into());
+            }
         }
+        self.return_limits()
+            .map_err(|e| format!("safety.return_velocity: {e}"))?;
         Ok(())
     }
 
@@ -791,6 +816,10 @@ impl Config {
         );
         live(self.recording == new.recording, "recording");
         live(self.safety.default == new.safety.default, "safety.default");
+        live(
+            self.safety.return_velocity == new.safety.return_velocity,
+            "safety.return_velocity",
+        );
         let (was, is) = (&self.safety.profiles, &new.safety.profiles);
         let names: BTreeSet<_> = was.keys().chain(is.keys()).collect();
         for name in names {
@@ -814,6 +843,18 @@ impl Config {
         }
     }
 
+    /// Those for the arm's own way to a pose. They have no box.
+    pub fn return_limits(&self) -> Result<MotionLimits, Error> {
+        let v_max = self.safety.return_velocity.values();
+        let a_max = vec![RETURN_ACCELERATION; v_max.len()];
+        let mut trajectory = TrajectoryConfig::new(v_max.clone(), a_max, 0.1);
+        trajectory.t_brake = self.control.coast_to_stop_s;
+        let (lower, upper) = (self.arm.lower.to_vec(), self.arm.upper.to_vec());
+        let safety = SafetyLimiter::new(lower, upper, v_max, self.control.stale_hold_s, None)?;
+        // No policy has a part in it.
+        Ok(MotionLimits::new(trajectory, safety, 1.0)?)
+    }
+
     /// The limits of a profile, for a policy with the given period.
     pub fn limits(
         &self,
@@ -830,7 +871,7 @@ impl Config {
             Workspace::Unbounded(Unbounded::None) => None,
             Workspace::Box(b) => Some(WorkspaceLimiter::new(
                 fk.clone(),
-                b.pieces(&fk.tip(&positioning(&self.arm.home)))?,
+                b.pieces(&fk.tip(&positioning(&self.arm.rest)))?,
                 LimiterConfig {
                     margin_m: b.margin_m,
                     inset_m: b.inset_m,
@@ -893,6 +934,21 @@ mod tests {
     }
 
     #[test]
+    fn home_is_the_rest_pose_unless_given() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.arm.home(), &cfg.arm.rest);
+        let line = "rest  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
+        let home = "home = [0.1, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
+        let both = parse(&EXAMPLE.replace(line, &format!("{line}{home}"))).unwrap();
+        assert_eq!((both.arm.home()[0], both.arm.rest[0]), (0.1, 0.0));
+        // Home does not stand in for the rest pose: it may need support.
+        let e = error(line, home);
+        assert!(e.contains("missing field `rest`"), "{e}");
+        let e = error("[safety]\n", "[safety]\nreturn_velocity = 0.0\n");
+        assert!(e.contains("return_velocity"), "{e}");
+    }
+
+    #[test]
     fn a_profile_has_to_say_that_it_has_no_box() {
         let e = error("workspace = \"none\"\n", "");
         assert!(e.contains("workspace"), "{e}");
@@ -907,15 +963,15 @@ mod tests {
         assert!(error("rate_hz = 50.0", "rate_hz = 0.0").contains("rate_hz"));
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = 0").contains("careful"));
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = nan").contains("careful"));
-        assert!(error("home  = [0.0", "home  = [9.0").contains("shoulder_pan"));
+        assert!(error("rest  = [0.0", "rest  = [9.0").contains("shoulder_pan"));
         assert!(error("\"fake\"", "\"feetech\"").contains("arm.feetech"));
     }
 
     #[test]
     fn a_rest_pose_outside_the_box_needs_a_funnel() {
         let folded = EXAMPLE.replace(
-            "home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]",
-            "home  = [0.0, -1.57, 1.57, 1.2, 0.0, 0.0]",
+            "rest  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]",
+            "rest  = [0.0, -1.57, 1.57, 1.2, 0.0, 0.0]",
         );
         let with = |more: &str| {
             let upper = "upper = [0.45, 0.20, 0.30]";
