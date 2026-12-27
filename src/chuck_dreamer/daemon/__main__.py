@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import Daemon, DaemonError
@@ -47,7 +48,8 @@ def describe(status: dict[str, Any]) -> str:
 def parser() -> argparse.ArgumentParser:
   ap = argparse.ArgumentParser(prog="python -m chuck_dreamer.daemon", description="Watch and stop the arm.")
   ap.add_argument("--socket", default=os.environ.get("CHUCKD_SOCKET", SOCKET),
-                  help=f"of the daemon; by default $CHUCKD_SOCKET, or {SOCKET}")
+                  help=f"of the daemon, or tcp://host:port; by default $CHUCKD_SOCKET, or {SOCKET}")
+  ap.add_argument("--token-file", type=Path, help="for a daemon on another computer; or put the token in $CHUCKD_TOKEN")
   ap.add_argument("--json", action="store_true", help="print the daemon's answer as it is")
   sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
   sub.add_parser("status", help="how the arm is, and who drives it")
@@ -86,7 +88,12 @@ def run(daemon: Daemon, args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
   args = parser().parse_args(argv)
   try:
-    with Daemon(args.socket) as daemon:
+    token = args.token_file and args.token_file.read_text().strip()
+  except OSError as e:
+    print(f"no token: {e}", file=sys.stderr)
+    return 2
+  try:
+    with Daemon(args.socket, token=token) as daemon:
       answer = run(daemon, args)
   except DaemonError as e:
     print(f"refused: {e}", file=sys.stderr)

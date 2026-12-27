@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -35,6 +36,13 @@ fn run(config: &Path) -> Result<(), Error> {
 
     // Those first: a mistake in their part of the config is no reason to have
     // touched the arm.
+    let network = (cfg.server.network()?)
+        .map(|(at, token)| {
+            let listener = TcpListener::bind(at);
+            let listener = listener.map_err(|e| format!("server.listen, {at}: {e}"))?;
+            Ok::<_, Error>((listener, token))
+        })
+        .transpose()?;
     let http = (cfg.http.as_ref())
         .map(|h| Ok::<_, Error>((http::bind(h)?, h.token()?)))
         .transpose()?;
@@ -48,6 +56,9 @@ fn run(config: &Path) -> Result<(), Error> {
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
     let daemon = Daemon::start(cfg, backend, cameras, leader, recorder)?;
     server::listen(daemon.clone(), server::bind(&socket)?)?;
+    if let Some((listener, token)) = network {
+        server::listen_on_network(daemon.clone(), listener, token)?;
+    }
     if let Some((listener, token)) = http {
         http::serve(daemon.clone(), listener, token)?;
     }

@@ -8,18 +8,19 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
 use chuck_rt_core::clock;
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::config::{self, CameraDriver, Error};
-use crate::protocol::{Array, Dtype, Modality, Sample, SourceStatus};
+use crate::protocol::{Array, Dtype, Images, Jpeg, Modality, Sample, Sent, SourceStatus};
 
 /// What `decode` reads, best first. MJPG lets a USB camera deliver large images
 /// at its full rate.
@@ -32,6 +33,8 @@ pub type Cameras = BTreeMap<String, Arc<Camera>>;
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 /// Without a frame for this long a camera is opened again.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+/// Of images that are only compressed to be sent.
+const JPEG_QUALITY: u8 = 92;
 const REOPEN_AFTER: Duration = Duration::from_millis(500);
 /// Damaged frames in a row that are worth a line in the log. One now and then
 /// is normal on USB.
@@ -57,6 +60,8 @@ pub struct Frame {
     pub image: Arc<Array>,
     /// As the camera sent it, if it was a JPEG: far smaller, to be kept.
     pub jpeg: Option<Vec<u8>>,
+    /// For those who want it as one, made when the first of them asks.
+    sent: OnceLock<Option<Arc<Jpeg>>>,
 }
 
 impl Frame {
@@ -64,11 +69,23 @@ impl Frame {
         (now - self.at).max(0.0)
     }
 
-    pub fn sample(&self, now: f64) -> Sample {
+    pub fn sample(&self, now: f64, images: Images) -> Sample {
+        let jpeg = match images {
+            Images::Raw => None,
+            Images::Jpeg => self.compressed(),
+        };
         Sample {
             age_s: self.age(now),
-            value: Arc::clone(&self.image),
+            value: jpeg.map_or_else(|| Sent::Array(Arc::clone(&self.image)), Sent::Jpeg),
         }
+    }
+
+    fn compressed(&self) -> Option<Arc<Jpeg>> {
+        let make = || {
+            let jpeg = self.jpeg.clone().or_else(|| encode_jpeg(&self.image))?;
+            Some(Arc::new(Jpeg { jpeg }))
+        };
+        self.sent.get_or_init(make).clone()
     }
 }
 
@@ -174,7 +191,12 @@ impl Camera {
                 latest.bad = 0;
                 let image = Arc::new(image);
                 let jpeg = (raw.fourcc == *b"MJPG").then(|| with_tables(raw.data));
-                latest.frame = Some(Arc::new(Frame { at, image, jpeg }));
+                latest.frame = Some(Arc::new(Frame {
+                    at,
+                    image,
+                    jpeg,
+                    sent: OnceLock::new(),
+                }));
                 true
             }
             Err(e) => {
@@ -312,6 +334,19 @@ fn with_tables(jpeg: &[u8]) -> Vec<u8> {
         }
     }
     jpeg.to_vec()
+}
+
+/// `None` if it is too large for a JPEG.
+fn encode_jpeg(image: &Array) -> Option<Vec<u8>> {
+    let (height, width) = (image.shape[0], image.shape[1]);
+    let size = (width.try_into().ok()?, height.try_into().ok()?);
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, JPEG_QUALITY);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder
+        .encode(&image.data, size.0, size.1, ColorType::Rgb)
+        .ok()?;
+    Some(out)
 }
 
 fn decode_jpeg(data: &[u8]) -> Result<Array, String> {

@@ -62,6 +62,21 @@ pub struct Server {
     /// A session whose client sends nothing for this long is ended.
     #[serde(default = "idle_timeout_s")]
     pub idle_timeout_s: f64,
+    /// Also over the network, for those who have the token.
+    pub listen: Option<SocketAddr>,
+    pub token_file: Option<PathBuf>,
+}
+
+impl Server {
+    /// The address to listen on, and who may connect.
+    pub fn network(&self) -> Result<Option<(SocketAddr, Token)>, Error> {
+        match (self.listen, &self.token_file) {
+            (Some(listen), Some(file)) => Ok(Some((listen, Token::read(file)?))),
+            (Some(_), None) => Err("server.listen needs server.token_file".into()),
+            (None, Some(_)) => Err("server.token_file does nothing without server.listen".into()),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 fn idle_timeout_s() -> f64 {
@@ -670,6 +685,7 @@ impl Config {
         if let Some(leader) = &mut cfg.leader {
             leader.calibration = dir.join(&leader.calibration);
         }
+        cfg.server.token_file = cfg.server.token_file.map(|f| dir.join(f));
         if let Some(http) = &mut cfg.http {
             http.token_file = http.token_file.as_ref().map(|f| dir.join(f));
         }
@@ -740,6 +756,11 @@ impl Config {
         });
         let needs_restart = [
             fixed(self.server.socket == new.server.socket, "server.socket"),
+            fixed(self.server.listen == new.server.listen, "server.listen"),
+            fixed(
+                self.server.token_file == new.server.token_file,
+                "server.token_file",
+            ),
             fixed(self.arm == new.arm, "arm"),
             fixed(self.cameras == new.cameras, "cameras"),
             fixed(self.leader == new.leader, "leader"),

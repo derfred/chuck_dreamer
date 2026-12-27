@@ -6,6 +6,9 @@
 [server]
 socket = "/tmp/chuckd.sock"
 idle_timeout_s = 30.0     # a session whose client is silent this long is ended
+# For policies on other computers. Not encrypted: only on a network you trust.
+# listen = "0.0.0.0:7447"
+# token_file = "policy_token"   # at least 16 letters and digits: openssl rand -hex 16
 
 [arm]
 driver = "feetech"
