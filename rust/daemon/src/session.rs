@@ -612,11 +612,18 @@ impl Daemon {
         })
     }
 
-    /// The latest image of a camera, by its modality.
-    pub fn picture(&self, camera: &str) -> Result<Arc<Jpeg>, String> {
+    /// The modalities of the cameras.
+    pub fn cameras(&self) -> impl Iterator<Item = &str> {
+        self.cameras.keys().map(String::as_str)
+    }
+
+    /// The latest image of a camera, by its modality, and its age in seconds.
+    pub fn picture(&self, camera: &str) -> Result<(Arc<Jpeg>, f64), String> {
         let camera = self.cameras.get(camera).ok_or("no such camera")?;
-        let frame = camera.frame(clock::monotonic()).ok_or("no recent image")?;
-        Ok(frame.compressed().ok_or("too large for a JPEG")?)
+        let now = clock::monotonic();
+        let frame = camera.frame(now).ok_or("no recent image")?;
+        let jpeg = frame.compressed().ok_or("too large for a JPEG")?;
+        Ok((jpeg, frame.age(now)))
     }
 
     pub fn pause(&self) -> Result<Status, Fault> {

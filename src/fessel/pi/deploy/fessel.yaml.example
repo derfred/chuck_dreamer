@@ -201,6 +201,8 @@ supervisor:
       timeout_s: 3.0
       # Optional pre-shared token sent as `Authorization: Bearer <token>`.
       # Leave unset if the LAN is trusted (agree with the Jetson team).
+      # chuckd wants it (its http.token_file) for the buttons and for the images
+      # of the arm's cameras.
       # auth_token: null
     refresh:
       # Slow background refresh that keeps /state's cached view fresh without

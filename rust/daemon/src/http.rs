@@ -11,9 +11,12 @@
 //! - `GET /healthz`
 //! - `POST /control/pause`, `/control/stop`, an e-stop, and `/control/resume`,
 //!   which ends a pause but never an e-stop
+//! - `GET /cameras`: `{"cameras": ["front", ...]}`
+//! - `GET /camera/<name>`: its latest image, a JPEG, with its age in the header
+//!   `X-Image-Age-Ms`
 //!
-//! Those buttons are there if the config names a file with a token, which they
-//! then want to see: `Authorization: Bearer ...`.
+//! Those buttons and the cameras are there if the config names a file with a
+//! token, which they then want to see: `Authorization: Bearer ...`.
 
 use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,7 +28,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::config::{self, Error, Token};
-use crate::protocol::{Code, Estop, Fault, Limp, Pose, Return, Status};
+use crate::protocol::{Code, Estop, Fault, Jpeg, Limp, Pose, Return, Status};
 use crate::server::Until;
 use crate::session::Daemon;
 
@@ -93,7 +96,20 @@ struct Head {
 struct Answer {
     code: u16,
     kind: &'static str,
+    /// Of an image, in seconds.
+    age_s: Option<f64>,
     body: Vec<u8>,
+}
+
+impl Answer {
+    fn image((image, age_s): (Arc<Jpeg>, f64)) -> Self {
+        Self {
+            code: 200,
+            kind: "image/jpeg",
+            age_s: Some(age_s),
+            body: image.jpeg.clone(),
+        }
+    }
 }
 
 impl From<(u16, Value)> for Answer {
@@ -101,6 +117,7 @@ impl From<(u16, Value)> for Answer {
         Self {
             code,
             kind: "application/json",
+            age_s: None,
             body: body.to_string().into(),
         }
     }
@@ -109,7 +126,12 @@ impl From<(u16, Value)> for Answer {
 fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io::Result<()> {
     stream.set_write_timeout(Some(PATIENCE))?;
     let mut input = BufReader::new(Until::after(PATIENCE, &stream));
-    let Answer { code, kind, body } = match head(&mut input) {
+    let Answer {
+        code,
+        kind,
+        age_s,
+        body,
+    } = match head(&mut input) {
         Ok(head) => {
             // Left unread, it would have the connection reset under our answer.
             let body = (&mut input).take(head.length.min(MAX_BODY));
@@ -131,11 +153,14 @@ fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io:
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
+    let age = age_s.map_or_else(String::new, |s| {
+        format!("X-Image-Age-Ms: {:.0}\r\n", s * 1000.0)
+    });
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nConnection: close\r\n\
          X-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\n\
-         Cross-Origin-Resource-Policy: same-origin\r\n\r\n",
+         Cross-Origin-Resource-Policy: same-origin\r\n{age}\r\n",
         body.len()
     );
     (&stream).write_all(&[head.as_bytes(), &body].concat())
@@ -195,6 +220,7 @@ fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> Answer {
         ("GET", None) if path == "/" => Answer {
             code: 200,
             kind: "text/html; charset=utf-8",
+            age_s: None,
             body: PAGE.into(),
         },
         ("GET", Some("state")) => match daemon.view() {
@@ -202,11 +228,7 @@ fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> Answer {
             Err(e) => (503, json!({"error": e.message})).into(),
         },
         ("GET", Some(camera)) if camera.starts_with("camera/") => match daemon.picture(camera) {
-            Ok(image) => Answer {
-                code: 200,
-                kind: "image/jpeg",
-                body: image.jpeg.clone(),
-            },
+            Ok(image) => Answer::image(image),
             Err(e) => (503, json!({"error": e})).into(),
         },
         ("POST", Some(_)) if !head.is_from_our_page() => {
@@ -217,8 +239,43 @@ fn respond(daemon: &Daemon, token: Option<&Token>, head: &Head) -> Answer {
             Some(Err(e)) => (409, json!({"error": e.message, "code": e.code})).into(),
             None => (404, json!({"error": "not found"})).into(),
         },
+        ("GET", None) if path == "/cameras" || path.starts_with("/camera/") => {
+            match refusal(token, head) {
+                Some(refusal) => refusal.into(),
+                None => show(daemon, path),
+            }
+        }
         _ => respond_to_fessel(daemon, token, head).into(),
     }
+}
+
+/// The cameras, for fessel.
+fn show(daemon: &Daemon, path: &str) -> Answer {
+    let name = |camera: &str| camera.trim_start_matches("camera/").to_owned();
+    let mut names = daemon.cameras().map(name);
+    let Some(wanted) = path.strip_prefix("/camera/") else {
+        return (200, json!({"cameras": names.collect::<Vec<_>>()})).into();
+    };
+    if !names.any(|n| n == wanted) {
+        return (404, json!({"error": "no such camera"})).into();
+    }
+    match daemon.picture(&format!("camera/{wanted}")) {
+        Ok(image) => Answer::image(image),
+        Err(e) => (503, json!({"error": e})).into(),
+    }
+}
+
+/// What is said to those who are not fessel's supervisor.
+fn refusal(token: Option<&Token>, head: &Head) -> Option<(u16, Value)> {
+    let (code, why) = match token {
+        None => (403, "the daemon's config has no http.token_file"),
+        Some(_) if head.origin.is_some() => (403, "not from a web page"),
+        Some(token) if !head.token.as_ref().is_some_and(|t| token.is(t)) => {
+            (401, "wrong token, or none")
+        }
+        Some(_) => return None,
+    };
+    Some((code, json!({"error": why})))
 }
 
 /// A button of the operator's page; `None` if there is no such button.
@@ -248,16 +305,7 @@ fn respond_to_fessel(daemon: &Daemon, token: Option<&Token>, head: &Head) -> (u1
         ("GET", "/healthz") => (200, json!({"status": "ok", "version": crate::VERSION})),
         ("GET", "/state") => (200, state(&daemon.status())),
         ("POST", button @ ("/control/pause" | "/control/stop" | "/control/resume")) => {
-            let Some(token) = token else {
-                return error(403, "the daemon's config has no http.token_file");
-            };
-            if head.origin.is_some() {
-                return error(403, "not from a web page");
-            }
-            if !head.token.as_ref().is_some_and(|t| token.is(t)) {
-                return error(401, "wrong token, or none");
-            }
-            press(daemon, button)
+            refusal(token, head).unwrap_or_else(|| press(daemon, button))
         }
         (_, "/healthz" | "/state" | "/control/pause" | "/control/stop" | "/control/resume") => {
             error(405, "not with this method")

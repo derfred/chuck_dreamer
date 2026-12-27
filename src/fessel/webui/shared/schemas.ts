@@ -119,6 +119,7 @@ export type OutsideByM = number;
 export type Tick = number | null;
 export type TWall = number | null;
 export type Ticks = number | null;
+export type Cameras = string[];
 /**
  * Abbreviated supervisor safety state (architecture §2.4).
  *
@@ -151,6 +152,7 @@ export interface FesselSchemas {
   AnomalyLogEntry?: AnomalyLogEntry;
   VersionState?: VersionState;
   ArmState?: ArmState;
+  ArmCameras?: ArmCameras;
   StateResponse?: StateResponse;
   [k: string]: unknown;
 }
@@ -409,6 +411,15 @@ export interface ArmBreach {
   outside_by_m: OutsideByM;
   tick?: Tick;
   t_wall?: TWall;
+  [k: string]: unknown;
+}
+/**
+ * Body of supervisor GET /arm/cameras and backend GET /api/arm/cameras: the
+ * names of the cameras at the arm's computer (chuckd). The latest image of each
+ * is at .../<name>, a JPEG with its age in the header X-Image-Age-Ms.
+ */
+export interface ArmCameras {
+  cameras: Cameras;
   [k: string]: unknown;
 }
 /**

@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 
 from .models import (
   AnomalyLogEntry,
+  ArmCameras,
   ArmState,
   AudioState,
   CameraState,
@@ -63,6 +64,7 @@ _MODELS = {
   "VersionState": VersionState,
   # The `arm` block inside the opaque `jetson` pass-through; validated on its own.
   "ArmState": ArmState,
+  "ArmCameras": ArmCameras,
   # StateResponse last: it embeds several of the above; per-model inlining wants
   # the dependencies defined first is not required (refs resolve), but keeping
   # the aggregate last matches the Slice 3 ordering convention.

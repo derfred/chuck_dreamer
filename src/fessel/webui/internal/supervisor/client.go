@@ -118,11 +118,11 @@ func (c *Client) Get(path string) ForwardResult {
 	return c.forward(http.MethodGet, path, nil)
 }
 
-// hlsHeaders is the header subset forwarded to an HLS player for ranged
-// playback + caching.
-var hlsHeaders = []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control"}
+// binaryHeaders is the header subset forwarded with a binary resource: what an
+// HLS player needs for ranged playback + caching, and the age of a camera image.
+var binaryHeaders = []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "X-Image-Age-Ms"}
 
-// GetBytes fetches a binary resource (ring/recording HLS file) from
+// GetBytes fetches a binary resource (recording HLS file, camera image) from
 // supervisor, passing through request headers (e.g. Range). Range support is
 // end-to-end: supervisor's file responses honour Range and return 206, which
 // flows through here verbatim.
@@ -145,7 +145,7 @@ func (c *Client) GetBytes(path string, headers map[string]string) ProxyResult {
 		return ProxyResult{StatusCode: 502, Err: err.Error()}
 	}
 	passthrough := map[string]string{}
-	for _, k := range hlsHeaders {
+	for _, k := range binaryHeaders {
 		if v := resp.Header.Get(k); v != "" {
 			passthrough[k] = v
 		}

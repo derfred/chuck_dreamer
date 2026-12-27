@@ -3,7 +3,7 @@
 from fastapi.testclient import TestClient
 
 from supervisor.control import ControlPlane
-from supervisor.jetson import JetsonError
+from supervisor.jetson import CameraImage, JetsonError
 from supervisor.wiz import PlugConfig, PlugController
 
 
@@ -904,3 +904,30 @@ def test_validate_config_rejects_bad_tunables():
       "anomalies": {"log_cap": 50, "recent_cap": 5, "heartbeat_staleness_s": 6.0},
     }
   )
+
+
+def test_arm_cameras(monkeypatch):
+  ctl, jetson, _ = make_control()
+  jetson.cameras = lambda: ["front"]
+
+  def camera_image(name):
+    if name != "front":
+      raise JetsonError("cameras", "no such camera", status=404)
+    return CameraImage(b"jpeg", 0.12)
+
+  jetson.camera_image = camera_image
+  client, _ = make_client(monkeypatch, control=ctl)
+  with client:
+    assert client.get("/arm/cameras").json() == {"cameras": ["front"]}
+    r = client.get("/arm/cameras/front")
+    assert (r.status_code, r.content) == (200, b"jpeg")
+    assert r.headers["content-type"] == "image/jpeg" and r.headers["x-image-age-ms"] == "120"
+    assert client.get("/arm/cameras/back").status_code == 404
+
+
+def test_arm_cameras_without_a_jetson_are_503(monkeypatch):
+  client, _ = make_client(monkeypatch)
+  with client:
+    for path in ("/arm/cameras", "/arm/cameras/front"):
+      r = client.get(path)
+      assert r.status_code == 503 and "not configured" in r.json()["detail"]["message"]

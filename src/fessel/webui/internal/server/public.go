@@ -48,6 +48,10 @@ var controlActions = map[string]string{
 // (supervisor 404s an unknown plug). Mirrors supervisor's PLUG_NAME_RE.
 var plugNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// cameraNameRE is what chuckd lets a camera be called: a single safe path
+// segment, like plugNameRE.
+var cameraNameRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // SupervisorAPI is the slice of the supervisor client the handlers use.
 type SupervisorAPI interface {
 	Post(path string, jsonBody any) supervisor.ForwardResult
@@ -144,6 +148,28 @@ func (p *Public) Handler() http.Handler {
 		}
 		result := p.Supervisor.Get("/state")
 		writeJSON(w, result.StatusCode, result.Passthrough())
+	})
+
+	// --- the arm's cameras (chuckd, through supervisor) ----------------------
+	// Single JPEGs for a glance; the frontend asks for them only while its
+	// panel is open.
+	mux.HandleFunc("GET /api/arm/cameras", func(w http.ResponseWriter, r *http.Request) {
+		if p.requireIdentity(w, r) == nil {
+			return
+		}
+		result := p.Supervisor.Get("/arm/cameras")
+		writeJSON(w, result.StatusCode, result.Passthrough())
+	})
+	mux.HandleFunc("GET /api/arm/cameras/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if p.requireIdentity(w, r) == nil {
+			return
+		}
+		name := r.PathValue("name")
+		if !cameraNameRE.MatchString(name) {
+			writeDetail(w, http.StatusNotFound, "unknown camera")
+			return
+		}
+		p.proxyBinary(w, r, "/arm/cameras/"+name)
 	})
 
 	mux.HandleFunc("GET /api/health/pi", func(w http.ResponseWriter, r *http.Request) {
