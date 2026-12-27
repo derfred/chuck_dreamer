@@ -119,12 +119,12 @@ function tell(s) {
   if (stop) {
     const why = `E-stop ${stop.id}: ${stop.reason}.`;
     return s.breached
-      ? ["bad", "Stopped: outside the box", `${why} The tip is ${mm(s.outside_m)} outside, so releasing would stop it again. Return to ready, which ignores the box, or go limp and move it by hand.`]
-      : ["bad", "Stopped", `${why} The arm holds. When the reason is dealt with, release it: that does not move the arm. Or return to ready.`];
+      ? ["bad", "Stopped: outside the box", `${why} The tip is ${mm(s.outside_m)} outside, so releasing would stop it again. Return home, which ignores the box, or go limp and move it by hand.`]
+      : ["bad", "Stopped", `${why} The arm holds. When the reason is dealt with, release it: that does not move the arm. Or return home.`];
   }
   const who = ses && `${ses.client} is driving, for ${time(ses.held_s)}. ${ses.recording ? "Recording." : "Not recorded."}`;
   switch (st.mode) {
-    case "returning": return ["info", `Returning to ${st.returning}`, "The arm moves by itself, slowly, also outside the box. Watch it."];
+    case "returning": return ["info", st.returning === "home" ? "Returning home" : "Returning to rest", "The arm moves by itself, slowly, also outside the box. Watch it."];
     case "limp": return ["warn", "Limp", "No torque. Move the arm by hand, then have it hold."];
     case "braking": return ["warn", "Stopping", ""];
     case "normal": return st.faults.includes("POLICY_TIMEOUT")
@@ -132,9 +132,9 @@ function tell(s) {
       : ["info", "Running", who || ""];
   }
   if (st.paused) return ["warn", "Paused", `The arm holds. ${ses ? ses.client : "The policy"} goes on when you resume.`];
-  if (at(s.q, s.ready)) return ["ok", "Ready", "Holding at the ready position. A policy can start."];
-  if (at(s.q, s.home)) return ["ok", "At home", "Holding at the rest position. A policy can start from here."];
-  return ["warn", "Holding", "The arm is away from its ready position. A policy can start from here."];
+  if (at(s.q, s.home)) return ["ok", "At home", "Holding where experiments start. A policy can start."];
+  if (at(s.q, s.rest)) return ["ok", "At rest", "Holding at the rest position, where it can go limp without support. A policy can start from here."];
+  return ["warn", "Holding", "The arm is away from its home position. A policy can start from here."];
 }
 
 // [label, action, enabled, the obvious one, question first]
@@ -147,8 +147,8 @@ function actions(s) {
   return [
     st.paused ? ["Resume", "resume", up && m === "braked", true] : ["Pause", "pause", m === "normal", m === "normal"],
     ["Release e-stop", "release", up && !!id && !s.breached, !!id && !s.breached],
-    ["Return to ready", "ready", up && st.returning !== "ready", s.breached && !!id || rest && !at(s.q, s.ready), go("ready")],
-    ["Return home", "home", up && st.returning !== "home", false, go("home")],
+    ["Return home", "home", up && st.returning !== "home", s.breached && !!id || rest && !at(s.q, s.home), go("home")],
+    ["Return to rest", "rest", up && st.returning !== "rest", false, go("rest")],
     m === "limp" || m === "returning" ? ["Hold here", "hold", up, true]
       : ["Go limp", "limp", up && (rest || !!id), false, `The arm drops when the torque goes off. Are you supporting it?${clears}`],
   ];
@@ -168,9 +168,9 @@ function drawJoints(s) {
   const cell = (values, i, unit, scale = 1) => values ? `${Math.round(Math.abs(values[i]) * scale)}${unit}` : "–";
   const pc = (i, q) => Math.max(0, Math.min(100, 100 * (q - s.lower[i]) / (s.upper[i] - s.lower[i])));
   put("joints", `<tr><th></th><th></th><th>Angle</th><th>Temp.</th><th>Load</th></tr>` + s.joints.map((name, i) =>
-    `<tr><td>${esc(JOINTS[name] || name)}</td><td class="w"><div class="bar"><u style="left:${pc(i, s.ready[i]).toFixed(1)}%"></u><i style="left:${pc(i, s.q[i]).toFixed(1)}%"></i></div></td>` +
+    `<tr><td>${esc(JOINTS[name] || name)}</td><td class="w"><div class="bar"><u style="left:${pc(i, s.home[i]).toFixed(1)}%"></u><i style="left:${pc(i, s.q[i]).toFixed(1)}%"></i></div></td>` +
     `<td>${Math.round(s.q[i] * DEG)}°</td><td>${cell(s.temp, i, " °C")}</td><td>${cell(s.load, i, " %", 100)}</td></tr>`).join(""));
-  put("marks", "Each bar is the joint's range; the thin mark is the ready position.");
+  put("marks", "Each bar is the joint's range; the thin mark is the home position.");
 }
 
 function drawBox(s) {

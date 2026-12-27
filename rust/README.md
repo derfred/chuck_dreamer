@@ -38,7 +38,7 @@ uv run python -m chuck_dreamer.daemon stop hand in the way
 uv run python -m chuck_dreamer.daemon release 3   # the number is in the status
 uv run python -m chuck_dreamer.daemon limp        # THE ARM DROPS: support it
 uv run python -m chuck_dreamer.daemon hold
-uv run python -m chuck_dreamer.daemon ready 3     # THE ARM MOVES; also: home. The number of the e-stop, if any
+uv run python -m chuck_dreamer.daemon rest 3      # THE ARM MOVES; also: home. The number of the e-stop, if any
 ```
 
 `$CHUCKD_SOCKET` or `--socket` says where the daemon is. A limp arm has no
@@ -46,12 +46,13 @@ torque and can be moved by hand; the box does not stop it. No session starts
 until it holds again. This is also the way to bring back an arm that is e-stopped
 outside its box: `limp` with the number of the e-stop, move it, `hold`.
 
-`ready` and `home` send the arm to `arm.ready`, where work starts from, or to
-`arm.home`, its rest pose. One that is not in the config is the same as the
-other. This works in any state: it ends a session, clears the e-stop that is
-named, and has a limp arm hold first. **The box does not count on the way**, and
-the arm does not know what it might run into: watch it. It is slow
-(`safety.return_velocity`, 0.2 rad/s), and `stop`, `hold` and `pause` stop it.
+`rest` sends the arm to `arm.rest`, a safe pose in which it can go limp without
+support. `home` sends it to `arm.home`, where an experiment starts, usually in
+the box. Without `arm.home` in the config, home is the rest pose. This works in
+any state: it ends a session, clears the e-stop that is named, and has a limp
+arm hold first. **The box does not count on the way**, and the arm does not know
+what it might run into: watch it. It is slow (`safety.return_velocity`, 0.2
+rad/s), and `stop`, `hold` and `pause` stop it.
 
 `reload` has the daemon read its config file again: safety profiles, timeouts and
 the recording directory. All of it takes effect or, if there is a mistake or a
@@ -228,7 +229,7 @@ else is in the recordings.
 | STOP | An e-stop, at once |
 | Pause, Resume | The running policy |
 | Release e-stop | The arm goes on holding. Not while the tip is outside the box |
-| Return to ready, Return home | THE ARM MOVES, in any state, box or not. Asks first |
+| Return home, Return to rest | THE ARM MOVES, in any state, box or not. Asks first |
 | Go limp | THE ARM DROPS. Asks first |
 | Hold here | Has a limp arm hold, and stops one on its way to a pose |
 
@@ -289,15 +290,16 @@ is told to end.
 - Every action names the observation it was computed from. If that is too old,
   or from before a pause, the action is refused.
 
-- The tip at `arm.home` has to be inside the box, or the daemon does not start.
+- The tip at `arm.rest` has to be inside the box, or the daemon does not start.
   For a rest pose elsewhere, `funnel_m` adds a corridor between the two.
+  `arm.home` has to be in the box or that corridor.
 
 | Event | Arm | Session |
 |---|---|---|
 | No action for `policy_timeout_s`, counted from the first | brakes, holds | goes on with the next action |
 | Pause | brakes, holds | goes on after `resume` |
 | Connection lost, or silent for `idle_timeout_s` | brakes, holds | ended |
-| Sent `home` or to `ready` | brakes, then goes there slowly, box or not | ended |
+| Sent `home` or to `rest` | brakes, then goes there slowly, box or not | ended |
 | E-stop, tip outside the box, control loop failure | freezes; a limp one holds again | ended |
 
 An e-stop is released by its number. The arm then still holds until the next
