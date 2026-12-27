@@ -869,11 +869,11 @@ class DreamerMLXModel:
     return aux["post_states"], loss_val
 
   def save(self, path: str, extra_metadata: dict[str, str] | None = None) -> None:
-    """Save model weights (and optimizer state during training) to ``path``.
+    """Save model weights to ``path``.
 
     Writes a single ``.safetensors`` file containing flat keys for the
-    world-model bundle, actor, and critic. When ``training`` is True the
-    Adam optimizer states are written alongside.
+    world-model bundle, actor, and critic. The PyTorch backend writes the
+    same layout. Optimizer state is not included.
 
     ``extra_metadata`` is merged into the safetensors metadata block. The
     ``CONFIG_METADATA_KEY`` slot is reserved; passing it raises ValueError.
@@ -892,11 +892,6 @@ class DreamerMLXModel:
     weights.update(flat("actor",  self.actor.parameters()))
     weights.update(flat("critic", self.critic.parameters()))
 
-    if self.training:
-      weights.update(flat("opt_wm",     self._opt_wm.state))
-      weights.update(flat("opt_actor",  self._opt_actor.state))
-      weights.update(flat("opt_critic", self._opt_critic.state))
-
     # ``resolve=True`` bakes interpolated fields (e.g. the
     # ``derive_image_size`` resolver on ``model.encoder.image_size``) into
     # plain values, so the saved YAML is self-contained: loading it does not
@@ -909,7 +904,10 @@ class DreamerMLXModel:
     mx.save_safetensors(path, weights, metadata=metadata)
 
   def load(self, path: str) -> dict[str, str]:
-    """Load weights written by :meth:`save`.
+    """Load weights written by :meth:`save` (or by the PyTorch backend).
+
+    The model keeps the config it was built with. Optimizer state in older
+    checkpoints is ignored: it carries the learning rate of the old run.
 
     Returns the caller-supplied ``extra_metadata`` dict that was passed to
     :meth:`save` (the reserved ``CONFIG_METADATA_KEY`` is filtered out).
@@ -929,17 +927,6 @@ class DreamerMLXModel:
     wm_bundle.update(tree_unflatten(take("wm")))
     self.actor.update(tree_unflatten(take("actor")))
     self.critic.update(tree_unflatten(take("critic")))
-
-    if self.training:
-      opt_wm     = take("opt_wm")
-      opt_actor  = take("opt_actor")
-      opt_critic = take("opt_critic")
-      if opt_wm:
-        self._opt_wm.state = tree_unflatten(opt_wm)
-      if opt_actor:
-        self._opt_actor.state = tree_unflatten(opt_actor)
-      if opt_critic:
-        self._opt_critic.state = tree_unflatten(opt_critic)
 
     mx.eval(self.actor.parameters(), self.critic.parameters(), wm_bundle.parameters())
 

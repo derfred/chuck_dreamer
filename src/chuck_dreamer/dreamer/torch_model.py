@@ -57,10 +57,10 @@ checkpoint loads under MLX and vice versa. The deviations from what
     flat projection slot would mean (c, h, w) on torch but (h, w, c)
     on MLX, and shared weights would diverge.
 
-  * **Optimizer state is not written.** The MLX backend persists Adam
-    state under ``opt_*`` prefixes; torch's optimizer state has no
-    matching tree layout, so we omit it. Resuming a torch training run
-    from a checkpoint reinitializes the optimizer.
+  * **Optimizer state is not written,** by either backend. Resuming a
+    training run from a checkpoint reinitializes the optimizer from the
+    config of the new run. ``opt_*`` keys in older MLX checkpoints are
+    ignored.
 
 Translation lives in :meth:`DreamerTorchModel._iter_mlx_state` (save)
 and :meth:`DreamerTorchModel._apply_mlx_state` (load), with the
@@ -86,9 +86,7 @@ from ..config import lookup_device
 from ..training.observation import IMAGE, Observation, normalize_obs_mode
 from .world_model import Distribution, State
 
-# Same key as the MLX backend so the YAML round-trip stays consistent
-# *within* a backend; we don't attempt to load an MLX checkpoint from
-# here, but the metadata convention is at least uniform.
+# Same key as the MLX backend: checkpoints load on either one.
 CONFIG_METADATA_KEY = "config_yaml"
 
 
