@@ -11,7 +11,7 @@ use crate::config::{Arm, Error, Servos};
 /// Take over the arm. It holds the pose it is in.
 pub fn open(arm: &Arm) -> Result<Box<dyn Backend>, Error> {
     Ok(match arm.servos()? {
-        None => Box::new(Fake(arm.fake_start.unwrap_or(arm.home).to_vec())),
+        None => Box::new(Fake(arm.fake_start.unwrap_or(arm.rest).to_vec())),
         Some(servos) => {
             let within = |e: Error| format!("{}: {e}", servos.port);
             let bus = open_bus(arm, servos).map_err(within)?;

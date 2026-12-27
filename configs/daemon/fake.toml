@@ -9,7 +9,7 @@ idle_timeout_s = 30.0     # a session whose client is silent this long is ended
 [arm]
 driver = "fake"
 # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
-home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]
+rest  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]
 lower = [-1.92, -3.32, -0.174, -1.66, -2.79, -0.174]
 upper = [1.92, 0.174, 3.14, 1.66, 2.79, 1.75]
 urdf  = "../../assets/urdf/SO101/so101_new_calib.urdf"

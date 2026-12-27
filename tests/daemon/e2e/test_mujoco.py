@@ -108,7 +108,7 @@ def test_a_limp_arm_falls_and_holds_where_it_is_caught(robot):
 
 def test_the_projects_policies_run_on_it_from_the_rest_pose(robot):
   """With the example config as it is: folded, outside the box, by the corridor."""
-  rig = robot(ARM["home"])
+  rig = robot(ARM["rest"])
   rig.drive(ROOT / "examples/go_to_pose.py", *map(str, READY), "--duration", "5", "--no-log", "--camera", "front").ends()
   np.testing.assert_allclose(rig.watch.now.q, READY, atol=SAG)
 
