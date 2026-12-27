@@ -495,7 +495,7 @@ class ArmMode(str, Enum):
   NORMAL tracks the policy; BRAKING/BRAKED are a deliberate coast-to-rest (the
   Jetson `state` reads `paused`); ESTOP is a latched freeze that needs an
   explicit release (`state` reads `stopped`); LIMP is without torque, to be
-  moved by hand (`state` reads `paused`); RETURNING goes to its home or ready
+  moved by hand (`state` reads `paused`); RETURNING goes to its home or rest
   pose by itself (`state` reads `active`).
   """
 

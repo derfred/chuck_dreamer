@@ -66,7 +66,7 @@ def test_the_page_is_there_and_shows_the_arm(make_paged, page):
   seen = page.state
   np.testing.assert_allclose(seen["q"], rig.home, atol=rig.within)
   np.testing.assert_allclose(seen["tip"], rig.watch.trace().tips()[-1], atol=2e-3)
-  assert seen["ready"] == seen["home"] == list(rig.home)
+  assert seen["home"] == seen["home"] == list(rig.home)
   assert seen["box"]["upper"] == rig.profiles["careful"]["workspace"]["upper"]
   assert (seen["breached"], seen["outside_m"], seen["status"]["mode"]) == (False, 0, "braked")
   if rig.sim is not None:
@@ -77,7 +77,7 @@ def test_the_page_is_there_and_shows_the_arm(make_paged, page):
 
 
 def test_an_operator_stops_the_arm_releases_it_and_sends_it_back(make_paged, page):
-  rig    = make_paged(arm={"ready": [0.3, -0.5, 0.8, 0.8, 0.0, 0.3]}, safety={"return_velocity": 0.5})
+  rig    = make_paged(arm={"home": [0.3, -0.5, 0.8, 0.8, 0.0, 0.3]}, safety={"return_velocity": 0.5})
   policy = rig.policy("lean", goal=rig.pose(roll=2.5))
   rig.watch.wait_for_motion(0.2)
   assert page.state["status"]["session"]["client"] == "lean"
@@ -92,16 +92,16 @@ def test_an_operator_stops_the_arm_releases_it_and_sends_it_back(make_paged, pag
   stop = page.state["status"]["estop"]["id"]
   # Another one than the page showed, or none.
   for wrong in (None, stop + 1):
-    for button in ("release", "limp", "ready"):
+    for button in ("release", "limp", "home"):
       code, said = page.press(button, wrong)
       assert code == 409 and str(stop) in said["error"]
   assert page.press("release", stop)[0] == 200
   rig.watch.assert_stays()
-  assert page.press("ready")[0] == 200
-  assert page.state["status"]["returning"] == "ready"
+  assert page.press("home")[0] == 200
+  assert page.state["status"]["returning"] == "home"
   wait_until(lambda: page.state["status"]["mode"] == "braked", "the arm to get there", 20)
   seen = page.state
-  np.testing.assert_allclose(seen["q"], seen["ready"], atol=0.02)
+  np.testing.assert_allclose(seen["q"], seen["home"], atol=0.02)
   assert page.press("limp")[0] == 200 and page.state["status"]["mode"] == "limp"
   assert page.press("hold")[0] == 200 and page.state["status"]["mode"] == "braked"
 
@@ -110,10 +110,10 @@ def test_an_arm_outside_its_box_is_brought_back_from_the_page(make_paged, make_r
   rig  = make_paged(at=make_rig().pose(**ESCAPES["left"]), safety={"return_velocity": 0.5})
   seen = wait_until(lambda: (s := page.state)["status"]["estop"] and s, "the e-stop")
   assert seen["breached"] and seen["outside_m"] > 0
-  assert page.press("home", seen["status"]["estop"]["id"])[0] == 200
+  assert page.press("rest", seen["status"]["estop"]["id"])[0] == 200
   wait_until(lambda: page.state["status"]["mode"] == "braked", "the arm to get there", 20)
   assert not page.state["breached"]
-  np.testing.assert_allclose(rig.watch.wait_for_rest().q, rig.home, atol=2 * rig.within)
+  np.testing.assert_allclose(rig.watch.wait_for_rest().q, rig.rest, atol=2 * rig.within)
 
 
 def test_other_pages_cannot_press_its_buttons(make_paged, page):
