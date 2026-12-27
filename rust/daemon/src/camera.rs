@@ -243,13 +243,14 @@ fn run(camera: &Weak<Camera>, first: SyncSender<Opened>) {
         };
         let ended = match cfg.driver {
             CameraDriver::V4l2 => v4l2::capture(&cfg, first_time, &mut put),
-            CameraDriver::Socket => socket::capture(&cfg, &mut put),
+            // By now a simulated one is a socket (`Config::simulated_in`).
+            CameraDriver::Socket | CameraDriver::Mujoco => socket::capture(&cfg, &mut put),
         };
         let Err(e) = ended else { return };
         let Some(camera) = camera.upgrade() else {
             return;
         };
-        let why = format!("{}: {e}", cfg.device.display());
+        let why = format!("{}: {e}", cfg.device().display());
         if let Some(first) = &first {
             // The daemon does not start without it.
             let _ = first.send(Err(why));
@@ -390,7 +391,7 @@ mod socket {
     }
 
     pub fn capture(cfg: &Camera, put: &mut dyn FnMut(Raw) -> ControlFlow<()>) -> io::Result<()> {
-        let stream = UnixStream::connect(&cfg.device)?;
+        let stream = UnixStream::connect(cfg.device())?;
         stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
         let mut input = BufReader::new(stream);
         loop {
@@ -480,7 +481,7 @@ mod v4l2 {
     }
 
     fn open(cfg: &Camera, announce: bool) -> io::Result<(Device, Format)> {
-        let dev = Device::with_path(&cfg.device)?;
+        let dev = Device::with_path(cfg.device())?;
         let mut offered = Vec::new();
         for f in dev.enum_formats()? {
             offered.push(f.fourcc.repr);
@@ -507,7 +508,7 @@ mod v4l2 {
                 got.width,
                 got.height,
                 got.fourcc,
-                cfg.device.display(),
+                cfg.device().display(),
             )));
         }
         // In thousandths, for rates such as 29.97. Not every camera has a
@@ -523,7 +524,7 @@ mod v4l2 {
         if announce {
             eprintln!(
                 "chuckd: {}: {width}x{height} {}, {rate} frames per second (asked for {})",
-                cfg.device.display(),
+                cfg.device().display(),
                 got.fourcc,
                 cfg.fps
             );

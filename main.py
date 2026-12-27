@@ -7,24 +7,17 @@ per-module CLI commands (defined alongside the code they drive in
 ``chuck_dreamer/*/cli.py``) onto the root ``cli`` group.
 """
 
-import os
-import platform
-
-if (
-  platform.system() == "Linux"
-  and "MUJOCO_GL" not in os.environ
-  and not os.environ.get("DISPLAY")
-):
-  os.environ["MUJOCO_GL"] = "egl"
-
 import logging
+
+from chuck_dreamer.common.headless import draw_without_a_display
+
+draw_without_a_display()   # before anything imports MuJoCo
 
 from chuck_dreamer.cli import cli
 from chuck_dreamer.sim.cli import generate_scenes_cmd, show_scene_cmd
 from chuck_dreamer.lerobot.cli import import_lerobot_cmd
 from chuck_dreamer.training.cli import train_cmd
 from chuck_dreamer.eval.cli import eval_cmd
-from chuck_dreamer.daemon.cli import drive_cmd
 from chuck_dreamer.sim_robot.cli import simulate_cmd
 from chuck_dreamer.config_cli import config_cmd
 
@@ -37,7 +30,6 @@ for _cmd in (
   import_lerobot_cmd,
   train_cmd,
   eval_cmd,
-  drive_cmd,
   simulate_cmd,
   config_cmd,
 ):

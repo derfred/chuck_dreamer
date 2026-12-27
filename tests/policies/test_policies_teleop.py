@@ -13,10 +13,7 @@ import types
 
 import numpy as np
 import pytest
-from omegaconf import OmegaConf
 
-from chuck_dreamer.config import load_config
-from chuck_dreamer.daemon.drive import build_leader, from_config
 from chuck_dreamer.policies.modalities import RuntimeObservation
 from chuck_dreamer.policies.sources import ManualPolicy
 from chuck_dreamer.policies.teleop import (
@@ -160,13 +157,6 @@ def test_scripted_leader_single_waypoint_is_a_constant_pose():
   np.testing.assert_allclose(r.pose_at(99.0), [0.1] * 6)
 
 
-def test_scripted_leader_accepts_omegaconf_params():
-  """Waypoints arrive from YAML as a ListConfig, not a sequence numpy takes."""
-  cfg = OmegaConf.create({"waypoints": _WPS, "durations": [1.0, 3.0]})
-  r   = ScriptedLeaderReader(cfg.waypoints, durations=cfg.durations)
-  np.testing.assert_allclose(r.pose_at(1.0), _WPS[1])
-
-
 def test_scripted_leader_is_none_before_start_then_tracks_the_clock():
   r = ScriptedLeaderReader(_WPS, durations=10.0)
   assert r.latest() is None            # no motion until the clock is anchored
@@ -194,18 +184,6 @@ def test_scripted_leader_rejects_bad_scripts():
     ScriptedLeaderReader(_WPS, durations=[1.0])          # wrong per-leg count
   with pytest.raises(ValueError):
     ScriptedLeaderReader(_WPS, durations=0.0)            # non-positive duration
-
-
-def test_scripted_leader_from_config_requires_waypoints():
-  with pytest.raises(ValueError, match="waypoints"):
-    ScriptedLeaderReader.from_config(None)
-
-
-def test_scripted_leader_from_config_ignores_stale_params(caplog):
-  """A target swap can leak the fake leader's `pose` in; it is dropped loudly."""
-  r = ScriptedLeaderReader.from_config(None, waypoints=_WPS, durations=1.0, pose=None)
-  assert r.total_duration_s == pytest.approx(2.0)
-  assert "pose" in caplog.text
 
 
 # -- ManualPolicy ------------------------------------------------------------
@@ -308,9 +286,9 @@ def stub_lerobot(monkeypatch):
 
 
 def test_lerobot_reader_reads_on_demand_and_maps(stub_lerobot):
-  r = LerobotLeaderReader(port="/dev/null", jaw_lower=-0.174, jaw_upper=1.75)
+  r = LerobotLeaderReader(port="/dev/null")
   assert r.latest() is None                   # nothing before connect
-  r.start()
+  r.start((-0.174, 1.75))
   try:
     state = r.latest()                        # reads the bus on this thread
     assert state is not None
@@ -325,8 +303,8 @@ def test_lerobot_reader_reads_on_demand_and_maps(stub_lerobot):
 
 def test_lerobot_reader_reads_every_call(stub_lerobot):
   """No caching between calls: each latest() is a fresh bus transaction."""
-  r = LerobotLeaderReader(port="/dev/null", jaw_lower=0.0, jaw_upper=1.0)
-  r.start()
+  r = LerobotLeaderReader(port="/dev/null")
+  r.start((0.0, 1.0))
   try:
     before = stub_lerobot[0].calls
     r.latest()
@@ -338,8 +316,8 @@ def test_lerobot_reader_reads_every_call(stub_lerobot):
 
 def test_lerobot_reader_holds_last_value_over_a_failed_read(stub_lerobot):
   """A serial error must not raise: this runs on the policy thread."""
-  r = LerobotLeaderReader(port="/dev/null", jaw_lower=0.0, jaw_upper=1.0)
-  r.start()
+  r = LerobotLeaderReader(port="/dev/null")
+  r.start((0.0, 1.0))
   try:
     good = r.latest()
     assert good.ok
@@ -358,40 +336,10 @@ def test_lerobot_reader_holds_last_value_over_a_failed_read(stub_lerobot):
 
 def test_lerobot_reader_returns_none_if_it_never_succeeded(stub_lerobot):
   """A leader that fails from the first read has no value to hold."""
-  r = LerobotLeaderReader(port="/dev/null", jaw_lower=0.0, jaw_upper=1.0)
-  r.start()
+  r = LerobotLeaderReader(port="/dev/null")
+  r.start((0.0, 1.0))
   stub_lerobot[0]._raise = True
   try:
     assert r.latest() is None
   finally:
     r.stop()
-
-
-# -- the leader from the config ----------------------------------------------
-
-
-def _leader(target: str, **params):
-  return load_config(overrides=["policies.leader.enabled=true", f"policies.leader.target=chuck_dreamer.policies.teleop:{target}",
-                                *(f"policies.leader.params.{k}={v}" for k, v in params.items())])
-
-
-def test_there_is_no_leader_unless_enabled():
-  assert from_config(load_config()).leader is None
-
-
-def test_an_enabled_leader_does_not_depend_on_the_policy():
-  # The leader is a sensor, not tied to ManualPolicy: the default policy is a sine.
-  leader = from_config(_leader("FakeLeaderReader")).leader
-  assert leader is not None and isinstance(leader(-0.1, 1.5), FakeLeaderReader)
-
-
-def test_the_real_leader_gets_the_limits_of_the_jaw_and_ignores_params_of_another():
-  reader = build_leader(_leader("LerobotLeaderReader", pose="null", port="/dev/ttyFAKE"), -0.1, 1.5)
-  assert isinstance(reader, LerobotLeaderReader)
-  assert (reader._port, reader._jaw_lower, reader._jaw_upper) == ("/dev/ttyFAKE", -0.1, 1.5)
-
-
-def test_the_real_leader_needs_a_port():
-  # At build time, not at start() on the bench.
-  with pytest.raises(ValueError, match="port"):
-    build_leader(_leader("LerobotLeaderReader"), -0.1, 1.5)

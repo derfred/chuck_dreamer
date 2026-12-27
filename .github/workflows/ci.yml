@@ -47,7 +47,7 @@ jobs:
           cargo test --locked
 
       - name: Lint (flake8)
-        run: uv run flake8 src/ tests/
+        run: uv run flake8 src/ tests/ examples/
 
       - name: Type check (mypy)
         run: uv run mypy src/

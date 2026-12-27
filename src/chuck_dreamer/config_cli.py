@@ -1,7 +1,7 @@
 """`config` CLI: inspect the composed config and rebuild a past one.
 
-    python main.py -p bench config show policies.policy
-    python main.py -p bench config show --explain policies.policy
+    python main.py -p bench config show training
+    python main.py -p bench config show --explain training
     python main.py config groups
     python main.py config rebuild runtime_logs/rrd/episode-20261215-101500.rrd
 """

@@ -54,8 +54,11 @@ class SimCamera:
 
   def send_encoded(self, fourcc: str, width: int, height: int, data: bytes, t: float | None = None) -> None:
     """Send a frame as cameras have it: ``MJPG``, ``YUYV``, ``RGB3`` or ``BGR3``."""
-    body = msgpack.packb({
-      "fourcc": fourcc, "width": width, "height": height, "t": time.monotonic() if t is None else t, "data": data})
+    # The daemon's clock. On macOS time.monotonic is another one, which stands still
+    # while the computer sleeps.
+    now   = time.monotonic()
+    taken = time.clock_gettime(time.CLOCK_MONOTONIC) - (0.0 if t is None else now - t)
+    body  = msgpack.packb({"fourcc": fourcc, "width": width, "height": height, "t": taken, "data": data})
     with self._lock:
       viewers = list(self._viewers)
     for viewer in viewers:

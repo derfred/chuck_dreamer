@@ -1,5 +1,7 @@
 """Runs a :class:`~chuck_dreamer.policy.Policy` on the arm of a daemon.
 
+:func:`run` is all that a script needs; examples are in ``examples/``.
+
 A policy names what it needs with modalities of the training vocabulary
 (``image``, ``joints``, ``ee``, ...). Those the daemon has are translated, those
 that perception modules make are computed here, before every action. What takes
@@ -10,27 +12,28 @@ of a lost camera, the policy is not asked, and the arm stays where it was sent.
 
 from __future__ import annotations
 
+import argparse
 import logging
+import os
+import re
 import shlex
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
-from omegaconf import DictConfig, OmegaConf
 
+from ..daemon.client import ActResult, Arm, Daemon, Observation
+from ..daemon.protocol import SOCKET, DaemonError
 from ..policy import Action, ActionSpaceError, Policy
-from ..policies.modalities import (
+from .modalities import (
   EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, ModalityError, RuntimeObservation, T, check_required, compose_modalities,
 )
-from ..policies.perception import PerceptionModule, PerceptionPipeline
-from ..policies.registry import (
-  POLICY_SHORTHANDS, accepted_params, component_name, construct, import_symbol, params_dict, registry_spec,
-)
-from ..policies.teleop import LeaderReader, LeaderState
-from .client import ActResult, Arm, Daemon, Observation
+from .perception import PerceptionModule, PerceptionPipeline
+from .teleop import LeaderReader, LeaderState
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +80,7 @@ def translation(offered: Iterable[str], needed: Iterable[str], camera: str | Non
       raise ModalityError(f"the daemon has no {chosen}; its cameras: {', '.join(cameras) or 'none'}")
   elif IMAGE in needed:
     if len(cameras) != 1:
-      raise ModalityError(f"an image is needed; set daemon.camera to one of: {', '.join(cameras) or 'none there'}")
+      raise ModalityError(f"an image is needed; choose one with `camera` or --camera: {', '.join(cameras) or 'none there'}")
     chosen = cameras[0]
   names = {ours for ours, theirs in SOURCES.items() if offered.issuperset(theirs)}
   want  = {theirs for ours in names for theirs in SOURCES[ours]} | (needed & offered)
@@ -96,40 +99,37 @@ class Drive:
 
   policy:        Policy
   rate_hz:       float                    = 10.0
-  perception:    list[PerceptionModule]   = field(default_factory=list)
-  required:      frozenset[str]           = frozenset()
+  perception:    Sequence[PerceptionModule] = ()
   name:          str                      = "policy"       # for operators to see
   profile:       str | None               = None
   camera:        str | None               = None
   duration_s:    float | None             = None           # None: the policy's own, or for ever
   recording:     bool | Mapping[str, Any] = False
-  #: Makes a leader that is read here rather than by the daemon, given the jaw's
-  #: lower and upper limit.
-  leader:        Callable[[float, float], LeaderReader] | None = None
+  #: One that is read here rather than by the daemon.
+  leader:        LeaderReader | None      = None
 
   def run(self, daemon: Daemon) -> None:
     """Until the policy is done or the time is up. Raises when the daemon ends it."""
-    required  = self.required | set(getattr(self.policy, "requires", ()))
+    required  = frozenset(getattr(self.policy, "requires", ()))
     needed    = required | {c for m in self.perception for c in m.consumes}
     made      = {e for m in self.perception for e in m.emits}
     if self.leader is not None:
       made.add(LEADER_QPOS)
     translate = translation(daemon.info["modalities"], needed - made, self.camera)
     if self.leader is None and LEADER_QPOS in needed - translate.names:
-      raise ModalityError("a leader is needed: the daemon has none, and policies.leader.enabled is not set")
+      raise ModalityError("a leader is needed: the daemon has none, and the script gives none")
     check_required(required, compose_modalities(
       {*translate.names, *translate.wanted}, self.perception, leader_present=self.leader is not None))
     if self.leader is None:
       self._session(daemon, translate, None)
       return
     limits = daemon.info["arm"]
-    leader = self.leader(limits["lower"][-1], limits["upper"][-1])
     translate.needed.update({LEADER_QPOS} & needed)
     try:
-      leader.start()
-      self._session(daemon, translate, leader)
+      self.leader.start((limits["lower"][-1], limits["upper"][-1]))
+      self._session(daemon, translate, self.leader)
     finally:
-      leader.stop()
+      self.leader.stop()
 
   def _session(self, daemon: Daemon, translate: Translation, leader: LeaderReader | None) -> None:
 
@@ -141,7 +141,7 @@ class Drive:
       self._steps(arm, translate, leader)
 
   def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None) -> None:
-    pipeline = PerceptionPipeline(self.perception)
+    pipeline = PerceptionPipeline(list(self.perception))
     pipeline.reset()
     self.policy.reset(arm.home_q)
     # Only known once the policy has been reset.
@@ -200,77 +200,92 @@ def send(arm: Arm, obs: Observation, action: Action, jaw: float) -> ActResult:
   return arm.act(obs, pos=action.pos, quat=action.quat, jaw=jaw)
 
 
-# -- from the config ---------------------------------------------------------------
+# -- scripts -----------------------------------------------------------------------
 
-def from_config(cfg: DictConfig) -> Drive:
-  """The policy and perception under ``cfg.policies``, to run as ``cfg.daemon`` says."""
-  from ..config_compose import component_list
-
-  rt     = cfg.policies
-  spec   = registry_spec(rt.policy)
-  params = accepted_params(import_symbol(spec["target"]), spec["params"], spec["target"])
-  name   = component_name(spec["target"], POLICY_SHORTHANDS)
-  recording = {"prefix": rt.logging.get("prefix") or name, "metadata": recording_metadata(cfg)}
-  return Drive(
-    policy=cast(Policy, construct({"target": spec["target"], "params": params})),
-    rate_hz=float(rt.policy_rate_hz),
-    perception=[_perception_module(cfg, entry) for entry in component_list(rt.get("perception"), "policies.perception")],
-    required=frozenset(str(m) for m in rt.get("required_modalities") or ()),
-    name=name,
-    profile=cfg.daemon.safety_profile,
-    camera=cfg.daemon.camera,
-    duration_s=None if rt.duration_s is None else float(rt.duration_s),
-    leader=(lambda lower, upper: build_leader(cfg, lower, upper)) if rt.leader.enabled else None,
-    recording=recording if rt.logging.enabled else False,
-  )
+def arguments(description: str | None = None) -> argparse.ArgumentParser:
+  """The options of every policy script. Add your own, and give :func:`run` the result as ``args``."""
+  ap = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap.add_argument("--socket", default=os.environ.get("CHUCKD_SOCKET", SOCKET),
+                  help=f"of the daemon, or tcp://host:port; by default $CHUCKD_SOCKET, or {SOCKET}")
+  ap.add_argument("--token-file", type=Path, help="for a daemon on another computer; or put the token in $CHUCKD_TOKEN")
+  ap.add_argument("--images", choices=("raw", "jpeg"), help="how they are sent; by default jpeg over the network, else raw")
+  ap.add_argument("--safety", metavar="PROFILE", help="a safety profile of the daemon")
+  ap.add_argument("--camera", help="the daemon's camera that is the modality `image`")
+  ap.add_argument("--rate", type=float, metavar="HZ", help="actions a second")
+  ap.add_argument("--duration", type=float, metavar="S", help="seconds until it ends")
+  ap.add_argument("--no-log", action="store_true", help="do not have the daemon record the session")
+  return ap
 
 
-def _perception_module(cfg: DictConfig, entry: Mapping[str, Any]) -> PerceptionModule:
-  target, params = str(entry["target"]), params_dict(entry.get("params"))
-  factory        = import_symbol(target)
-  build          = getattr(factory, "from_config", None)
-  if callable(build):
-    return cast(PerceptionModule, build(cfg, **params))
-  return cast(PerceptionModule, construct({"target": target, "params": params}))
+def run(
+  policy: Policy,
+  *,
+  name: str | None = None,
+  rate_hz: float = 10.0,
+  duration_s: float | None = None,
+  safety: str | None = None,
+  camera: str | None = None,
+  perception: Sequence[PerceptionModule] = (),
+  leader: LeaderReader | None = None,
+  record: bool = True,
+  args: argparse.Namespace | None = None,
+) -> None:
+  """Run ``policy`` on the daemon's arm, until it is done or Ctrl-C.
 
+  For scripts: it reads the command line (:func:`arguments`), whose options win
+  over what is given here, and ends the process with a message if something is
+  wrong. Elsewhere use :class:`Drive`.
 
-def build_leader(cfg: DictConfig, jaw_lower: float, jaw_upper: float) -> LeaderReader:
-  """The reader under ``policies.leader``, whether enabled or not."""
-  leader_cfg           = cfg.policies.leader
-  target               = str(leader_cfg.target)
-  params               = params_dict(leader_cfg.get("params"))
-  spec: dict[str, Any] = {"target": target, "params": params}
-
-  # One construction contract (LeaderReader docstring): the resolved jaw
-  # bounds are injected on *every* path, so a config-aware reader can never
-  # silently miss the limits of its jaw. from_config is preferred (it also
-  # absorbs params leaked from a previous target after a config merge);
-  # readers without one get a direct construct with the same injection.
-  factory     = import_symbol(target)
-  from_config = getattr(factory, "from_config", None)
-  if callable(from_config):
-    return cast(LeaderReader, from_config(cfg, jaw_lower=jaw_lower, jaw_upper=jaw_upper, **params))
-  return cast(LeaderReader, construct(spec, jaw_lower=jaw_lower, jaw_upper=jaw_upper))
-
-
-def recording_metadata(cfg: DictConfig) -> dict[str, str]:
-  """How the run was set up, as ``{key: text}``; the daemon writes it into the recording.
-
-  ``config`` is the fully merged config (defaults, groups, ``-c``, ``-o``).
-  The command line and seed are kept because they are invisible afterwards.
+  ``name`` is what operators see, and how its recordings start; by default that
+  of the class. ``duration_s``: by default the policy's own, or for ever.
+  ``safety`` is one of the daemon's profiles, by default the daemon's default.
+  ``camera`` is only needed to choose one of several. ``perception`` runs in
+  this order before every action. ``leader`` is for one on this computer.
   """
-  meta = {"config": _to_yaml(cfg), "command": shlex.join(sys.argv)}
-  if cfg.get("composition") is not None:
-    meta["composition"] = OmegaConf.to_yaml(cfg.composition)
-  if cfg.get("seed") is not None:
-    meta["seed"] = str(cfg.seed)
-  return meta
-
-
-def _to_yaml(node) -> str:
-  """``node`` as YAML, resolved where it can be."""
+  args = arguments().parse_args() if args is None else args
+  logging.basicConfig(level=logging.INFO)
+  either = lambda option, given: given if option is None else option      # noqa: E731
+  name   = name or snake_case(type(policy).__name__)
+  drive  = Drive(
+    policy, rate_hz=either(args.rate, rate_hz), perception=perception, name=name,
+    profile=either(args.safety, safety), camera=either(args.camera, camera),
+    duration_s=either(args.duration, duration_s), leader=leader,
+    recording={"prefix": name, "metadata": recording_metadata()} if record and not args.no_log else False)
   try:
-    return OmegaConf.to_yaml(node, resolve=True)
-  except Exception:                                      # noqa: BLE001
-    # An interpolation that does not resolve yet must not cost the recording.
-    return OmegaConf.to_yaml(node)
+    token = args.token_file.expanduser().read_text().strip() if args.token_file else None
+  except OSError as e:
+    sys.exit(f"no token: {e}")
+  try:
+    daemon = Daemon(args.socket, token=token, images=args.images)
+  except (DaemonError, ValueError) as e:
+    sys.exit(str(e))
+  except OSError as e:
+    sys.exit(f"no daemon on {args.socket}: {e}")
+  try:
+    with daemon:
+      drive.run(daemon)
+  except KeyboardInterrupt:
+    logger.info("stopped; the arm holds")
+  except DaemonError as e:
+    sys.exit(f"{e} (or give --no-log)" if e.code == "recording_unavailable" else str(e))
+  except ModalityError as e:
+    sys.exit(str(e))
+  except ConnectionError as e:
+    sys.exit(f"lost the daemon: {e}")
+
+
+def snake_case(name: str) -> str:
+  """``PickCube`` -> ``pick_cube``."""
+  return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
+def recording_metadata() -> dict[str, str]:
+  """What is run, as ``{key: text}``; the daemon writes it into the recording."""
+  meta   = {"command": shlex.join(sys.argv)}
+  script = getattr(sys.modules.get("__main__"), "__file__", None)
+  if script is not None:
+    try:
+      meta["script"] = Path(script).read_text()
+    except (OSError, UnicodeDecodeError):
+      pass                           # not a reason not to run
+  return meta
