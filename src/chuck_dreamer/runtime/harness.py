@@ -30,6 +30,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -39,6 +40,7 @@ from ..policy import Policy
 from .backend import RobotBackend, ViewableBackend
 from .control_channel import ControlChannel
 from .control_loop import ControlLoop, build_control_config
+from .control_state import ControlState
 from .status_server import StatusServer, build_status_server
 from .modalities import (
   RuntimeObservation,
@@ -65,6 +67,13 @@ _FAKE_BACKEND_TARGET = "chuck_dreamer.runtime.backend:FakeBackend"
 
 
 class PolicyLoop(PacedLoop):
+  """Observes, asks the policy for an action and publishes it, at a fixed rate.
+
+  A step that raises is reported through ``on_error`` (the runtime e-stops the
+  arm) and the thread carries on, so that after a release the policy either
+  drives the arm again or, if it still fails, stops it again.
+  """
+
   def __init__(
     self,
     policy: Policy,
@@ -77,6 +86,7 @@ class PolicyLoop(PacedLoop):
     perception: PerceptionPipeline | None = None,
     sink: RecordingSink | None = None,
     telemetry: TelemetryQueue | None = None,
+    on_error: Callable[[str], object] | None = None,
   ) -> None:
     super().__init__("runtime-policy", rate_hz)
     self._policy     = policy
@@ -87,8 +97,10 @@ class PolicyLoop(PacedLoop):
     self._perception = perception or PerceptionPipeline([])
     self._sink       = sink
     self._telemetry  = telemetry
-    # Only for the overrun event, which fires outside the loop body.
+    self._on_error   = on_error
     self._step       = 0
+    self._last_time  = 0.0
+    self._failing    = False   # the previous step raised, so it is logged already
 
   def _on_start(self) -> None:
     self._policy.reset(self._backend.home_qpos)
@@ -100,49 +112,63 @@ class PolicyLoop(PacedLoop):
         "policy_overrun", tick=self._step, detail=f"late_by={late_by_s:.4f}s")
 
   def _run(self) -> None:
-    t0        = time.monotonic()
-    last_time = t0
-    step      = 0
+    t0              = time.monotonic()
+    self._step      = 0
+    self._last_time = t0
 
     for _ in self.paced():
-      t_mono  = time.monotonic()
-      t       = t_mono - t0
       control = self._channel.state()
-
       if control is None:
         continue
-      metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=step)
+      try:
+        self._policy_step(control, t0)
+        self._failing = False
+      except Exception as exc:                              # noqa: BLE001
+        self._report(exc)
+      self._step += 1
 
-      with metrics.timed("policy_s"):
-        leader = self._leader.latest() if self._leader is not None else None
+  def _report(self, exc: Exception) -> None:
+    if not self._failing:
+      logger.error("policy step %d failed", self._step, exc_info=exc)
+    self._failing = True
+    if self._telemetry is not None:
+      self._telemetry.emit_event("policy_error", tick=self._step, detail=repr(exc))
+    if self._on_error is not None:
+      self._on_error(f"policy step failed: {exc!r}")
 
-        data: dict[str, Any] = {"t": t, "q_meas": control.q}
-        if leader is not None:
-          data["leader_qpos"] = leader.q
-        with metrics.timed("sensor_s"):
-          for s in self._sensors:
-            snap = s.latest()
-            if snap:
-              data.update(snap)
-        with metrics.timed("perception_s"):
-          data = self._perception.run(data, t=t)
+  def _policy_step(self, control: ControlState, t0: float) -> None:
+    t_mono  = time.monotonic()
+    t       = t_mono - t0
+    metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._step)
 
-        obs = RuntimeObservation.build(t=t, control=control, leader=leader, modalities=data)
+    with metrics.timed("policy_s"):
+      leader = self._leader.latest() if self._leader is not None else None
 
-        with metrics.timed("act_s"):
-          action = self._policy.act(obs)
-        self._channel.publish(action)
+      data: dict[str, Any] = {"t": t, "q_meas": control.q}
+      if leader is not None:
+        data["leader_qpos"] = leader.q
+      with metrics.timed("sensor_s"):
+        for s in self._sensors:
+          snap = s.latest()
+          if snap:
+            data.update(snap)
+      with metrics.timed("perception_s"):
+        data = self._perception.run(data, t=t)
 
-      if self._sink is not None:
-        self._sink.log_observation(obs, step=step, t=t_mono)
+      obs = RuntimeObservation.build(t=t, control=control, leader=leader, modalities=data)
 
-      if self._telemetry is not None:
-        now = time.monotonic()
-        metrics.update_policy(action=action, dt=now - last_time)
-        last_time = now
-        self._telemetry.emit(metrics)
-      step       = step + 1
-      self._step = step
+      with metrics.timed("act_s"):
+        action = self._policy.act(obs)
+      self._channel.publish(action)
+
+    if self._sink is not None:
+      self._sink.log_observation(obs, step=self._step, t=t_mono)
+
+    if self._telemetry is not None:
+      now = time.monotonic()
+      metrics.update_policy(action=action, dt=now - self._last_time)
+      self._last_time = now
+      self._telemetry.emit(metrics)
 
 
 class Runtime:
@@ -195,6 +221,8 @@ class Runtime:
       rate_hz=float(rt_cfg.policy_rate_hz), leader=self.leader,
       sensors=self.sensors, perception=self.perception, sink=self.sink,
       telemetry=self.telemetry,
+      # timeout=0: latch it, but do not hold up the policy thread.
+      on_error=lambda reason: self.control_loop.request_estop(timeout=0.0, reason=reason),
     )
 
     self._duration_s     = None if rt_cfg.duration_s is None else float(rt_cfg.duration_s)

@@ -82,3 +82,28 @@ def test_relay_live_state_drives_live_running_hook(monkeypatch):
   relay._on_live_state("t", LiveState(state="running", path="pi"))
   relay._on_live_state("t", LiveState(state="off"))
   assert seen == [False, True, False]
+
+
+# --- publish order -----------------------------------------------------------
+
+
+def test_a_slow_publish_cannot_overwrite_a_newer_gate():
+  # Regression: the send used to happen after the lock was released, so a
+  # thread held up there could send its stale gate last, and it is retained.
+  import threading
+
+  pubs = []
+  racer = []
+
+  def publish(topic, payload, qos, retain):
+    if not racer:
+      t = threading.Thread(target=lambda: bw.set_live_running(False), daemon=True)
+      racer.append(t)
+      t.start()
+      t.join(timeout=0.1)  # let it overtake, if it can
+    pubs.append((topic, payload, qos, retain))
+
+  bw = BandwidthCoordinator(publish=publish)
+  bw.set_live_running(True)
+  racer[0].join(timeout=1.0)
+  assert [g.uploads_allowed for g in _gates(pubs)] == [False, True]

@@ -44,7 +44,7 @@ def test_brake_then_braked_then_release():
   m = ControlModeMachine()
   assert m.request_brake() is ControlMode.BRAKING
   assert m.braked() is ControlMode.BRAKED
-  assert m.release() is ControlMode.NORMAL
+  assert m.release(m.snapshot()[2]) is ControlMode.NORMAL
 
 
 def test_brake_is_idempotent_while_stopping():
@@ -60,7 +60,7 @@ def test_release_is_refused_mid_coast_down():
   m = ControlModeMachine()
   m.request_brake()
   with pytest.raises(InvalidTransition, match="while braking"):
-    m.release()
+    m.release(m.snapshot()[2])
   assert m.mode is ControlMode.BRAKING              # and the mode is unchanged
 
 
@@ -98,11 +98,11 @@ def test_estop_outranks_a_graceful_stop():
 def test_estop_release_returns_to_normal():
   m = ControlModeMachine()
   m.latch_estop("test")
-  assert m.release() is ControlMode.NORMAL
+  assert m.release(m.snapshot()[2]) is ControlMode.NORMAL
 
 
 def test_release_when_already_normal_is_a_no_op():
-  assert ControlModeMachine().release() is ControlMode.NORMAL
+  assert ControlModeMachine().release(0) is ControlMode.NORMAL
 
 
 def test_illegal_direct_transition_raises():
@@ -117,7 +117,7 @@ def test_illegal_direct_transition_raises():
 def test_the_latch_records_the_reason_and_payload():
   m = ControlModeMachine()
   assert m.latch_estop("operator pressed stop", payload={"button": 3})
-  mode, latch = m.snapshot()
+  mode, latch, _ = m.snapshot()
   assert mode is ControlMode.ESTOP
   assert latch == EstopLatch("operator pressed stop", {"button": 3})
 
@@ -133,8 +133,8 @@ def test_a_second_latch_is_refused_and_keeps_the_first():
 def test_the_latch_dies_on_the_edge_out_of_estop():
   m = ControlModeMachine()
   m.latch_estop("test", payload=1)
-  m.release()
-  assert m.snapshot() == (ControlMode.NORMAL, None)
+  m.release(m.snapshot()[2])
+  assert m.snapshot()[:2] == (ControlMode.NORMAL, None)
 
 
 def test_update_latch_refreshes_the_payload():
@@ -148,7 +148,61 @@ def test_update_latch_refreshes_the_payload():
 def test_update_latch_is_a_no_op_when_not_latched():
   m = ControlModeMachine()
   m.update_latch(lambda old: 1)                     # must not create a latch
-  assert m.snapshot() == (ControlMode.NORMAL, None)
+  assert m.snapshot()[:2] == (ControlMode.NORMAL, None)
+
+
+# -- racing an e-stop --------------------------------------------------------
+
+
+def test_a_release_cannot_clear_an_estop_its_caller_had_not_seen():
+  m = ControlModeMachine()
+  m.request_brake()
+  m.braked()
+  seen = m.snapshot()[2]
+  m.latch_estop("landed after the caller looked")
+  with pytest.raises(InvalidTransition, match="stale stop"):
+    m.release(seen)
+  assert m.mode is ControlMode.ESTOP
+  assert m.release(m.snapshot()[2]) is ControlMode.NORMAL
+
+
+def test_a_release_cannot_clear_a_later_estop_after_an_earlier_one():
+  """Same mode as the caller saw, different stop."""
+  m = ControlModeMachine()
+  m.latch_estop("first")
+  seen = m.snapshot()[2]
+  m.release(m.snapshot()[2])
+  m.latch_estop("second")
+  with pytest.raises(InvalidTransition, match="stale stop"):
+    m.release(seen)
+  assert m.snapshot()[1] == EstopLatch("second")
+
+
+@pytest.mark.parametrize("start, call", [
+  (ControlMode.NORMAL,  lambda m: m.request_brake()),
+  (ControlMode.BRAKING, lambda m: m.braked()),
+  (ControlMode.BRAKED,  lambda m: m.release(m.snapshot()[2])),
+])
+def test_an_estop_cannot_land_between_the_check_and_the_move(start, call):
+  """Regression: the lock used to be dropped there, so ``braked()`` could raise
+  in the control thread."""
+  m       = ControlModeMachine(start)
+  move    = m._to
+  estop   = threading.Thread(target=lambda: m.latch_estop("test"), daemon=True)
+  blocked = []
+
+  def move_with_estop_waiting(target):
+    if not blocked:                                  # latch_estop moves through here too
+      estop.start()
+      estop.join(timeout=0.1)
+      blocked.append(estop.is_alive())
+    return move(target)
+
+  m._to = move_with_estop_waiting
+  call(m)
+  estop.join(timeout=1.0)
+  assert blocked == [True]
+  assert m.mode is ControlMode.ESTOP                 # and it lands right after
 
 
 # -- wait_for ----------------------------------------------------------------
@@ -211,7 +265,7 @@ def test_take_edge_survives_until_read():
   """Transitions between reads still surface: the flag latches, it does not decay."""
   m = ControlModeMachine()
   m.latch_estop("test")
-  m.release()                                        # two transitions, no read
+  m.release(m.snapshot()[2])                         # two transitions, no read
   assert m.take() == (ControlMode.NORMAL, True)
   assert m.take() == (ControlMode.NORMAL, False)
 

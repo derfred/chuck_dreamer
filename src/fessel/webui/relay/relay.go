@@ -107,6 +107,9 @@ type Relay struct {
 	// onViewerCount is invoked (outside the lock) whenever the viewer count
 	// changes; the activation controller hooks the idle-timeout logic here.
 	onViewerCount atomic.Pointer[func(count int)]
+	// notifyMu keeps reading the count and reporting it one step, so a stale
+	// zero cannot reach the hook after a newer count (formal/Viewers.lean).
+	notifyMu sync.Mutex
 }
 
 func New(ingestICE, viewerICE ICEConfig, metrics *Metrics) (*Relay, error) {
@@ -248,7 +251,14 @@ func (r *Relay) setLiveLocked(live bool) {
 	}
 }
 
+// RecheckViewers reports the current viewer count to the hook. The WHEP handler
+// calls it when a join fails: joining cancelled the idle timer, and with no
+// viewer to leave later, nothing else would re-arm it.
+func (r *Relay) RecheckViewers() { r.notifyViewerCount() }
+
 func (r *Relay) notifyViewerCount() {
+	r.notifyMu.Lock()
+	defer r.notifyMu.Unlock()
 	count := r.ViewerCount()
 	r.metrics.SetViewers(count)
 	if fn := r.onViewerCount.Load(); fn != nil {
@@ -303,6 +313,20 @@ func (r *Relay) CloseIngest() {
 	r.mu.Unlock()
 }
 
+// trackUp marks the ingest live, unless pc has been closed or replaced since:
+// OnTrack runs on its own goroutine and can arrive after either, and nothing
+// would clear the liveness of a connection that is already gone.
+func (r *Relay) trackUp(pc *webrtc.PeerConnection, ssrc uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ingestPC != pc {
+		return false
+	}
+	r.ingestSSRC = ssrc
+	r.setLiveLocked(true)
+	return true
+}
+
 // attachIngest wires an ingest PeerConnection (from either the WHIP server or
 // the WHEP-pull client) to the shared track: OnTrack copies RTP into the
 // permanent track and logs a throughput heartbeat; the connection-state
@@ -313,10 +337,10 @@ func (r *Relay) attachIngest(pc *webrtc.PeerConnection, l *slog.Logger) {
 		l.Info("ingest track started", "codec", remote.Codec().MimeType,
 			"ssrc", uint32(remote.SSRC()), "pt", remote.PayloadType())
 
-		r.mu.Lock()
-		r.ingestSSRC = uint32(remote.SSRC())
-		r.setLiveLocked(true)
-		r.mu.Unlock()
+		if !r.trackUp(pc, uint32(remote.SSRC())) {
+			l.Info("ingest track ignored: connection closed or replaced")
+			return
+		}
 
 		// Drain RTCP on the receiver so interceptors keep working, and send a
 		// periodic PLI as a keyframe safety net in addition to the per-viewer

@@ -111,8 +111,15 @@ func (c *Controller) ViewerCountChanged(count int) {
 		return // already pending
 	}
 	slog.Info("live teardown: no viewers, starting idle timeout", "idle_timeout", c.IdleTimeout.String())
-	c.idleTimer = time.AfterFunc(c.IdleTimeout, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(c.IdleTimeout, func() {
 		c.mu.Lock()
+		// Stop() does not recall a timer that has already fired: a viewer may
+		// have cancelled this one while it waited for the lock.
+		if c.idleTimer != timer {
+			c.mu.Unlock()
+			return
+		}
 		c.idleTimer = nil
 		c.mu.Unlock()
 		slog.Info("live teardown: idle timeout expired, deactivating Pi sender")
@@ -123,6 +130,7 @@ func (c *Controller) ViewerCountChanged(count int) {
 			slog.Warn("live deactivate failed", "err", err)
 		}
 	})
+	c.idleTimer = timer
 }
 
 func (c *Controller) cancelIdleTimer() {

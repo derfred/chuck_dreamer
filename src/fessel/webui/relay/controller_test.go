@@ -158,3 +158,20 @@ func TestControllerRepeatedZeroDoesNotStackTimers(t *testing.T) {
 		t.Fatalf("deactivates: %d (timers stacked?)", d)
 	}
 }
+
+// TestControllerCancelBeatsAFiredTimer: Stop() cannot recall a timer that has
+// fired, so the callback must notice it was cancelled while it waited.
+func TestControllerCancelBeatsAFiredTimer(t *testing.T) {
+	f := &fakeLifecycle{}
+	c := newController(f, true, "")
+	c.ViewerCountChanged(0)
+	c.mu.Lock()
+	time.Sleep(60 * time.Millisecond) // it fires, and blocks on the lock
+	c.idleTimer.Stop()                // what cancelIdleTimer does under the lock
+	c.idleTimer = nil
+	c.mu.Unlock()
+	time.Sleep(30 * time.Millisecond)
+	if _, d := f.counts(); d != 0 {
+		t.Fatalf("deactivated after cancel: %d", d)
+	}
+}

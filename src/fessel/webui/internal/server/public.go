@@ -65,6 +65,8 @@ type HealthAPI interface {
 type ViewerRelay interface {
 	HandleViewerOffer(offer, peer string) (answer string, id int64, err error)
 	CloseViewer(id int64)
+	// RecheckViewers re-arms the idle timeout after a join that failed.
+	RecheckViewers()
 }
 
 type Public struct {
@@ -406,12 +408,16 @@ func (p *Public) handleWHEP(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			slog.Info("whep rejected", "operator", identity.User, "err", err)
+			if gate == nil {
+				p.Relay.RecheckViewers() // the join got far enough to cancel the idle timer
+			}
 			return
 		}
 	}
 
 	answer, id, err := p.Relay.HandleViewerOffer(string(offer), r.RemoteAddr)
 	if err != nil {
+		p.Relay.RecheckViewers()
 		writeJSON(w, http.StatusInternalServerError, schemas.LiveViewError{
 			Error: schemas.LiveViewErrorCodeWhepNegotiateFailed, Reason: err.Error(),
 		})

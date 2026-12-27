@@ -9,9 +9,11 @@ from typing import Any
 import numpy as np
 from omegaconf import DictConfig
 
+from ..policy import Action, ActionSpaceError
 from .backend import RobotBackend
+from .command_gate import CommandGate
 from .control_channel import ControlChannel
-from .control_mode import ControlMode, ControlModeMachine
+from .control_mode import ControlMode, ControlModeMachine, InvalidTransition
 from .control_state import ControlState, FaultFlags, parse_read_budget
 from .control_trajectory import ControlTrajectory, ControlTrajectoryConfig
 from .telemetry import TelemetryQueue, TelemetryRecord
@@ -41,12 +43,26 @@ class LoopStatus:
   when a breach latches the e-stop and cleared on the edge back to NORMAL, so
   it is ``None`` whenever the arm is not held by a breach. A release while the
   tip is still outside re-latches on the next tick and records a fresh breach.
+  ``stop_id`` names the stop in effect, from the same lock; pass it to
+  ``ControlLoop.release`` to clear that stop and no newer one.
   ``faults`` is the latest published measurement, read separately.
   """
   mode:   ControlMode
   faults: FaultFlags
   breach: BreachRecord | None
   ticks:  int
+  stop_id: int = 0
+
+
+@dataclass(slots=True)
+class _TickState:
+  """What the control thread carries from one tick to the next."""
+  trajectory: ControlTrajectory
+  q_cmd:      np.ndarray            # last command, always within the joint limits
+  last_time:  float
+  action:     Action | None = None  # last action looked at, taken or not
+  action_at:  float = -math.inf     # when it was first looked at
+  resumed_at: float = -math.inf     # actions created before this are dropped
 
 
 def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
@@ -62,8 +78,30 @@ def build_control_config(rt: DictConfig, *, n_joints: int) -> DictConfig:
   return rt
 
 
+def parse_policy_timeout(rt: DictConfig) -> float:
+  """``control_loop.policy_timeout_s``; ``inf`` when unset or null."""
+  raw = rt.control_loop.get("policy_timeout_s")
+  if raw is None:
+    return math.inf
+  timeout = float(raw)
+  period  = 1.0 / float(rt.policy_rate_hz)
+  if not timeout > period:
+    raise ValueError(
+      f"control_loop.policy_timeout_s must be longer than the policy period of {period:g} s, "
+      f"or null for no timeout; got {timeout:g}")
+  return timeout
+
+
 class ControlLoop(PacedLoop):
-  """Fixed-rate control thread: channel -> trajectory -> backend, with telemetry."""
+  """Fixed-rate control thread: channel -> trajectory -> backend, with telemetry.
+
+  An unusable action, an exception in a tick or a command the gate refuses
+  latches the e-stop; the thread keeps ticking, so the arm stays observable and
+  can be released. A policy that goes quiet for ``policy_timeout_s`` makes the
+  loop brake. ``formal/ControlLoop.lean`` proves the stopping behaviour of
+  a model of ``_tick``, and ``tests/runtime/test_runtime_control_loop_model.py``
+  holds the two together.
+  """
 
   def __init__(
     self,
@@ -88,6 +126,10 @@ class ControlLoop(PacedLoop):
     # limiter refuses to extend motion past this bound (see _safety_limit).
     self._stale_hold_s                    = float(read_cfg.get("stale_hold_s", 0.100))
     self._traj_cfg                        = ControlTrajectoryConfig.build(cfg, n_joints=backend.n_joints)
+    self._policy_timeout_s                = parse_policy_timeout(cfg)
+    self._gate                            = CommandGate(*backend.joint_limits(), self._traj_cfg.v_max)
+    # Set if the control thread died; nothing can be released after that.
+    self._dead                            = False
     self._ee: EeTracker | None
     self._workspace: WorkspaceLimiter | None
     if workspace is not None:
@@ -134,23 +176,24 @@ class ControlLoop(PacedLoop):
   def status(self) -> LoopStatus:
     """Snapshot of mode, latest fault flags and the latching breach (any thread)."""
     state = self._channel.state()
-    mode, latch = self._modes.snapshot()
+    mode, latch, stop_id = self._modes.snapshot()
     return LoopStatus(
       mode=mode,
       faults=FaultFlags(state.faults) if state is not None else FaultFlags.NONE,
       breach=latch.payload if latch is not None else None,
       ticks=self._ticks,
+      stop_id=stop_id,
     )
 
   def request_estop(self, timeout: float | None = 1.0, *, reason: str = "requested") -> bool:
     """Latch an immediate freeze; block until the loop has stopped commanding.
 
     ``reason`` goes into the ``estop`` event. Returns whether the loop
-    acknowledged within ``timeout``; ``False`` means the control thread is
-    not running or is wedged
+    acknowledged within ``timeout``: from then on it only holds. ``False``
+    means the control thread is not running or is wedged
     """
     self._latch_estop(reason)
-    return self._await(ControlMode.ESTOP, timeout)
+    return self.running and self._modes.wait_taken(ControlMode.ESTOP, timeout)
 
   def _latch_estop(self, reason: str) -> None:
     """Latch the e-stop; emit an ``estop`` event only on a fresh latch."""
@@ -167,14 +210,25 @@ class ControlLoop(PacedLoop):
     self._modes.request_brake()
     return self._await(ControlMode.BRAKED, timeout)
 
-  def release(self, timeout: float | None = 1.0) -> bool:
+  def release(self, stop_id: int, timeout: float | None = 1.0) -> bool:
     """Clear a latched stop and resume normal operation.
 
+    ``stop_id`` comes from the ``status()`` the decision was based on, so a
+    stop that landed since is not cleared with it.
+
+    Actions created before the loop resumes are dropped. Once this has returned
+    ``True``, newly created ones are followed.
+
     Raises :class:`~chuck_dreamer.runtime.control_mode.InvalidTransition` if the
-    arm is still coasting to a stop
+    arm is still coasting to a stop, is held by a newer stop than ``stop_id``,
+    or the control thread has died
     """
-    self._modes.release()
-    return self._await(ControlMode.NORMAL, timeout)
+    if self._dead:
+      raise InvalidTransition("cannot release: the control thread has died")
+    self._modes.release(stop_id)
+    if not self.running:
+      return self._modes.mode is ControlMode.NORMAL
+    return self._modes.wait_taken(ControlMode.NORMAL, timeout)
 
   def _await(self, mode: ControlMode, timeout: float | None) -> bool:
     """Wait for the loop to reach ``mode``, unless no thread is running."""
@@ -283,73 +337,153 @@ class ControlLoop(PacedLoop):
     else:
       self._modes.update_latch(refresh)
 
-  def _check_stops(self, mode: ControlMode, entered: bool, trajectory: ControlTrajectory, state: ControlState) -> ControlTrajectory | None:
-    """The trajectory that *replaces* the running one, or ``None`` to keep it.
+  def _check_stops(self, mode: ControlMode, entered: bool, s: _TickState, state: ControlState) -> None:
+    """Replace the running trajectory if a stop calls for it.
 
     ``entered`` marks the first tick in ``mode`` (see ``ControlModeMachine.take``)
     """
-    if mode is ControlMode.ESTOP:
-      if entered:
-        return trajectory.stop(state.q)
+    if mode is ControlMode.ESTOP and entered:
+      # An unusable measurement must not become the pose that is held.
+      s.trajectory = s.trajectory.stop(state.q if self._gate.well_formed(state.q) else s.q_cmd)
 
-    if mode is ControlMode.BRAKING:
+    elif mode is ControlMode.BRAKING:
       if entered:
-        return trajectory.brake()
-      if trajectory.stationary:
+        s.trajectory = s.trajectory.brake(s.q_cmd)
+      elif s.trajectory.stationary:
+        # Hold what was commanded, not the reference: that can be past a
+        # workspace wall, and the arm would creep on towards it.
+        s.trajectory = s.trajectory.stop(s.q_cmd)
         self._modes.braked()
 
-    return None
+  def _problem_with(self, action: Action) -> str | None:
+    """Why ``action`` cannot be followed, or ``None`` if it can."""
+    try:
+      q = action.q
+    except ActionSpaceError as exc:
+      return str(exc)
+    if self._gate.well_formed(q):
+      return None
+    return f"need {self._backend.n_joints} finite joint targets, got {q.tolist()}"
+
+  def _check_policy(self, s: _TickState, now: float) -> None:
+    """Brake if no new action has arrived for too long.
+
+    Not before the first action: the arm is still at rest, and a policy may take
+    long to warm up. After a release the policy gets the whole timeout again.
+    """
+    quiet = now - max(s.action_at, s.resumed_at)
+    if s.action is not None and quiet > self._policy_timeout_s:
+      self._telemetry.emit_event("policy_timeout", tick=self._ticks, detail=f"no new action for {quiet:.2f}s; braking, release() required")
+      self._modes.request_brake()
+
+  def _consume(self, s: _TickState, state: ControlState, now: float, metrics: TelemetryRecord) -> None:
+    """Plan towards the newest action, if there is one not looked at yet."""
+    action = self._channel.get()
+    if action is None or action == s.action:
+      return
+    s.action    = action
+    s.action_at = now
+    if action.t_created < s.resumed_at:
+      return                       # made before the arm was released
+    if problem := self._problem_with(action):
+      self._latch_estop(f"unusable action {action.seq}: {problem}")
+      return
+    metrics.update(action_age_s=action.age_at(state.now))
+    s.trajectory = s.trajectory.update(action, state, q_ref_actual=s.q_cmd)
+
+  def _command(self, s: _TickState, state: ControlState, dt: float, ref: tuple) -> tuple[np.ndarray | None, dict[str, Any] | None]:
+    """The command for ``ref``, or ``None`` to send nothing, and what limited it."""
+    dt    = min(dt, self._traj_cfg.dt_max)
+    q_ref = ref[0]
+    if self._gate.well_formed(q_ref) and self._gate.well_formed(state.q):
+      # Up front as well, so the workspace limiter judges a command that can be sent.
+      q_ref = self._gate.clip(q_ref, last=s.q_cmd, meas=state.q, dt=dt)
+    q_cmd, limits = self._safety_limit(state, q_ref, *ref[1:])
+    if q_cmd is None:
+      return None, limits
+    if limits is not None and np.any(q_ref != ref[0]):
+      limits["clamped"] = True
+
+    ws         = self._workspace
+    acceptable = (lambda q: True) if ws is None else (lambda q: ws.no_further_out(state.q, q))
+    out        = self._gate.admit(q_cmd, last=s.q_cmd, meas=state.q, dt=dt, acceptable=acceptable)
+    if out is None:
+      self._latch_estop(f"no safe command: wanted {np.round(q_cmd, 4).tolist()} with the arm at {np.round(state.q, 4).tolist()}")
+    return out, limits
+
+  def _tick(self, s: _TickState) -> None:
+    metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._ticks)
+
+    with metrics.timed("read_state_s"):
+      state = self._backend.read_state(self._budget_s).at_tick(self._ticks)
+    self._channel.publish_state(state)
+
+    dt          = state.now - s.last_time
+    s.last_time = state.now
+
+    if state.faults:
+      self._telemetry.emit_event("read_degraded", tick=self._ticks, detail=f"{FaultFlags(state.faults)!s} q_age={state.q_age:.4f}")
+
+    # Before take(): an action made after release() returned must not be dropped.
+    now           = time.monotonic()
+    mode, entered = self._modes.take()
+    if entered:
+      self._telemetry.emit_event("mode_change", tick=self._ticks, detail=f"{mode.name} q_age={state.q_age:.4f}")
+    if mode.stopping:
+      self._check_stops(mode, entered, s, state)
+    else:
+      if entered:
+        s.resumed_at = now
+      self._consume(s, state, now, metrics)
+      self._check_policy(s, now)
+
+    metrics.update(state=state, dt=dt, mode=mode, ee_pos=self._tip(state.q))
+    ref = s.trajectory.tick(dt)
+    if ref is None:
+      # The segment ran out: coast to a stop and hold there
+      s.trajectory = s.trajectory.brake()
+      ref          = s.trajectory.tick(dt)
+
+    if ref is not None:
+      q_cmd, limits = self._command(s, state, dt, ref)
+      if q_cmd is not None:
+        s.q_cmd = q_cmd
+        with metrics.timed("write_positions_s"):
+          self._backend.write_positions(q_cmd)
+      metrics.update(ref=ref, q_cmd=q_cmd, limits=limits)
+
+    self._telemetry.emit(metrics)
+
+  def _on_tick_error(self, s: _TickState, exc: Exception) -> None:
+    """Freeze the arm on an exception, whichever step of the tick it came from."""
+    # The tick may have consumed the edge into ESTOP without planning the hold.
+    s.trajectory = s.trajectory.stop(s.q_cmd)
+    if self.mode is not ControlMode.ESTOP:
+      logger.error("control tick %d failed", self._ticks, exc_info=exc)
+    self._telemetry.emit_event("control_error", tick=self._ticks, detail=repr(exc))
+    self._latch_estop(f"control tick failed: {exc!r}")
 
   def _run(self) -> None:
-    state          = self._backend.read_state(math.inf)
-    last_time      = state.now
-    current_action = None
-    trajectory     = ControlTrajectory.hold(state.q, self._traj_cfg)
-    q_cmd_last     = None
-
-    for _ in self.paced():
-      metrics = TelemetryRecord(t_wall=time.time(), t_mono=time.monotonic(), tick=self._ticks)
-
-      with metrics.timed("read_state_s"):
-        state = self._backend.read_state(self._budget_s).at_tick(self._ticks)
-      self._channel.publish_state(state)
-
-      dt        = state.now - last_time
-      last_time = state.now
-
-      if state.faults:
-        self._telemetry.emit_event("read_degraded", tick=self._ticks, detail=f"{FaultFlags(state.faults)!s} q_age={state.q_age:.4f}")
-
-      mode, entered = self._modes.take()
-      if entered:
-        self._telemetry.emit_event("mode_change", tick=self._ticks, detail=f"{mode.name} q_age={state.q_age:.4f}")
-      if stop_trajectory := self._check_stops(mode, entered, trajectory, state):
-        trajectory = stop_trajectory
-      elif not mode.stopping:
-        action = self._channel.get()
-        if action is not None and action != current_action:
-          metrics.update(action_age_s=action.age_at(state.now))
-          trajectory     = trajectory.update(action, state, q_ref_actual=q_cmd_last)
-          current_action = action
-
-      metrics.update(state=state, dt=dt, mode=mode, ee_pos=self._tip(state.q))
-      if trajectory is not None:
-        ref = trajectory.tick(dt)
-        if ref is None:
-          # The segment ran out: coast to a stop and hold there
-          trajectory = trajectory.brake()
-          ref        = trajectory.tick(dt)
-
-        if ref is not None:
-          q_cmd, limits = self._safety_limit(state, *ref)
-          if q_cmd is not None:
-            q_cmd_last = q_cmd
-            with metrics.timed("write_positions_s"):
-              self._backend.write_positions(q_cmd)
-          metrics.update(ref=ref, q_cmd=q_cmd, limits=limits)
-
-      self._telemetry.emit(metrics)
-      self._ticks += 1
+    self._dead = False
+    try:
+      state = self._backend.read_state(math.inf)
+      if not self._gate.well_formed(state.q):
+        raise ValueError(f"unusable first measurement: {state.q}")
+      s = _TickState(
+        trajectory = ControlTrajectory.hold(state.q, self._traj_cfg),
+        q_cmd      = self._gate.to_limits(state.q),
+        last_time  = state.now,
+      )
+      for _ in self.paced():
+        try:
+          self._tick(s)
+        except Exception as exc:                            # noqa: BLE001
+          self._on_tick_error(s, exc)
+        self._ticks += 1
+    except Exception as exc:                                # noqa: BLE001
+      self._dead = True
+      logger.exception("control thread died")
+      self._latch_estop(f"control thread died: {exc!r}")
 
   def _on_overrun(self, late_by_s: float) -> None:
     self._telemetry.emit_event("control_overrun", tick=self._ticks, detail=f"late_by={late_by_s:.4f}s")

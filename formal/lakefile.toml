@@ -1,0 +1,6 @@
+name = "chuck_formal"
+defaultTargets = ["Chuck"]
+
+[[lean_lib]]
+name = "Chuck"
+roots = ["ControlMode", "ControlLoop", "CommandGate", "LiveStream", "Recording", "Publish", "Viewers", "Workspace", "Trajectory", "ByteRange", "Eviction"]

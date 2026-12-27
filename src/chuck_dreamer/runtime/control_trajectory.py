@@ -228,9 +228,11 @@ class ControlTrajectory:
       q, _, _ = self.eval()
     return ControlTrajectory.hold(q, self.cfg)
 
-  def brake(self) -> "ControlTrajectory":
-    """Smooth coast-to-stop from where the reference is *now*."""
+  def brake(self, q=None) -> "ControlTrajectory":
+    """Smooth coast-to-stop from ``q``, defaulting to where the reference is *now*."""
     q0, v0, a0 = self.eval()
+    if q is not None:
+      q0 = np.asarray(q, dtype=float)
     if not np.any(v0):
       return self.stop(q0)
 

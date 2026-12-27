@@ -90,16 +90,21 @@ class BandwidthCoordinator:
   # --- decision --------------------------------------------------------------
 
   def _evaluate(self) -> None:
-    """Recompute the gate and publish only on change (debounced)."""
+    """Recompute the gate and publish only on change (debounced).
+
+    Published under the lock: the topic is retained, so if two threads sent in
+    the opposite order to the one they decided in, the stale gate would stick
+    (formal/Publish.lean). The publish only queues the message.
+    """
     with self._lock:
       viewer = self._live_running
       allowed = not viewer
       if allowed == self._published_allowed:
         return  # no change; don't churn the retained topic
+      reason = "live viewer" if viewer else "no viewer"
+      gate = UploadGate(uploads_allowed=allowed, reason=reason)
+      self._publish(topics.CMD_UPLOAD_GATE, gate.model_dump(), topics.QOS_CMD, topics.RETAIN_UPLOAD_GATE)
       self._published_allowed = allowed
-    reason = "live viewer" if viewer else "no viewer"
-    gate = UploadGate(uploads_allowed=allowed, reason=reason)
-    self._publish(topics.CMD_UPLOAD_GATE, gate.model_dump(), topics.QOS_CMD, topics.RETAIN_UPLOAD_GATE)
     log.info(
       '{"event":"upload_gate","uploads_allowed":%s,"reason":"%s"}',
       "true" if allowed else "false",
