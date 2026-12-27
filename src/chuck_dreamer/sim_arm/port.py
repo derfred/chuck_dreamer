@@ -7,16 +7,50 @@ import os
 import select
 import time
 import tty
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from ..runtime.sim_so101 import BusTiming, RealClock
 from .servos import Servos, take_packet
 
 
 # Longer than a driver waits, as when the computer has other things to do.
 LATE_S = 0.015
+
+
+@dataclass(frozen=True)
+class BusTiming:
+  """What it costs to talk to the servos. The defaults are about those of a CH343
+  adapter at 1 Mbaud and servos that answer at once: ~2.5 ms to read six servos."""
+
+  baudrate:      float = 1_000_000.0
+  usb_latency_s: float = 0.0015          # host -> adapter -> host
+  jitter_s:      float = 0.0002          # the mean of an exponential distribution
+
+  def wire_s(self, n_bytes: int) -> float:
+    return n_bytes * 10 / self.baudrate    # with start and stop bit
+
+
+class _Clock:
+  """Wall-clock time, on the same ``time.monotonic`` base the runtime uses.
+
+  ``sleep_until`` sleeps coarsely and spins the last fraction of a
+  millisecond: transaction costs are a few milliseconds, and a plain
+  ``time.sleep`` can overshoot by about that much.
+  """
+
+  _SPIN_S = 0.0003
+
+  def now(self) -> float:
+    return time.monotonic()
+
+  def sleep_until(self, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining > self._SPIN_S:
+      time.sleep(remaining - self._SPIN_S)
+    while time.monotonic() < deadline:
+      pass
 
 
 class SerialPort:
@@ -31,7 +65,7 @@ class SerialPort:
     self.garbled = 0.0           # fraction of the answers with a wrong bit
     self.late    = 0.0           # fraction of the answers held up for LATE_S
     self._rng    = np.random.default_rng(seed)
-    self._clock  = RealClock()
+    self._clock  = _Clock()
     self._buffer = bytearray()
     self._master: int | None = None
     self._name   = ""

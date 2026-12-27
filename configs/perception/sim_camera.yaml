@@ -1,6 +1,0 @@
-# MuJoCo scene render as camera/front.
-requires: { backend: mujoco }
-sensors:
-  front:
-    target: "chuck_dreamer.runtime.sensors:SimCameraSensor"
-    params: { camera: "main_camera", name: "camera/front", render_size: "240x320" }

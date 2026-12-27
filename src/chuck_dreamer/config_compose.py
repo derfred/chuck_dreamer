@@ -15,7 +15,7 @@ The layers, lowest to highest (last wins):
    later file lists the key under ``override:``.
 3. **Profile** (``-p name``: ``profiles/<name>.yaml``) and 4. **``-c``
    files**: whole-tree overlays. Their ``defaults:`` list picks group
-   variants (``- safety: lab_box``) and names parent profiles (``- bench``).
+   variants (``- machine: h200``) and names parent profiles (``- bench``).
 5. **CLI shortcuts** (``--policy``, ``--duration``, ...) and 6. **``-o``
    overrides**, one layer each.
 
@@ -30,13 +30,12 @@ choices this variant needs), ``override`` (variants only: keys it may take
 over from an earlier group) and ``package`` (variants only: mount point
 override; ``_global_`` mounts at the root).
 
-Component nodes -- ``runtime.backend``, ``runtime.policy``,
-``runtime.leader`` and every entry of the ``runtime.sensors`` /
-``runtime.perception`` maps -- are ``{target, params}`` specs. A layer that
+Component nodes -- ``runtime.policy``, ``runtime.leader`` and every entry of
+the ``runtime.perception`` map -- are ``{target, params}`` specs. A layer that
 changes a component's ``target`` replaces its ``params`` (map entries: the
-whole entry) instead of merging into the old ones. The two maps are
-authored as ``name: {target, params, order}`` and handed to the runtime as
-lists sorted by ``order``; an entry set to ``null`` is dropped, and a list
+whole entry) instead of merging into the old ones. The map is
+authored as ``name: {target, params, order}`` and handed to the runtime as a
+list sorted by ``order``; an entry set to ``null`` is dropped, and a list
 in a layer replaces the whole map (the pre-map form keeps working).
 
 Every merge records which layer set which key (:attr:`Composed.provenance`),
@@ -52,7 +51,7 @@ import os
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, cast
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import ConfigKeyError, ConfigTypeError, OmegaConfBaseException
@@ -61,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
   "BASE_DIR", "COMPONENT_MAPS", "Composed", "Composition", "ConfigError", "GroupInfo",
-  "OPEN_PATHS", "REPO_CONFIG_DIR", "RENAMED_KEYS", "compose", "component_list",
+  "OPEN_PATHS", "REPO_CONFIG_DIR", "REMOVED_KEYS", "compose", "component_list",
   "discover_groups", "search_dirs",
 ]
 
@@ -76,26 +75,30 @@ META_KEYS       = ("defaults", "requires", "override", "package")
 _NOT_GROUPS     = {"base", PROFILES_DIR}
 
 # Subtrees whose keys the base does not fix: component params are keyword
-# arguments of whatever the target is, and the component maps are named by
+# arguments of whatever the target is, and the component map is named by
 # the user. `composition` is written by the loader.
 OPEN_PATHS: tuple[str, ...] = (
-  "runtime.backend.params",
   "runtime.policy.params",
   "runtime.leader.params",
-  "runtime.sensors",
   "runtime.perception",
   "training.data.tag_weights",   # tag -> sampling weight
   "composition",
 )
 # Named maps of {target, params, order}, handed to the runtime as lists.
-COMPONENT_MAPS: tuple[str, ...] = ("runtime.sensors", "runtime.perception")
+COMPONENT_MAPS: tuple[str, ...] = ("runtime.perception",)
 # Single {target, params} components.
-COMPONENTS: tuple[str, ...] = ("runtime.backend", "runtime.policy", "runtime.leader")
+COMPONENTS: tuple[str, ...] = ("runtime.policy", "runtime.leader")
 
-# Keys that moved: old dotted path -> new dotted path. A layer that still
-# uses the old path is rewritten, with a warning naming the file.
-RENAMED_KEYS: dict[str, str] = {
-  "runtime.logging.rerun.rrd_dir": "runtime.logging.dir",
+# Keys there used to be, and where to look now. Files of one's own may have them.
+REMOVED_KEYS: dict[str, str] = {
+  "runtime.backend":       "the daemon's config has the arm (configs/daemon/)",
+  "runtime.rig":           "the daemon's config has the arm (configs/daemon/)",
+  "runtime.control_loop":  "the daemon's config has the limits, under [safety] (configs/daemon/)",
+  "runtime.sensors":       "the daemon's config has the cameras (configs/daemon/)",
+  "runtime.status_server": "the daemon's config has it, under [http] (configs/daemon/)",
+  "runtime.viewer":        "`main.py simulate --viewer` shows the simulation",
+  "runtime.logging.dir":   "the daemon's config has it, under [recording] (configs/daemon/)",
+  "runtime.fk":            "the daemon's config has the arm (configs/daemon/)",
 }
 
 
@@ -475,14 +478,10 @@ def _open(cfg: DictConfig) -> None:
 # -- per-layer preparation ----------------------------------------------------
 
 
-def _apply_renames(data: dict[str, Any], source: str) -> None:
-  for old, new in RENAMED_KEYS.items():
-    value = _pop(data, old)
-    if value is _MISSING:
-      continue
-    logger.warning("%s: `%s` is now `%s`; please update the file", source, old, new)
-    if _get(data, new, _MISSING) is _MISSING:
-      _put(data, new, value)
+def _refuse_removed(data: dict[str, Any], source: str) -> None:
+  for key, instead in REMOVED_KEYS.items():
+    if _get(data, key, _MISSING) is not _MISSING:
+      raise ConfigError(f"{source}: `{key}` is gone with the in-process runtime; {instead}")
 
 
 def _prepare_components(cfg: DictConfig, layer: _Layer, provenance: dict[str, list[str]]) -> None:
@@ -584,111 +583,6 @@ def component_list(node: Any, path: str = "component map") -> list[dict[str, Any
     spec = {k: v for k, v in entry.items() if k != "order"}
     entries.append((order, idx, spec))
   return [spec for _, _, spec in sorted(entries, key=lambda t: (t[0], t[1]))]
-
-
-# -- validation of safety-critical subtrees ------------------------------------
-#
-# Each rule is (key, check, what it must be). A check takes the resolved value
-# and returns whether it is acceptable; the helpers below combine into the
-# usual shapes. Rules for a subtree run only when that subtree exists.
-
-
-@dataclass(frozen=True)
-class _Check:
-  ok:   Callable[[Any], bool]
-  what: str
-
-
-def _is_number(v: Any) -> bool:
-  return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
-def _num(*, gt: float | None = None, ge: float | None = None) -> _Check:
-  bound = f" > {gt}" if gt is not None else f" >= {ge}" if ge is not None else ""
-  what  = "a positive number" if gt == 0 else f"a number{bound}"
-  return _Check(lambda v: _is_number(v) and (gt is None or v > gt) and (ge is None or v >= ge), what)
-
-
-def _optional(c: _Check) -> _Check:
-  return _Check(lambda v: v is None or c.ok(v), f"null or {c.what}")
-
-
-def _one_or_list(c: _Check) -> _Check:
-  return _Check(lambda v: (len(v) > 0 and all(c.ok(x) for x in v)) if isinstance(v, list) else c.ok(v),
-                f"{c.what} or a list of them")
-
-
-def _list_of(c: _Check, n: int | None = None, what: str = "") -> _Check:
-  return _Check(lambda v: isinstance(v, list) and len(v) > 0 and (n is None or len(v) == n)
-                and all(c.ok(x) for x in v), what or f"a list of {c.what}s")
-
-
-def _one_of(*options: str) -> _Check:
-  return _Check(lambda v: v in options, f"one of {' '.join(options)}")
-
-
-_BOOL   = _Check(lambda v: isinstance(v, bool), "true or false")
-_STRING = _Check(lambda v: isinstance(v, str), "a string")
-_ANY_NUMBER = _num()
-
-_RULES: dict[str, list[tuple[str, _Check]]] = {
-  "runtime.control_loop.safety": [
-    ("max_velocity",           _one_or_list(_num(gt=0))),
-    ("max_acceleration",       _one_or_list(_num(gt=0))),
-    ("coast_to_stop_time",     _num(ge=0)),
-    ("workspace",              _optional(_list_of(_list_of(_ANY_NUMBER, 3), 2,
-                                                  "two corners [[x, y, z], [x, y, z]] in metres"))),
-    ("workspace_margin_m",     _num(gt=0)),
-    ("workspace_funnel_m",     _optional(_num(gt=0))),
-    ("workspace_funnel_face",  _optional(_one_of("x-", "x+", "y-", "y+", "z-", "z+"))),
-    ("workspace_inset_m",      _num(ge=0)),
-    ("workspace_breach_tol_m", _num(ge=0)),
-    ("allow_no_workspace",     _BOOL),
-  ],
-  "runtime.rig": [
-    ("home_qpos",      _optional(_list_of(_ANY_NUMBER, what="a list of joint angles (radians)"))),
-    ("follower_port",  _optional(_STRING)),
-    ("leader_port",    _optional(_STRING)),
-    ("calibration_id", _optional(_STRING)),
-  ],
-}
-
-
-def _validate(cfg: DictConfig) -> None:
-  """Check the subtrees a wrong value would make unsafe; see ``_RULES``."""
-  from omegaconf.errors import InterpolationResolutionError
-
-  def get(path: str) -> Any:
-    try:
-      value = OmegaConf.select(cfg, path)
-    except InterpolationResolutionError as e:
-      raise ConfigError(f"{path}: {e}") from e
-    return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
-
-  problems: list[str] = []
-  bad: set[str] = set()
-  for root, rules in _RULES.items():
-    if OmegaConf.select(cfg, root) is None:
-      continue
-    for key, check in rules:
-      path, v = f"{root}.{key}", get(f"{root}.{key}")
-      if not check.ok(v):
-        problems.append(f"{path} must be {check.what}; got {v!r}")
-        bad.add(path)
-
-  # Checks across values, only once each value is well formed.
-  ws_path = "runtime.control_loop.safety.workspace"
-  ws = get(ws_path) if ws_path not in bad else None
-  if ws is not None and any(a == b for a, b in zip(ws[0], ws[1])):
-    problems.append(f"{ws_path} is flat on some axis: {ws!r}")
-  home_path = "runtime.rig.home_qpos"
-  home  = get(home_path) if home_path not in bad else None
-  lower = get("runtime.control_loop.joint_limits.lower")
-  if home is not None and isinstance(lower, list) and len(home) != len(lower):
-    problems.append(f"{home_path} has {len(home)} joints; joint_limits has {len(lower)}")
-
-  if problems:
-    raise ConfigError("invalid config:\n  " + "\n  ".join(problems))
 
 
 # -- composition ----------------------------------------------------------------
@@ -804,7 +698,7 @@ def compose(
       OmegaConf.set_struct(cfg, True)
       _open(cfg)
 
-    _apply_renames(layer.data, layer.source)
+    _refuse_removed(layer.data, layer.source)
     leaves = _leaves(layer.data)
     if layer.kind == "group":
       for leaf in leaves:
@@ -842,7 +736,6 @@ def compose(
     node = _cfg_select(cfg, map_path)
     if node is not _MISSING:
       OmegaConf.update(cfg, map_path, component_list(node, map_path), merge=False)
-  _validate(cfg)
 
   commit, dirty = _git_state()
   composition = Composition(

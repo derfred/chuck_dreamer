@@ -1,5 +1,0 @@
-# The MuJoCo camera plus the end-effector pose module.
-defaults: [sim_camera]
-perception:
-  ee_pose:
-    target: "chuck_dreamer.runtime.perception:EePoseModule"

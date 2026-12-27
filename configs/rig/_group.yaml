@@ -1,7 +1,0 @@
-# One physical bench: the arm's rest pose, serial ports and calibration.
-# Real rigs are personal -- keep yours in your own config dir
-# (CHUCK_CONFIG_PATH / --config-dir) as rig/<name>.yaml and pick it with
-# -g rig=<name>. Mounted at runtime.rig.
-package: runtime.rig
-default: null
-order: 5

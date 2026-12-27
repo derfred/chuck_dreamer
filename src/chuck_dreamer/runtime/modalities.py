@@ -1,12 +1,10 @@
 """The modality-bearing runtime observation, plus startup composition checks.
 
-This is the M3 (spec §3.3/§5) replacement for the bare M0–M2 observation: a
-:class:`RuntimeObservation` that still exposes the ``t`` / ``q_meas`` /
-``leader_qpos`` *attributes* the scripted policies read (``GoToPose`` /
-``SineSweep`` read ``obs.t``; ``ManualPolicy`` reads ``obs.leader_qpos`` /
-``obs.has_leader`` / ``obs.q_meas``), but now also carries the full
-``modalities`` dict produced by the sensor + perception layers and an
-adapter to the training-side component-dict
+A :class:`RuntimeObservation` exposes the ``t`` / ``q_meas`` / ``leader_qpos``
+*attributes* the scripted policies read (``GoToPose`` / ``SineSweep`` read
+``obs.t``; ``ManualPolicy`` reads ``obs.leader_qpos`` / ``obs.has_leader`` /
+``obs.q_meas``), the full ``modalities`` dict of what the daemon sent and
+perception made of it, and an adapter to the training-side component-dict
 :class:`~chuck_dreamer.training.observation.Observation` the Dreamer encoder
 consumes (M6).
 
@@ -17,12 +15,13 @@ runtime-only ``leader_qpos`` and the always-present ``t`` / ``q_meas``.
 
 :func:`compose_modalities` builds the active set the session produces and
 validates the configured perception pipeline is order-consistent;
-:func:`check_required` is the spec §9.1-step-5 fail-fast: a session whose
+:func:`check_required` is the fail-fast: a session whose
 declared required modality is produced by nobody never starts.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -40,16 +39,13 @@ from chuck_dreamer.training.observation import (
 from chuck_dreamer.training.observation import Observation as TrainingObservation
 
 if TYPE_CHECKING:
-  from .control_state import ControlState
   from .perception import PerceptionModule
-  from .sensors import Sensor
   from .teleop import LeaderState
 
 __all__ = [
   "RuntimeObservation",
   "ModalityError",
   "compose_modalities",
-  "required_modalities",
   "check_required",
   # re-exported modality names
   "IMAGE",
@@ -64,13 +60,13 @@ __all__ = [
   "Q_MEAS",
 ]
 
-# Runtime-only / always-present modality names. ``t`` and ``q_meas`` are built
-# by the policy loop every step; ``leader_qpos`` is the M2 teleop modality.
+# Runtime-only / always-present modality names. ``t`` and ``q_meas`` are there
+# at every step; ``leader_qpos`` is the teleop modality.
 T = "t"
 Q_MEAS = "q_meas"
 LEADER_QPOS = "leader_qpos"
 
-# What the policy loop always produces before any sensor / perception runs.
+# What there always is before any perception runs.
 _BASE_MODALITIES = frozenset({T, Q_MEAS})
 
 
@@ -82,11 +78,9 @@ class ModalityError(ValueError):
 class RuntimeObservation:
   """What a policy sees at one step: clock + joints + all produced modalities.
 
-  ``t`` / ``q_meas`` / ``leader_qpos`` stay as named attributes so the M0–M2
-  scripted policies keep working unchanged; they are now projections of the
-  :attr:`control` / :attr:`leader` state objects that carry the age and health
-  a bare vector cannot (see :meth:`build`). ``modalities`` is the full dict the
-  sensor + perception layers composed for this step (it *includes* ``t`` /
+  ``t`` / ``q_meas`` / ``leader_qpos`` are named attributes for the scripted
+  policies. ``modalities`` is the full dict of this step, from the daemon and
+  from perception (it *includes* ``t`` /
   ``q_meas`` / ``leader_qpos`` so introspection over :meth:`present` is
   complete); the typed accessors and :meth:`get` read from it.
 
@@ -114,25 +108,11 @@ class RuntimeObservation:
   read."""
 
   modalities: dict[str, np.ndarray] = field(default_factory=dict)
-  """Every modality produced this step, keyed by modality name (sensor outputs,
+  """Every modality produced this step, keyed by modality name (the daemon's,
   perception emits, and the base ``t`` / ``q_meas`` / ``leader_qpos``)."""
 
-  control: "ControlState | None" = None
-  """The control loop's own measurement for this step, straight off the control
-  channel: the same object its safety layer acted on, carrying ``q_age``,
-  :class:`~chuck_dreamer.runtime.control_state.FaultFlags` and whichever
-  diagnostics the tick's read budget covered. ``q_meas`` is its ``q``.
-
-  ``None`` only where no channel state was available -- a directly-constructed
-  observation in a test, or a policy loop running without a control loop."""
-
   leader: "LeaderState | None" = None
-  """The leader reading behind :attr:`leader_qpos`, with its ``age`` and ``ok``.
-
-  The leader sits on a separate uncontended bus and is pulled directly by the
-  policy loop rather than routed through the control channel, so it is sampled
-  on a different clock from :attr:`control` -- ``age`` is how a consumer that
-  cares can tell how far apart they are."""
+  """The leader reading behind :attr:`leader_qpos`, with its ``age`` and ``ok``."""
 
   # -- introspection (spec §5) ----------------------------------------------
 
@@ -170,24 +150,6 @@ class RuntimeObservation:
     """Whether a leader-modality reading is present this step."""
     return self.leader_qpos is not None
 
-  @classmethod
-  def build(
-    cls,
-    *,
-    t: float,
-    control: "ControlState",
-    leader: "LeaderState | None",
-    modalities: dict[str, np.ndarray],
-  ) -> "RuntimeObservation":
-    return cls(
-      t=t,
-      q_meas=control.q,
-      leader_qpos=None if leader is None else leader.q,
-      modalities=modalities,
-      control=control,
-      leader=leader,
-    )
-
   # -- M6 adapter -----------------------------------------------------------
 
   def to_observation(self, obs_mode: tuple[str, ...]) -> TrainingObservation:
@@ -211,54 +173,38 @@ class RuntimeObservation:
 
 
 def compose_modalities(
-  sensors: "list[Sensor]",
-  perception: "list[PerceptionModule]",
+  offered: Iterable[str],
+  perception: Iterable[PerceptionModule],
   *,
   leader_present: bool = False,
 ) -> frozenset[str]:
   """Return the active modality set and validate the pipeline order.
 
   Active set = ``{t, q_meas}`` (+ ``leader_qpos`` when a leader is enabled)
-  ∪ every sensor's ``produces`` ∪ every perception module's ``emits``.
+  ∪ what the daemon ``offered`` ∪ every perception module's ``emits``.
 
-  Also validates the *configured* pipeline order: each module's ``consumes``
-  must be a subset of everything produced before it (base ∪ all sensors ∪
-  earlier modules). Unlike the offline stage machinery this does **not**
-  reorder — the runtime pipeline is a deliberate, stateful authoring choice —
-  it only raises :class:`ModalityError` on an unsatisfiable consume.
+  Each module's ``consumes`` must be a subset of everything there before it.
+  Unlike the offline stage machinery this does **not** reorder -- the pipeline
+  is a deliberate, stateful authoring choice -- it only raises
+  :class:`ModalityError` on an unsatisfiable consume.
   """
-  available: set[str] = set(_BASE_MODALITIES)
+  available: set[str] = {*_BASE_MODALITIES, *offered}
   if leader_present:
     available.add(LEADER_QPOS)
-  for s in sensors:
-    available.update(s.produces)
   for m in perception:
     missing = [c for c in m.consumes if c not in available]
     if missing:
       raise ModalityError(
-        f"perception module {m.name!r} consumes {missing!r} which no sensor or "
+        f"perception module {m.name!r} consumes {missing!r} which neither the daemon nor an "
         f"earlier module produces; available before it = {sorted(available)!r}")
     available.update(m.emits)
   return frozenset(available)
 
 
-def required_modalities(rt) -> frozenset[str]:
-  """The modality set the session declares it needs (``runtime.required_modalities``).
-
-  At M6 the learned policy's declared obs-space unions into this; for M3 the
-  scripted producers need nothing beyond the base set, so this is purely
-  config-driven and lets the fail-fast be exercised today.
-  """
-  declared = rt.get("required_modalities", None)
-  if declared is None:
-    return frozenset()
-  return frozenset(str(x) for x in declared)
-
-
 def check_required(required: frozenset[str], available: frozenset[str]) -> None:
-  """Fail fast (spec §9.1 step 5) if any required modality is unproduced."""
+  """Fail fast if any required modality is unproduced."""
   missing = required - available
   if missing:
     raise ModalityError(
-      f"required modality(s) {sorted(missing)!r} are not produced by any sensor "
-      f"or perception module; available = {sorted(available)!r}")
+      f"required modality(s) {sorted(missing)!r} are not produced by the daemon "
+      f"or a perception module; available = {sorted(available)!r}")

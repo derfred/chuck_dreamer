@@ -16,7 +16,7 @@ Contract (mirrors J3.1 exactly, including the resume-when-not-paused 409):
   POST /control/resume  -> 200 {"state": "active"}   | 409 if not currently paused
   GET  /state           -> 200 {"state": <current>, "home": true, "arm": {...}}
 
-The `arm` block mirrors chuck_dreamer's runtime.status_server (fessel_schemas
+The `arm` block mirrors that of chuckd (fessel_schemas
 ArmState): a healthy arm -- mode `normal`, no faults, no breach -- so the
 integration env exercises the dashboard's arm panel end-to-end.
 
