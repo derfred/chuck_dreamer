@@ -18,7 +18,7 @@ python main.py [-p PROFILE] [-g GROUP=VARIANT ...] [-c FILE ...] [--config-dir D
 
 The config is composed from layers. Each layer merges on top of the ones before it:
 
-1. **Base** (`configs/base/*.yaml`): every key with its repo default, split by topic (`model`, `training`, `policies`, ...). This is the schema. A key that does not exist here is an error in every later layer, so a typo fails loudly instead of being ignored.
+1. **Base** (`configs/base/*.yaml`): every key with its repo default, split by topic (`model`, `training`, `eval`, ...). This is the schema. A key that does not exist here is an error in every later layer, so a typo fails loudly instead of being ignored.
 2. **Groups** (`configs/<group>/<variant>.yaml`): interchangeable variants of one topic, mounted at a fixed place in the tree (`_group.yaml` says where). Pick one per group with `-g group=variant`:
 
    | group        | mounts at                        | variants                                  |
@@ -28,14 +28,14 @@ The config is composed from layers. Each layer merges on top of the ones before 
    A variant can build on another one in the same group (`defaults: [h200]`) and can declare `requires: {other_group: variant}`. If two groups set the same key, that is an error unless the later one lists the key under `override:`.
 3. **Profile** (`-p NAME`, from `profiles/NAME.yaml`): a named setup that spans topics. It chooses group variants in its `defaults:` list (`- machine: h200`), can inherit from other profiles (`- other_profile`), and can override any key.
 4. **Files** (`-c FILE`, repeatable): ad-hoc overlays of the whole tree. They can also have a `defaults:` list.
-5. **Command line**: command options such as `--policy`, then `-o key=value`.
+5. **Command line**: options of the command, then `-o key=value`.
 
 Group choices are resolved before anything is merged. A `-g` on the command line beats the profile's choice, which beats the group default.
 
 Personal variants and profiles live outside the repo. Add their directory with `--config-dir DIR` (repeatable) or `CHUCK_CONFIG_PATH=dir1:dir2`. These directories are searched before `configs/`, so a file there with the same name shadows the repo's file. Use the same layout: `DIR/machine/my_box.yaml`, `DIR/profiles/bench.yaml`. A group that exists only in your directory needs a `_group.yaml`.
 
 ```bash
-python main.py --config-dir ~/chuck -p bench drive
+python main.py --config-dir ~/chuck -p bench train
 python main.py -g machine=h200 train    # big-GPU training settings
 ```
 
@@ -43,18 +43,14 @@ Inspecting the result:
 
 ```bash
 python main.py config groups                         # groups, variants, profiles
-python main.py -p bench config show policies.policy
-python main.py -p bench config show policies.policy --explain   # which file set each key
-python main.py config rebuild run.rrd                # the command line that reproduces a recording/checkpoint
+python main.py -p bench config show training
+python main.py -p bench config show training --explain   # which file set each key
+python main.py config rebuild model.safetensors      # the command line that reproduces a checkpoint
 ```
 
-Every composed config records its own recipe under `composition`: profile, files, group choices, overrides, and git commit. Recordings and checkpoints embed it, and `config rebuild` reads it back.
+Every composed config records its own recipe under `composition`: profile, files, group choices, overrides, and git commit. Checkpoints embed it, and `config rebuild` reads it back.
 
-Some details:
-
-- `policies.perception` is a **named map** (`perception: {object: {target: ..., ...}}`), so different layers can add, replace (by giving a new `target`), or remove (`object: null`) entries. Entries run in `order`, then in definition order.
-- Changing the `target` of `policies.policy` or `policies.leader` discards the old `params`. Params the new target does not take are an error.
-- The arm, its cameras and the safety limits are not part of this config. They belong to the daemon, which has a TOML file of its own (`configs/daemon/`, [rust/README.md](rust/README.md)).
+This config is for training and data. Policies on the arm are scripts, configured in code (`examples/`). The arm, its cameras and the safety limits belong to the daemon, which has a TOML file of its own (`configs/daemon/`, [rust/README.md](rust/README.md)).
 
 ## How to get started
 
@@ -164,7 +160,7 @@ The inference topic is last because it is the least developed aspect of this pro
 The robot is driven by a daemon, `chuckd`, that has the arm, the cameras and the safety limits. A policy is a Python process that connects to it:
 ```
 cargo run --release --manifest-path rust/Cargo.toml -- configs/daemon/so101.toml   # or fake.toml, without a robot
-python main.py drive --policy my.module:MyPolicy --camera front
+python my_policy.py --camera front
 ```
 
 [rust/README.md](rust/README.md) has the details, also on simulating the robot. There is no ready-made policy yet that drives the robot from a checkpoint.

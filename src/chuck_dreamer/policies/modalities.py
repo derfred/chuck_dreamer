@@ -14,7 +14,7 @@ re-exported here so the runtime and the model agree on a single set, plus the
 runtime-only ``leader_qpos`` and the always-present ``t`` / ``q_meas``.
 
 :func:`compose_modalities` builds the active set the session produces and
-validates the configured perception pipeline is order-consistent;
+validates that the perception pipeline is order-consistent;
 :func:`check_required` is the fail-fast: a session whose
 declared required modality is produced by nobody never starts.
 """

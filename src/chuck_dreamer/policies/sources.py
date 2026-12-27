@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any, cast
 
 import numpy as np
-from omegaconf import OmegaConf
 
 from ..policy import Action
 from .modalities import RuntimeObservation
@@ -19,30 +18,15 @@ def _start_qpos(scene_or_q0: Any) -> np.ndarray:
   return np.asarray(scene_or_q0, dtype=np.float64)
 
 
-def _param(value: Any) -> Any:
-  """Normalize one registry ``params`` value: unwrap OmegaConf, keep scalars.
-
-  These policies are constructed straight from ``policies.policy.params``, so a
-  per-joint YAML list arrives as a ``ListConfig`` rather than a sequence numpy
-  understands. Scalars pass through untouched so the broadcast-to-joint-count
-  path in :class:`SineSweep` still works.
-  """
-  if OmegaConf.is_config(value):
-    return np.asarray(OmegaConf.to_container(value, resolve=True), dtype=np.float64)
-  return value
-
-
 class GoToPose:
   """Linearly interpolate from the reset pose to ``q_goal`` over ``duration_s``.
 
   Holds ``q_goal`` once ``t >= duration_s``. ``q_goal`` may be a per-joint
   list/array, or ``None`` to mean "wherever :meth:`reset` anchors us" — the
-  runner resets with the arm's home pose, so ``q_goal: null`` is how config says
-  "go to home".
+  runner resets with the arm's home pose, so that is "go to home".
   """
 
   def __init__(self, q_goal: Any = None, duration_s: float = 3.0) -> None:
-    q_goal = _param(q_goal)
     self._q_goal: np.ndarray | None = (
       None if q_goal is None else np.asarray(q_goal, dtype=np.float64))
     if duration_s <= 0:
@@ -118,10 +102,9 @@ class SineSweep:
     phase: float | np.ndarray = 0.0,
     center: np.ndarray | None = None,
   ) -> None:
-    self._amp = np.asarray(_param(amplitude), dtype=np.float64)
-    self._freq = np.asarray(_param(freq_hz), dtype=np.float64)
-    self._phase = np.asarray(_param(phase), dtype=np.float64)
-    center = _param(center)
+    self._amp = np.asarray(amplitude, dtype=np.float64)
+    self._freq = np.asarray(freq_hz, dtype=np.float64)
+    self._phase = np.asarray(phase, dtype=np.float64)
     self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64)
     self._center: np.ndarray | None = self._center_cfg
 
@@ -178,7 +161,7 @@ class PoseSequence:
     profile: str = "minjerk",
     repeats: int = 1,
   ) -> None:
-    raw = np.asarray(_param(poses), dtype=np.float64)
+    raw = np.asarray(poses, dtype=np.float64)
     if raw.ndim == 1:
       raw = raw[None, :]
     if raw.ndim != 2 or raw.shape[0] == 0:
@@ -316,7 +299,6 @@ class FigureEight:
       raise ValueError("period_s must be positive; width_m, height_m, ramp_s non-negative")
     self._w, self._h, self._period, self._ramp = float(width_m), float(height_m), float(period_s), float(ramp_s)
     self._axes                                 = self._AXES[plane]
-    center                                     = _param(center)
     self._center_cfg = None if center is None else np.asarray(center, dtype=np.float64).reshape(3)
     self._center: np.ndarray | None = None
     self._fk_model, self._dq_dir = fk_model, dq_dir

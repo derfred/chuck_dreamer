@@ -8,7 +8,7 @@
 #                       (see each group's _group.yaml for where it mounts)
 #   2. a profile        -p <name>: configs/profiles/<name>.yaml
 #   3. -c files         whole-tree overlays, in the order given
-#   4. CLI shortcuts    --policy, --duration, ...
+#   4. CLI shortcuts    options of the command
 #   5. -o overrides     -o key.path=value
 #
 # Group choices come from each group's default, then the profile, then the

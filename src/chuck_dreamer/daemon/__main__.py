@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import Daemon, DaemonError
-
-SOCKET = "/tmp/chuckd.sock"
+from .protocol import SOCKET
 
 
 def describe(status: dict[str, Any]) -> str:

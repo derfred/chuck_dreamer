@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omegaconf import OmegaConf
 
 from chuck_dreamer.policies.modalities import RuntimeObservation
 from chuck_dreamer.policy import Action
@@ -128,31 +127,12 @@ def test_reset_rejects_scene_without_qpos():
   with pytest.raises(ValueError, match="joint_initial_qpos"):
     p.reset(scene)
 
-# -- constructed straight from config ----------------------------------------
-
-
-def test_params_accept_omegaconf_lists():
-  """Constructors are fed ``policies.policy.params`` verbatim, so a per-joint
-  YAML list arrives as a ListConfig, not a sequence numpy understands."""
-  params = OmegaConf.create({"amplitude": [1.0, 2.0], "freq_hz": 0.5,
-                             "phase": [0.0, np.pi / 2]})
-  p = SineSweep(amplitude=params.amplitude, freq_hz=params.freq_hz,
-                phase=params.phase)
-  p.reset(np.zeros(2))
-  # joint 0 at t=0 sits at center; joint 1 is a quarter period ahead -> at peak.
-  np.testing.assert_allclose(p.target_at(0.0), [0.0, 2.0], atol=1e-12)
-
-
-def test_go_to_pose_accepts_omegaconf_goal():
-  cfg = OmegaConf.create({"q_goal": [1.0, 2.0]})
-  p = GoToPose(q_goal=cfg.q_goal, duration_s=1.0)
-  p.reset(np.zeros(2))
-  np.testing.assert_allclose(p.target_at(1.0), [1.0, 2.0])
+# -- without parameters -----------------------------------------------------
 
 
 @pytest.mark.parametrize("factory", [GoToPose, SineSweep, ManualPolicy])
 def test_constructs_with_no_params(factory):
-  """`target:` with no `params:` must construct -- every parameter has a default."""
+  """Every parameter has a default."""
   policy = factory()
   policy.reset(np.zeros(3))
   assert policy.act(_obs(0.1, n=3)).q.shape == (3,)
@@ -211,8 +191,8 @@ def test_pose_sequence_absolute_without_return_and_linear():
   np.testing.assert_allclose(p.target_at(3.5), [0.0])
 
 
-def test_pose_sequence_accepts_omegaconf_and_rejects_bad_input():
-  p = PoseSequence(poses=OmegaConf.create([[0.1, 0.2]]))
+def test_pose_sequence_rejects_bad_input():
+  p = PoseSequence(poses=[[0.1, 0.2]])
   p.reset(np.zeros(2))
   assert isinstance(p.act(_obs(0.0, n=2)), Action)
   with pytest.raises(ValueError):

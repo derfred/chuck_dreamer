@@ -10,7 +10,7 @@ import pytest
 
 from chuck_dreamer.daemon import DaemonError
 
-from ..chuckd import Chuckd, wait_until
+from ..chuckd import ROOT, Chuckd, wait_until
 from ..sim_arm import SimArm
 from .test_recordings import Recording
 
@@ -58,7 +58,7 @@ def wait_until_at(rig, q) -> None:
 
 
 def test_the_arm_follows_the_leader(follower, leader):
-  driving = follower.drive("--policy", "manual", "--rate", "25", options=["policies.logging.prefix=teleop"])
+  driving = follower.drive(ROOT / "examples/follow_leader.py")
   # Further apart than the arm can go at once: its own limits hold, not the hand's.
   poses = [follower.pose(pan=0.6, wrist=-0.4), follower.pose(pan=-0.3, elbow=-0.4, jaw=0.9), follower.pose()]
   for pose in poses:
@@ -76,7 +76,7 @@ def test_the_arm_follows_the_leader(follower, leader):
 @pytest.mark.parametrize("cut", ["plug", "power"])
 def test_a_lost_leader_stops_the_arm_until_it_is_back(follower, leader, cut):
   leader.move(follower.pose(pan=0.5))
-  driving = follower.drive("--policy", "manual", "--no-log")
+  driving = follower.drive("run(ManualPolicy())", "--no-log")
   wait_until_at(follower, follower.pose(pan=0.5))
   getattr(leader.sim, cut)(False)
   wait_until(lambda: follower.operator.status()["leader"]["trouble"], "the daemon to notice")
@@ -97,27 +97,19 @@ def test_only_who_needs_the_leader_is_refused_without_it(follower, leader):
   wait_until(lambda: "leader" in follower.operator.observe().missing, "the leader to fall silent")
   with pytest.raises(DaemonError, match="leader does not answer"):
     follower.operator.session("teleop", rate_hz=10, modalities=["joints", "leader"])
-  follower.drive("--policy", "sine_sweep", "--duration", "1", "--no-log").ends()
+  follower.drive("run(SineSweep())", "--duration", "1", "--no-log").ends()
 
 
-def test_a_policy_can_bring_a_leader_of_its_own(rig, tmp_path):
+def test_a_policy_can_bring_a_leader_of_its_own(rig):
   """Such as a scripted one, or one on the computer of the policy."""
   goal   = rig.pose(pan=0.4, roll=0.5)
-  config = tmp_path / "script.yaml"
-  config.write_text(f"""
-policies:
-  duration_s: 4.0
-  leader:
-    enabled: true
-    target: "chuck_dreamer.policies.teleop:ScriptedLeaderReader"
-    params: {{waypoints: [{rig.home.tolist()}, {goal.tolist()}], durations: 1.5}}
-""")
-  rig.drive("--policy", "manual", "--no-log", config=config).ends()
+  leader = f"ScriptedLeaderReader([{rig.home.tolist()}, {goal.tolist()}], durations=1.5)"
+  rig.drive(f"run(ManualPolicy(), leader={leader}, duration_s=4)", "--no-log").ends()
   np.testing.assert_allclose(rig.watch.wait_for_rest().q, goal, atol=2 * rig.within)
 
 
 def test_without_a_leader_there_is_no_teleoperation(rig):
-  assert "a leader is needed" in rig.drive("--policy", "manual", "--no-log").ends(1)
+  assert "a leader is needed" in rig.drive("run(ManualPolicy())", "--no-log").ends(1)
   rig.assert_never_moved(rig.home)
 
 

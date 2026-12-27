@@ -59,12 +59,10 @@ def load_composed(
     6. ``overrides`` (``-o key=value`` flags).
 
   ``config_dirs`` are searched for groups and profiles before ``configs/``
-  (as is ``$CHUCK_CONFIG_PATH``). A key no base file defines is an error,
-  outside the free-form component params.
+  (as is ``$CHUCK_CONFIG_PATH``). A key no base file defines is an error.
 
   Afterwards ``cfg.training.data.warmup_source`` and ``cfg.eval.source`` are
-  ``list[dict]`` with ``path``, ``format``, ``num_episodes`` per entry, and
-  ``policies.perception`` is an ordered list.
+  ``list[dict]`` with ``path``, ``format``, ``num_episodes`` per entry.
   """
   if config_path is None:
     configs: list[str] = []
