@@ -87,17 +87,46 @@ uv run python examples/go_to_pose.py 0 -0.6 0.6 1.2 0 0.3 --duration 10 --no-log
 
 - Every script has the options `--socket`, `--token-file`, `--images`, `--safety`,
   `--camera`, `--rate`, `--duration` and `--no-log`, which win over what it gives
-  `run`. For options of its own it adds them to `arguments()`, as
-  `examples/go_to_pose.py` does. Without `--socket` or `$CHUCKD_SOCKET` the daemon
-  is the one on this computer.
+  `run`, and those of the survey below. For options of its own it adds them to
+  `arguments()`, as `examples/go_to_pose.py` does. Without `--socket` or
+  `$CHUCKD_SOCKET` the daemon is the one on this computer.
 - A policy is a class with `reset(q)` and `act(obs) -> Action`
   (`src/chuck_dreamer/policy.py`).
 - One that sends the tip's position instead of joints says so with an attribute
   `action_space`, as in the table below.
 - An attribute `requires` names what it needs beyond joints and tip: a modality of
   the daemon, `image` for the only or the chosen camera, or what a module in
-  `run(..., perception=[...])` makes. While something needed is missing, the policy
-  is not asked and the arm holds.
+  `run(..., perception=[...])` makes; `a|b` for the first of these there is. While
+  something required is missing, the policy is not asked and the arm holds.
+  `prefers` names what it takes if there is one, and goes on without.
+- A `Survey` lets the script choose from what the daemon offers before it makes
+  the policy, and decide itself what to do when something is not there:
+
+  ```python
+  with Survey() as survey:
+    wrist = survey.prefer("camera/wrist")                    # None if there is none
+    front = survey.require("camera/front")                   # or it raises Unsupported
+    space = survey.prefer_action_space("cartesian/table", "cartesian/arm") or "joints"
+    if survey.profile.workspace is None:
+      raise Unsupported(f"not without a box, and {survey.profile.name} has none")
+    survey.run(Grasp(camera=wrist or front, action_space=space))
+  ```
+
+  Each `prefer...` (`prefer`, `prefer_action_space`, `prefer_profile`) gives the
+  first of its arguments there is, or None; each `require...` the same, or raises
+  `Unsupported` with the reason, which in `with` ends the script with it.
+  `survey.why_not(name)` says why something is not there, `survey.robot` is all the
+  daemon offers: `arm` (joints, limits, home, rest), `modalities` (shape, unit,
+  frame, rate, and `trouble` if there is none at the moment), `cameras`,
+  `action_spaces` and `profiles`. `use_perception`, `use_leader` and `use_camera`
+  say where modalities come from. What is required, the policy is never asked
+  without; what is preferred, it is given when there is one.
+  The command line has the last word: `--without` hides a modality, `--action-space`,
+  `--safety` and `--camera` replace what the script asks for, `--require` and
+  `--prefer` add to it, and `--dry-run` says what would be asked of the daemon, and
+  moves nothing. A policy may refuse a profile, but cannot choose one: that is for
+  the script and `--safety`. `python -m chuck_dreamer.daemon info` shows what the
+  daemon offers.
 - The recording has the script and its command line.
 
 ## From another computer

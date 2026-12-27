@@ -100,6 +100,7 @@ def test_a_policy_steers_by_what_it_sees(cam_rig, scene):
 
 
 def test_the_daemon_tells_what_its_cameras_offer(cam_rig):
+  assert cam_rig.operator.robot.cameras["front"].trouble is None
   about = cam_rig.operator.info["modalities"][FRONT]
   assert about["shape"] == [HEIGHT, WIDTH, 3] and about["dtype"] == "u8"
   assert about["rate_hz"] == 30 and about["description"] == "the table, from the front"
@@ -183,6 +184,8 @@ def test_a_policy_is_told_when_it_cannot_see(cam_rig, scene, make_scene, failure
   assert time.monotonic() - failed < STALE_AFTER_S + 0.3
   camera = wait_until(lambda: (c := cam_rig.operator.status()["cameras"][FRONT])["trouble"] and c, "a reason")
   assert camera["age_s"] > STALE_AFTER_S
+  with cam_rig.chuckd.connect() as newcomer:
+    assert newcomer.robot.cameras["front"].trouble
   with pytest.raises(DaemonError, match="no image"):
     cam_rig.operator.session("late", rate_hz=10, modalities=["joints", FRONT])
 

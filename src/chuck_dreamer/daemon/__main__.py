@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import Daemon, DaemonError
+from . import Daemon, DaemonError, Robot
 from .protocol import SOCKET
 
 
@@ -53,7 +53,7 @@ def parser() -> argparse.ArgumentParser:
   ap.add_argument("--json", action="store_true", help="print the daemon's answer as it is")
   sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
   sub.add_parser("status", help="how the arm is, and who drives it")
-  sub.add_parser("info", help="what the daemon offers to policies, as JSON")
+  sub.add_parser("info", help="what the daemon offers to policies")
   sub.add_parser("pause", help="brake and hold; the policy goes on after resume")
   sub.add_parser("resume", help="let a paused policy go on")
   sub.add_parser("end", help="end the session, whoever holds it")
@@ -106,8 +106,10 @@ def main(argv: list[str] | None = None) -> int:
   except OSError as e:
     print(f"no daemon on {args.socket}: {e}", file=sys.stderr)
     return 2
-  if args.json or args.command == "info":
+  if args.json:
     print(json.dumps(answer, indent=2))
+  elif args.command == "info":
+    print(Robot.from_info(answer).describe())
   elif args.command == "reload":
     print("changed: " + (", ".join(answer["changed"]) or "nothing"))
   else:

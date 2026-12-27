@@ -70,7 +70,12 @@ LEADER_QPOS = "leader_qpos"
 _BASE_MODALITIES = frozenset({T, Q_MEAS})
 
 
-class ModalityError(ValueError):
+class Unsupported(ValueError):
+  """This policy cannot run on this robot: what the ``require...`` methods of a
+  :class:`~chuck_dreamer.policies.Survey` raise, and scripts may too."""
+
+
+class ModalityError(Unsupported):
   """A required modality is unproduced, or a pipeline consume is unsatisfiable."""
 
 

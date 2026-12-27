@@ -42,6 +42,30 @@ class LookAtBar:
     return Action(obs, q=q)
 
 
+class Settler(LookAtBar):
+  """Goes to a place, and opens the jaw so far."""
+
+  action_space = "cartesian/arm"
+  requires     = ("tip/arm",)
+
+  def __init__(self, place, jaw: float) -> None:
+    self.place, self.jaw = np.asarray(place), jaw
+
+  def act(self, obs) -> Action:
+    assert "tip/arm" in obs.modalities
+    return Action(obs, arm_pos=self.place, jaw=self.jaw)
+
+
+class Glance(LookAtBar):
+  """Says whether it sees the front camera, and stays where it is."""
+
+  requires = ()
+
+  def act(self, obs) -> Action:
+    print("sees", "camera/front" in obs.modalities, flush=True)
+    return Action(obs, q=self.start)
+
+
 class Mislabelled(LookAtBar):
   """Says it sends the position of the tip, but sends joints."""
 

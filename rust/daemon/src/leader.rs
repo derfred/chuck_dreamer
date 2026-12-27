@@ -94,6 +94,7 @@ impl Leader {
             frame: None,
             rate_hz: self.cfg.rate_hz,
             description: "joint positions of the leader arm, in the order of arm.joints".into(),
+            trouble: self.trouble(clock::monotonic()),
         }
     }
 
@@ -106,6 +107,15 @@ impl Leader {
             age_s,
             value: Sent::Array(Arc::new(Array::vector(q))),
         })
+    }
+
+    /// Why there is no pose, if there is none.
+    pub fn trouble(&self, now: f64) -> Option<String> {
+        if self.sample(now).is_some() {
+            return None;
+        }
+        let trouble = self.latest().trouble.clone();
+        Some(trouble.unwrap_or_else(|| "its last pose is too old".into()))
     }
 
     pub fn status(&self) -> SourceStatus {

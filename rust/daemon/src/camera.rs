@@ -154,6 +154,7 @@ impl Camera {
             rate_hz: self.cfg.fps,
             description: (self.cfg.description.clone())
                 .unwrap_or_else(|| "image, rows from the top".into()),
+            trouble: self.trouble(clock::monotonic()),
         }
     }
 
@@ -162,6 +163,15 @@ impl Camera {
         let latest = self.latest();
         let frame = latest.frame.as_ref()?;
         (frame.age(now) <= self.cfg.stale_after_s).then(|| Arc::clone(frame))
+    }
+
+    /// Why there is no frame, if there is none.
+    pub fn trouble(&self, now: f64) -> Option<String> {
+        if self.frame(now).is_some() {
+            return None;
+        }
+        let trouble = self.latest().trouble.clone();
+        Some(trouble.unwrap_or_else(|| "its last image is too old".into()))
     }
 
     pub fn status(&self) -> SourceStatus {

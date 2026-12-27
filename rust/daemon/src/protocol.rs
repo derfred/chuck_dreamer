@@ -302,6 +302,8 @@ pub struct ArmInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProfileInfo {
+    /// What it is for.
+    pub description: Option<String>,
     pub max_velocity: Vec<f64>,
     pub max_acceleration: Vec<f64>,
     pub policy_timeout_s: f64,
@@ -329,6 +331,8 @@ pub struct Modality {
     pub frame: Option<&'static str>,
     pub rate_hz: f64,
     pub description: String,
+    /// Why there is none at the moment.
+    pub trouble: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

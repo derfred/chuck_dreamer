@@ -245,6 +245,16 @@ class Policy(Protocol):
   type is deliberately open: sim hands over a ``SceneConfig``, the runner of
   the daemon a joint vector (the arm's home pose). Implementations accept the forms
   they support -- see ``policies.sources._start_qpos``, which takes either.
+
+  On the arm a policy may also have:
+
+  * ``requires``, the modalities without which it is not asked, besides joints
+    and tip; ``"a|b"`` for one of them.
+  * ``prefers``, those it takes if the robot has them, and goes on without.
+  * ``action_space``, if it is not ``"joints"``.
+
+  What else depends on the robot is for the script to find out with a
+  :class:`~chuck_dreamer.policies.Survey`, and to give the policy as it sees fit.
   """
   def reset(self, start: Any) -> None: ...
   def act(self, obs: Any) -> "Action": ...

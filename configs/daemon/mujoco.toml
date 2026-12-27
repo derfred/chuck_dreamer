@@ -32,6 +32,7 @@ dir = "../../runtime_logs/rrd"
 default = "careful"
 
 [safety.profiles.careful]
+description = "inside a box over the table"
 max_velocity = 1.0
 max_acceleration = 3.0
 policy_timeout_s = 0.5

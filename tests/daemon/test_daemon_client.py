@@ -33,6 +33,19 @@ def test_discovery_names_what_a_session_can_ask_for(sock):
       assert 0 <= obs.age_s[name] < 1
 
 
+def test_the_robot_is_what_the_daemon_offers(sock):
+  with Daemon(sock) as daemon:
+    robot = daemon.robot
+  assert robot.arm.joints[-1] == "gripper" and robot.arm.upper[-1] == 1.75
+  assert robot.modalities["tip/arm"].shape == (3,) and robot.modalities["tip/arm"].frame == "arm"
+  assert robot.cameras == {} and robot.action_spaces == ("joints", "cartesian/arm")
+  assert robot.profile is robot.profiles["careful"] and robot.profile.description == "slow, inside the box"
+  np.testing.assert_array_equal(robot.profile.workspace.upper, [0.45, 0.20, 0.30])
+  assert robot.profiles["unboxed"].workspace is None
+  with pytest.raises(ValueError):
+    robot.arm.home[0] = 1
+
+
 def test_the_reported_tip_is_the_one_of_the_python_model(sock):
   pytest.importorskip("pinocchio")
   from chuck_dreamer.common.fk import FK
