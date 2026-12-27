@@ -6,7 +6,6 @@ import logging
 
 import numpy as np
 
-from chuck_dreamer.policies import Unsupported
 from chuck_dreamer.policy import Action
 
 
@@ -46,19 +45,27 @@ class LookAtBar:
 
 
 class Settler(LookAtBar):
-  """Goes, by what the robot offers, to the middle of the box, or not at all."""
+  """Goes to a place, and opens the jaw so far."""
 
-  def setup(self, robot) -> None:
-    if robot.profile.workspace is None:
-      raise Unsupported(f"not without a box, and {robot.profile.name} has none")
-    self.requires     = ("tip/arm",)
-    self.action_space = "cartesian/arm"
-    self.middle       = (robot.profile.workspace.lower + robot.profile.workspace.upper) / 2
-    self.jaw          = robot.arm.upper[-1] / 2
+  action_space = "cartesian/arm"
+  requires     = ("tip/arm",)
+
+  def __init__(self, place, jaw: float) -> None:
+    self.place, self.jaw = np.asarray(place), jaw
 
   def act(self, obs) -> Action:
     assert "tip/arm" in obs.modalities
-    return Action(obs, arm_pos=self.middle, jaw=self.jaw)
+    return Action(obs, arm_pos=self.place, jaw=self.jaw)
+
+
+class Glance(LookAtBar):
+  """Says whether it sees the front camera, and stays where it is."""
+
+  requires = ()
+
+  def act(self, obs) -> Action:
+    print("sees", "camera/front" in obs.modalities, flush=True)
+    return Action(obs, q=self.start)
 
 
 class Talker(LookAtBar):
