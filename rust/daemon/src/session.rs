@@ -2,7 +2,7 @@
 //!
 //! At most one client holds a session, and only a session has the arm in
 //! `normal` mode: between sessions it is braked, and holds, unless somebody sends
-//! it home or to its ready pose, which it goes to by itself. Every look at the
+//! it home or to its rest pose, which it goes to by itself. Every look at the
 //! state goes through [`Daemon::state`], which first ends a session that an
 //! e-stop, from wherever, or a silent client has made void. So nobody acts on
 //! one that should be over.
@@ -57,7 +57,7 @@ pub struct View {
     lower: Joints,
     upper: Joints,
     home: Joints,
-    ready: Joints,
+    rest: Joints,
     q: Vec<f64>,
     load: Option<Vec<f64>>,
     temp: Option<Vec<f64>>,
@@ -156,9 +156,9 @@ impl Daemon {
     ) -> Result<Arc<Self>, Error> {
         let recorder = Arc::new(recorder);
         let fk = cfg.fk()?;
-        let [lower, upper, home] =
-            [&cfg.arm.lower, &cfg.arm.upper, &cfg.arm.home].map(|q| positioning(q));
-        let ik = Ik::new(fk.clone(), lower, upper, home);
+        let [lower, upper, rest] =
+            [&cfg.arm.lower, &cfg.arm.upper, &cfg.arm.rest].map(|q| positioning(q));
+        let ik = Ik::new(fk.clone(), lower, upper, rest);
         let profile = cfg.safety.default.clone();
         let limits = cfg.limits(&profile, 1.0 / cfg.control.rate_hz, &fk)?;
         let channel = Arc::new(Channel::default());
@@ -311,8 +311,8 @@ impl Daemon {
                 joints: JOINTS.to_vec(),
                 lower: arm.lower.to_vec(),
                 upper: arm.upper.to_vec(),
-                home: arm.home.to_vec(),
-                ready: arm.ready.to_vec(),
+                home: arm.home().to_vec(),
+                rest: arm.rest.to_vec(),
                 control_rate_hz: rate_hz,
             },
             action_spaces: self.action_spaces(),
@@ -483,7 +483,7 @@ impl Daemon {
             session: id,
             profile: name.clone(),
             q,
-            home: cfg.arm.home.to_vec(),
+            home: cfg.arm.home().to_vec(),
             recording,
         })
     }
@@ -591,8 +591,8 @@ impl Daemon {
             joints: JOINTS,
             lower: cfg.arm.lower,
             upper: cfg.arm.upper,
-            home: cfg.arm.home,
-            ready: cfg.arm.ready,
+            home: *cfg.arm.home(),
+            rest: cfg.arm.rest,
             q: state.q.clone(),
             load: state.load.clone(),
             temp: state.temp.clone(),
@@ -765,8 +765,8 @@ impl Daemon {
             }
             let cfg = self.cfg();
             let q = match r.to {
-                Pose::Home => &cfg.arm.home,
-                Pose::Ready => &cfg.arm.ready,
+                Pose::Home => cfg.arm.home(),
+                Pose::Rest => &cfg.arm.rest,
             };
             let invalid = |e: Error| Fault::new(Code::InvalidConfig, e.to_string());
             let limits = cfg.return_limits().map_err(invalid)?;
