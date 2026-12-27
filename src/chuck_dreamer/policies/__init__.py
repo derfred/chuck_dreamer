@@ -6,11 +6,18 @@ The arm, the cameras and the safety limits are the daemon's (``rust/``), and
     from chuck_dreamer.policies import FigureEight, run
 
     run(FigureEight(width_m=0.1), rate_hz=20)
+
+A :class:`Survey` lets the script choose, first, from what the daemon offers::
+
+    with Survey() as survey:
+      camera = survey.require("camera/wrist", "camera/front")
+      table  = survey.prefer("tip/table")
+      survey.run(Grasp(camera=camera, in_table_frame=table is not None))
 """
 
 from __future__ import annotations
 
-from .drive import Drive, arguments, run
+from .drive import Drive, arguments
 from .modalities import (
   ModalityError,
   RuntimeObservation,
@@ -19,6 +26,7 @@ from .modalities import (
   compose_modalities,
 )
 from .perception import PerceptionModule, PerceptionPipeline
+from .survey import NoDaemon, Plan, Survey, run
 from .sources import FigureEight, GoToPose, ManualPolicy, PoseSequence, SineSweep
 from .teleop import (
   FakeLeaderReader,
@@ -30,6 +38,9 @@ from .teleop import (
 __all__ = [
   "run",
   "arguments",
+  "Survey",
+  "Plan",
+  "NoDaemon",
   "Drive",
   "RuntimeObservation",
   "ModalityError",

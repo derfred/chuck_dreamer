@@ -60,7 +60,10 @@ class PerceptionPipeline:
       m.reset()
 
   def run(self, data: dict[str, np.ndarray], *, t: float) -> dict[str, np.ndarray]:
-    """Fold each module's emits into ``data``, in configured order."""
+    """Fold each module's emits into ``data``, in configured order. A module
+    without what it consumes this time, such as a camera only preferred and now
+    lost, is left out, and so are its emits."""
     for m in self._modules:
-      data.update(m.process(data, t=t))
+      if all(c in data for c in m.consumes):
+        data.update(m.process(data, t=t))
     return data
