@@ -118,9 +118,9 @@ def write_poses(points: list[dict[str, Any]], out: Path) -> None:
       rows = "\n".join("        - [" + ", ".join(f"{v:.4f}" for v in q) + "]" for q in poses)
       path = out.with_name(f"{out.stem}_{name}.yaml")
       path.write_text(f"""# Joint poses found by probe_box.py, rad.
-runtime:
+policies:
   policy:
-    target: "chuck_dreamer.runtime.sources:PoseSequence"
+    target: "chuck_dreamer.policies.sources:PoseSequence"
     params:
       relative: false
       move_s: 6.0

@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 def _as_plain(value: Any) -> Any:
   """Unwrap an OmegaConf node so numpy sees a plain list/scalar.
 
-  Leader params arrive straight from ``runtime.leader.params``, so a YAML
+  Leader params arrive straight from ``policies.leader.params``, so a YAML
   waypoint list is a ``ListConfig`` rather than a sequence numpy understands.
   """
   if OmegaConf.is_config(value):
@@ -141,7 +141,7 @@ class LerobotLeaderReader:
         sorted(ignored))
     if not port:
       raise ValueError(
-        "LerobotLeaderReader needs runtime.leader.params.port")
+        "LerobotLeaderReader needs policies.leader.params.port")
     return cls(
       port=port, jaw_lower=jaw_lower, jaw_upper=jaw_upper,
       calibration_id=calibration_id, use_degrees=use_degrees,
@@ -195,7 +195,7 @@ class ScriptedLeaderReader:
   the follower-order radian convention — from a script instead of a human arm,
   so pre-programmed motions exercise exactly the code a real leader would.
   (To move the arm without involving the leader at all, a scripted
-  :class:`~chuck_dreamer.policy.Policy` in :mod:`chuck_dreamer.runtime.sources`
+  :class:`~chuck_dreamer.policy.Policy` in :mod:`chuck_dreamer.policies.sources`
   is the simpler tool.)
 
   ``waypoints`` is a list of follower-ordered radian poses, shape ``(n,)`` each.
@@ -309,7 +309,7 @@ class ScriptedLeaderReader:
         sorted(ignored))
     if waypoints is None:
       raise ValueError(
-        "ScriptedLeaderReader needs runtime.leader.params.waypoints: a list of "
+        "ScriptedLeaderReader needs policies.leader.params.waypoints: a list of "
         "follower-ordered radian joint vectors")
     return cls(waypoints, durations=durations, loop=loop)
 

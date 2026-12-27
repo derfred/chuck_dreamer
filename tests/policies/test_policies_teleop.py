@@ -17,9 +17,9 @@ from omegaconf import OmegaConf
 
 from chuck_dreamer.config import load_config
 from chuck_dreamer.daemon.drive import build_leader, from_config
-from chuck_dreamer.runtime.modalities import RuntimeObservation
-from chuck_dreamer.runtime.sources import ManualPolicy
-from chuck_dreamer.runtime.teleop import (
+from chuck_dreamer.policies.modalities import RuntimeObservation
+from chuck_dreamer.policies.sources import ManualPolicy
+from chuck_dreamer.policies.teleop import (
   FakeLeaderReader,
   LerobotLeaderReader,
   ScriptedLeaderReader,
@@ -371,8 +371,8 @@ def test_lerobot_reader_returns_none_if_it_never_succeeded(stub_lerobot):
 
 
 def _leader(target: str, **params):
-  return load_config(overrides=["runtime.leader.enabled=true", f"runtime.leader.target=chuck_dreamer.runtime.teleop:{target}",
-                                *(f"runtime.leader.params.{k}={v}" for k, v in params.items())])
+  return load_config(overrides=["policies.leader.enabled=true", f"policies.leader.target=chuck_dreamer.policies.teleop:{target}",
+                                *(f"policies.leader.params.{k}={v}" for k, v in params.items())])
 
 
 def test_there_is_no_leader_unless_enabled():
