@@ -1,4 +1,4 @@
-"""Swing every joint gently around the rest pose, until Ctrl-C."""
+"""Swing every joint gently around the home pose, until Ctrl-C."""
 
 from chuck_dreamer.policies import SineSweep, run
 

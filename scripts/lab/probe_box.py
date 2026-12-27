@@ -15,7 +15,7 @@ wherever you leave it, unless you say ``--stay-limp``.
                                 wall goes --clearance inside the worst touch.
             in [note]           a point the task must reach: checked to be in
                                 the box, and out of the slowdown margin.
-            home                the tip at the rest pose, to see if it needs a
+            rest                the tip at the rest pose, to see if it needs a
                                 funnel.
             (empty)             where the tip is, without keeping it.
             undo                forget the last point.
@@ -90,7 +90,7 @@ def report(points: list[dict[str, Any]], clearance: float, margin: float, funnel
     if point["tag"] == "in":
       state = "OUTSIDE" if gap < 0 else "in the slowdown margin" if gap < margin else "fine"
       out.append(f"in {point['note'] or '-'}: {state}, {gap * 1000:+.0f} mm to the nearest wall")
-    elif point["tag"] == "home":
+    elif point["tag"] == "rest":
       needs_funnel = gap < 0
 
   corner = lambda p: "[" + ", ".join(f"{v:.3f}" for v in p) + "]"     # noqa: E731
@@ -155,7 +155,7 @@ def record(daemon: Daemon, args: argparse.Namespace) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"points": points}, indent=1))
 
-  print("x- x+ y- y+ z- z+ | in [note] | home | undo | box | q    (empty: show the tip)")
+  print("x- x+ y- y+ z- z+ | in [note] | rest | undo | box | q    (empty: show the tip)")
   while True:
     try:
       tag, _, note = input("tag> ").strip().partition(" ")
@@ -173,7 +173,7 @@ def record(daemon: Daemon, args: argparse.Namespace) -> None:
         print(f"  forgot {gone['tag']} {mm(gone['tip'])}")
         save()
       continue
-    if tag not in ("", "in", "home", *WALLS):
+    if tag not in ("", "in", "rest", *WALLS):
       print(f"  no tag {tag!r}")
       continue
     tip, joints, wandered = measure(daemon, 0.5)
