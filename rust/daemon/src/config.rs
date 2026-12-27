@@ -88,12 +88,10 @@ fn idle_timeout_s() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub driver: Driver,
-    /// The rest pose; `ready` if not given.
-    #[serde(default = "not_given")]
-    pub home: Joints,
-    /// Where work starts from; `home` if not given.
-    #[serde(default = "not_given")]
-    pub ready: Joints,
+    /// A safe pose, in which the arm can go limp without support.
+    pub rest: Joints,
+    /// Where an experiment starts; `rest` if not given.
+    home: Option<Joints>,
     pub lower: Joints,
     pub upper: Joints,
     pub urdf: PathBuf,
@@ -103,15 +101,10 @@ pub struct Arm {
     /// Where the table is: the file that `extract-table-to-arm` keeps, or one
     /// like it. Without it there are no table coordinates.
     pub table: Option<PathBuf>,
-    /// Where the fake arm is when the daemon starts; home if not given.
+    /// Where the fake arm is when the daemon starts; `rest` if not given.
     pub fake_start: Option<Joints>,
     /// For the driver `feetech`, and only for that.
     pub feetech: Option<Servos>,
-}
-
-/// Not a pose. Replaced when the config is read.
-fn not_given() -> Joints {
-    [f64::NAN; JOINTS.len()]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -409,6 +402,10 @@ fn parse_table(text: &str) -> Result<Isometry3<f64>, Error> {
 }
 
 impl Arm {
+    pub fn home(&self) -> &Joints {
+        self.home.as_ref().unwrap_or(&self.rest)
+    }
+
     /// From arm to table coordinates, if the daemon knows them.
     pub fn table(&self) -> Result<Option<Isometry3<f64>>, Error> {
         let Some(path) = &self.table else {
@@ -458,7 +455,7 @@ impl Default for Control {
 pub struct Safety {
     /// The profile in force until a session names another.
     pub default: String,
-    /// How fast the arm goes home or to its ready pose by itself, rad/s.
+    /// How fast the arm goes home or to its rest pose by itself, rad/s.
     #[serde(default = "return_velocity")]
     pub return_velocity: PerJoint,
     pub profiles: BTreeMap<String, Profile>,
@@ -543,9 +540,9 @@ pub struct WorkspaceBox {
 
 impl WorkspaceBox {
     /// Where the corridor leaves the box, if there is one.
-    fn face(&self, home: &Vector3<f64>) -> Result<Option<Face>, Error> {
+    fn face(&self, rest: &Vector3<f64>) -> Result<Option<Face>, Error> {
         let Some(named) = &self.funnel_face else {
-            return Ok(Face::towards(self.lower, self.upper, home));
+            return Ok(Face::towards(self.lower, self.upper, rest));
         };
         if self.funnel_m.is_none() {
             return Err("funnel_face does nothing without funnel_m".into());
@@ -554,31 +551,31 @@ impl WorkspaceBox {
             "no face {named:?}; there are x-, x+, y-, y+, z-, z+"
         ))?;
         // A rest pose inside needs no corridor, whatever its face would be.
-        Ok(Face::towards(self.lower, self.upper, home).map(|_| face))
+        Ok(Face::towards(self.lower, self.upper, rest).map(|_| face))
     }
 
-    /// `home`: the tip at the rest pose, which has to be inside.
-    fn pieces(&self, home: &Vector3<f64>) -> Result<Vec<ConvexPiece>, Error> {
+    /// `rest`: the tip at the rest pose, which has to be inside.
+    fn pieces(&self, rest: &Vector3<f64>) -> Result<Vec<ConvexPiece>, Error> {
         let only_box = ConvexPiece::from_box(self.lower, self.upper)?;
         if let Some(radius) = self.funnel_m {
             positive("funnel_m", radius)?;
         }
-        let Some(face) = self.face(home)? else {
+        let Some(face) = self.face(rest)? else {
             return Ok(vec![only_box]);
         };
         let Some(radius) = self.funnel_m else {
             return Err(format!(
-                "at arm.home the tip is at [{:.3}, {:.3}, {:.3}], beyond the face {} of the box. \
+                "at arm.rest the tip is at [{:.3}, {:.3}, {:.3}], beyond the face {} of the box. \
                  Make the box larger, or set funnel_m for a corridor to it",
-                home.x,
-                home.y,
-                home.z,
+                rest.x,
+                rest.y,
+                rest.z,
                 face.name()
             )
             .into());
         };
         Ok(ConvexPiece::box_with_corridor(
-            self.lower, self.upper, face, home, radius,
+            self.lower, self.upper, face, rest, radius,
         )?)
     }
 }
@@ -696,13 +693,6 @@ impl Config {
 
     pub fn parse(text: &str, dir: &Path) -> Result<Self, Error> {
         let mut cfg: Self = toml::from_str(text)?;
-        let given = |pose: &Joints| !pose[0].is_nan();
-        match (given(&cfg.arm.home), given(&cfg.arm.ready)) {
-            (true, false) => cfg.arm.ready = cfg.arm.home,
-            (false, true) => cfg.arm.home = cfg.arm.ready,
-            (false, false) => return Err("arm.ready is missing".into()),
-            (true, true) => {}
-        }
         cfg.server.socket = dir.join(&cfg.server.socket);
         cfg.arm.urdf = dir.join(&cfg.arm.urdf);
         if let Some(servos) = &mut cfg.arm.feetech {
@@ -739,8 +729,8 @@ impl Config {
             leader.check(servos)?;
         }
         let poses = [
-            ("home", Some(&arm.home)),
-            ("ready", Some(&arm.ready)),
+            ("rest", Some(&arm.rest)),
+            ("home", arm.home.as_ref()),
             ("fake_start", arm.fake_start.as_ref()),
         ];
         for (name, pose) in poses {
@@ -772,9 +762,9 @@ impl Config {
             let limits = self
                 .limits(name, 1.0 / self.control.rate_hz, &fk)
                 .map_err(within)?;
-            let by = limits.safety().outside_by(&arm.ready);
+            let by = limits.safety().outside_by(arm.home());
             if by > 0.0 {
-                let message = format!("at arm.ready the tip is {by:.3} m outside the box");
+                let message = format!("at arm.home the tip is {by:.3} m outside the box");
                 return Err(within(message.into()).into());
             }
         }
@@ -853,7 +843,7 @@ impl Config {
         }
     }
 
-    /// Those for the arm's own way home. They have no box.
+    /// Those for the arm's own way to a pose. They have no box.
     pub fn return_limits(&self) -> Result<MotionLimits, Error> {
         let v_max = self.safety.return_velocity.values();
         let a_max = vec![RETURN_ACCELERATION; v_max.len()];
@@ -881,7 +871,7 @@ impl Config {
             Workspace::Unbounded(Unbounded::None) => None,
             Workspace::Box(b) => Some(WorkspaceLimiter::new(
                 fk.clone(),
-                b.pieces(&fk.tip(&positioning(&self.arm.home)))?,
+                b.pieces(&fk.tip(&positioning(&self.arm.rest)))?,
                 LimiterConfig {
                     margin_m: b.margin_m,
                     inset_m: b.inset_m,
@@ -944,18 +934,16 @@ mod tests {
     }
 
     #[test]
-    fn home_and_ready_stand_in_for_each_other() {
+    fn home_is_the_rest_pose_unless_given() {
         let cfg = parse(EXAMPLE).unwrap();
-        assert_eq!(cfg.arm.ready, cfg.arm.home);
-        let ready = parse(&EXAMPLE.replace("home  =", "ready =")).unwrap();
-        assert_eq!(
-            (ready.arm.home, ready.arm.ready),
-            (cfg.arm.home, cfg.arm.home)
-        );
-        let line = "home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
-        assert!(error(line, "").contains("arm.ready"));
-        let e = error(line, "ready = [0.0]\n");
-        assert!(e.contains("ready"), "{e}");
+        assert_eq!(cfg.arm.home(), &cfg.arm.rest);
+        let line = "rest  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
+        let home = "home = [0.1, -0.5, 0.8, 0.8, 0.0, 0.3]\n";
+        let both = parse(&EXAMPLE.replace(line, &format!("{line}{home}"))).unwrap();
+        assert_eq!((both.arm.home()[0], both.arm.rest[0]), (0.1, 0.0));
+        // Home does not stand in for the rest pose: it may need support.
+        let e = error(line, home);
+        assert!(e.contains("missing field `rest`"), "{e}");
         let e = error("[safety]\n", "[safety]\nreturn_velocity = 0.0\n");
         assert!(e.contains("return_velocity"), "{e}");
     }
@@ -975,15 +963,15 @@ mod tests {
         assert!(error("rate_hz = 50.0", "rate_hz = 0.0").contains("rate_hz"));
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = 0").contains("careful"));
         assert!(error("policy_timeout_s = 0.5", "policy_timeout_s = nan").contains("careful"));
-        assert!(error("home  = [0.0", "home  = [9.0").contains("shoulder_pan"));
+        assert!(error("rest  = [0.0", "rest  = [9.0").contains("shoulder_pan"));
         assert!(error("\"fake\"", "\"feetech\"").contains("arm.feetech"));
     }
 
     #[test]
     fn a_rest_pose_outside_the_box_needs_a_funnel() {
         let folded = EXAMPLE.replace(
-            "home  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]",
-            "home  = [0.0, -1.57, 1.57, 1.2, 0.0, 0.0]",
+            "rest  = [0.0, -0.5, 0.8, 0.8, 0.0, 0.3]",
+            "rest  = [0.0, -1.57, 1.57, 1.2, 0.0, 0.0]",
         );
         let with = |more: &str| {
             let upper = "upper = [0.45, 0.20, 0.30]";

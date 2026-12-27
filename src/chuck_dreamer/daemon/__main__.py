@@ -64,10 +64,10 @@ def parser() -> argparse.ArgumentParser:
   release.add_argument("estop", type=int, help="its number, from status")
   limp = sub.add_parser("limp", help="take the torque off, to move the arm by hand. IT DROPS: support it")
   limp.add_argument("estop", type=int, nargs="?", help="the number of the e-stop this clears, if there is one")
-  for pose, what in (("home", "rest"), ("ready", "ready")):
-    go = sub.add_parser(pose, help=f"send the arm to its {what} pose, slowly. IT MOVES in any state, box or not, and ends the session")
+  for pose, what in (("home", "home pose, where experiments start"), ("rest", "rest pose, where it can go limp")):
+    go = sub.add_parser(pose, help=f"send the arm to its {what}. IT MOVES, slowly, in any state, box or not, and ends the session")
     go.add_argument("estop", type=int, nargs="?", help="the number of the e-stop this clears, if there is one")
-  sub.add_parser("hold", help="have an arm that is limp, or on its way home, hold the pose it is in")
+  sub.add_parser("hold", help="have an arm that is limp, or going home or to its rest pose, hold the pose it is in")
   sub.add_parser("reload", help="read the config file again; pause the policy first, if there is one")
   return ap
 
@@ -85,7 +85,7 @@ def run(daemon: Daemon, args: argparse.Namespace) -> dict[str, Any]:
       return {"changed": daemon.reload()}
     case "release" | "limp":
       return dict(getattr(daemon, args.command)(args.estop))
-    case "home" | "ready":
+    case "home" | "rest":
       return daemon.return_to(args.command, args.estop)
     case simple:                     # status, pause, resume, hold
       return dict(getattr(daemon, simple)())

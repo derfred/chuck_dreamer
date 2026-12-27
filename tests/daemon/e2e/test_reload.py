@@ -62,7 +62,7 @@ def test_an_arm_found_outside_a_wrong_box_is_freed_by_a_right_one(make_rig):
 @pytest.mark.parametrize("table, values, code, said", [
   ("safety.profiles.careful", {"max_velocity": -1.0}, "invalid_config", "careful"),
   ("safety.profiles.careful", {"max_velocitee": 1.0}, "invalid_config", "max_velocitee"),
-  ("arm", {"home": [0.1, -0.5, 0.8, 0.8, 0.0, 0.3]}, "restart_needed", "arm"),
+  ("arm", {"rest": [0.1, -0.5, 0.8, 0.8, 0.0, 0.3]}, "restart_needed", "arm"),
   ("control", {"rate_hz": 25.0}, "restart_needed", "control.rate_hz"),
   ("safety.profiles.careful.workspace", {"lower": [0.4, -0.2, 0.02], "funnel_m": 0.005}, "invalid_config", ""),
 ])
