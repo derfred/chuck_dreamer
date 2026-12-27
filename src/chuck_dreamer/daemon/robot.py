@@ -19,8 +19,8 @@ class ArmInfo:
   joints: tuple[str, ...]
   lower:  np.ndarray
   upper:  np.ndarray
-  home:   np.ndarray               # its rest pose
-  ready:  np.ndarray               # where work starts from
+  home:   np.ndarray               # where experiments start
+  rest:   np.ndarray               # where it can go limp without support
   control_rate_hz: float
 
 
@@ -84,7 +84,7 @@ class Robot:
     return cls(
       arm=ArmInfo(
         driver=arm["driver"], joints=tuple(arm["joints"]), lower=_vector(arm["lower"]), upper=_vector(arm["upper"]),
-        home=_vector(arm["home"]), ready=_vector(arm["ready"]), control_rate_hz=arm["control_rate_hz"]),
+        home=_vector(arm["home"]), rest=_vector(arm["rest"]), control_rate_hz=arm["control_rate_hz"]),
       modalities={
         name: Modality(name, m["dtype"], tuple(m["shape"]), m["unit"], m["frame"], m["rate_hz"], m["description"], m["trouble"])
         for name, m in info["modalities"].items()},
@@ -93,8 +93,8 @@ class Robot:
   def describe(self) -> str:
     """For people to read."""
     arm  = self.arm
-    rows = [("", "lower", "upper", "home", "ready"),
-            *((name, *(f"{v[i]:.2f}" for v in (arm.lower, arm.upper, arm.home, arm.ready))) for i, name in enumerate(arm.joints))]
+    rows = [("", "lower", "upper", "home", "rest"),
+            *((name, *(f"{v[i]:.2f}" for v in (arm.lower, arm.upper, arm.home, arm.rest))) for i, name in enumerate(arm.joints))]
     out  = [f"arm: {arm.driver}, {arm.control_rate_hz:g} Hz; joints in rad", *_table(rows, numbers=True),
             "", f"action spaces: {', '.join(self.action_spaces)}", "", "modalities:"]
     out += _table([(m.name, "x".join(map(str, m.shape)) + f" {m.dtype}", m.unit, f"{m.rate_hz:g} Hz",

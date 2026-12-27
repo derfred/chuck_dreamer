@@ -237,7 +237,7 @@ fn operate(daemon: &Daemon, button: &str, query: &str) -> Option<Result<Status, 
         "limp" => daemon.limp(Limp { estop }),
         "hold" => daemon.hold(),
         "home" => go(Pose::Home),
-        "ready" => go(Pose::Ready),
+        "rest" => go(Pose::Rest),
         _ => return None,
     })
 }

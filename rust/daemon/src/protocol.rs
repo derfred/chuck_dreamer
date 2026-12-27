@@ -217,14 +217,14 @@ pub struct Return {
 #[serde(rename_all = "snake_case")]
 pub enum Pose {
     Home,
-    Ready,
+    Rest,
 }
 
 impl Pose {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Home => "home",
-            Self::Ready => "ready",
+            Self::Rest => "rest",
         }
     }
 }
@@ -323,11 +323,11 @@ pub struct Discovery {
 pub struct ArmInfo {
     pub driver: &'static str,
     pub joints: Vec<&'static str>,
-    /// Joint bounds, rest pose and the one to start work from, rad.
+    /// Joint bounds, the pose experiments start from and the rest pose, rad.
     pub lower: Vec<f64>,
     pub upper: Vec<f64>,
     pub home: Vec<f64>,
-    pub ready: Vec<f64>,
+    pub rest: Vec<f64>,
     pub control_rate_hz: f64,
 }
 
@@ -370,7 +370,7 @@ pub struct Modality {
 pub struct SessionStarted {
     pub session: u64,
     pub profile: String,
-    /// Where the arm is, and its rest pose, rad.
+    /// Where the arm is, and where experiments start, rad.
     pub q: Vec<f64>,
     pub home: Vec<f64>,
     /// Its name; `None` when nothing is recorded.

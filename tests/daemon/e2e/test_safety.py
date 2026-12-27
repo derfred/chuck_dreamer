@@ -95,16 +95,16 @@ FUNNEL = 0.04
 
 
 def folded(**workspace):
-  return {"arm": {"home": FOLDED}, "safety": {"profiles": {"careful": {"workspace": workspace}}}}
+  return {"arm": {"rest": FOLDED}, "safety": {"profiles": {"careful": {"workspace": workspace}}}}
 
 
 def outside_funnel(rig, tips):
   """How far each tip is outside both the box and the corridor to the rest pose, m."""
   box     = rig.profiles["careful"]["workspace"]
-  home    = FK(ROOT / "assets/urdf/SO101/so101_new_calib.urdf")(FOLDED[:5])
+  rest    = FK(ROOT / "assets/urdf/SO101/so101_new_calib.urdf")(FOLDED[:5])
   face    = [(box["lower"][0], y, z) for y in (box["lower"][1], box["upper"][1])
              for z in (box["lower"][2], box["upper"][2])]
-  cube    = home + FUNNEL * np.array(list(itertools.product((-1, 1), repeat=3)))
+  cube    = rest + FUNNEL * np.array(list(itertools.product((-1, 1), repeat=3)))
   walls   = ConvexHull(np.vstack([face, cube])).equations
   funnel  = (tips @ walls[:, :3].T + walls[:, 3]).max(axis=1)
   return np.minimum(rig.outside(tips), np.maximum(funnel, 0.0))
