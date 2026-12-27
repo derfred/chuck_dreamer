@@ -71,7 +71,8 @@ _BASE_MODALITIES = frozenset({T, Q_MEAS})
 
 
 class Unsupported(ValueError):
-  """This policy cannot run on this robot. For policies to raise in ``setup``."""
+  """This policy cannot run on this robot: what the ``require...`` methods of a
+  :class:`~chuck_dreamer.policies.Survey` raise, and scripts may too."""
 
 
 class ModalityError(Unsupported):

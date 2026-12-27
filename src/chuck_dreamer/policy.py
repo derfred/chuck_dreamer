@@ -248,13 +248,13 @@ class Policy(Protocol):
 
   On the arm a policy may also have:
 
-  * ``setup(robot)``, called once before the session starts, with the
-    :class:`~chuck_dreamer.daemon.Robot` it is to run on. It may set the two
-    below, or raise :class:`~chuck_dreamer.policies.Unsupported`. It sees the
-    safety profiles, but only the script and its user choose one.
   * ``requires``, the modalities without which it is not asked, besides joints
-    and tip.
+    and tip; ``"a|b"`` for one of them.
+  * ``prefers``, those it takes if the robot has them, and goes on without.
   * ``action_space``, if it is not ``"joints"``.
+
+  What else depends on the robot is for the script to find out with a
+  :class:`~chuck_dreamer.policies.Survey`, and to give the policy as it sees fit.
   """
   def reset(self, start: Any) -> None: ...
   def act(self, obs: Any) -> "Action": ...
