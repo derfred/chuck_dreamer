@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -78,10 +78,54 @@ class Calibration:
     return np.asarray((np.asarray(counts, dtype=np.float64) - offset) / slope)
 
 
+class Arm(Protocol):
+  """What moves when the servos do. Positions in counts, times on ``time.monotonic``."""
+
+  def sample(self, t: float) -> dict[str, np.ndarray]:
+    """``pos``, ``vel`` (a second), and ``load``, from -1 to 1, of each servo."""
+
+  def set_goal(self, counts: np.ndarray, t: float) -> None: ...
+
+  def hold(self, joints: list[bool]) -> None:
+    """Which servos have torque."""
+
+  def advance(self, t: float) -> None: ...
+
+  def place(self, counts: np.ndarray) -> None:
+    """Put it somewhere else."""
+
+
+class WeightlessArm:
+  """Goes where it is sent, and stays where it is let go of."""
+
+  def __init__(self, counts: np.ndarray, dynamics: ServoDynamics | None = None) -> None:
+    self._ideal = IdealArm(
+      counts, dynamics or ServoDynamics(),
+      lower=np.zeros(6), upper=np.full(6, MAX_COUNT), t0=time.monotonic(), trace_window_s=0)
+
+  def sample(self, t: float) -> dict[str, np.ndarray]:
+    s, dyn = self._ideal.sample(t), self._ideal.dyn
+    return {"pos": s["pos"], "vel": s["vel"],
+            "load": np.clip(s["acc"] / dyn.acceleration * dyn.load_at_max_accel, -1, 1)}
+
+  def set_goal(self, counts: np.ndarray, t: float) -> None:
+    self._ideal.set_goal(counts, t)
+
+  def hold(self, joints: list[bool]) -> None:
+    pass                             # `Servos` sends those without torque to where they are
+
+  def advance(self, t: float) -> None:
+    self._ideal.advance(t)
+
+  def place(self, counts: np.ndarray) -> None:
+    for servo, position in zip(self._ideal.servos, counts):
+      servo.pos, servo.vel = float(position), 0.0
+
+
 class Servos:
   """The arm behind its bus. Times are on ``time.monotonic``."""
 
-  def __init__(self, calibration: Calibration, q: Any, dynamics: ServoDynamics | None = None) -> None:
+  def __init__(self, calibration: Calibration, arm: Arm) -> None:
     import rustypot
 
     model = rustypot.find_model("sts3215")
@@ -90,9 +134,7 @@ class Servos:
     self.calibration = calibration
     self.temperature = 30.0
     self.voltage     = 12.0
-    self.arm = IdealArm(
-      calibration.to_counts(q), dynamics or ServoDynamics(),
-      lower=np.zeros(6), upper=np.full(6, MAX_COUNT), t0=time.monotonic(), trace_window_s=0)
+    self.arm         = arm
     #: Where the arm really was: ``(time, radians)`` whenever the bus was used.
     self.trace: deque[tuple[float, list[float]]] = deque(maxlen=100_000)
     #: How often a servo that was holding has let go.
@@ -148,16 +190,15 @@ class Servos:
 
   def _measure(self, t: float) -> None:
     """Bring the registers that report the arm's state up to date."""
-    s   = self.arm.sample(t)
-    dyn = self.arm.dyn
+    s = self.arm.sample(t)
     self.trace.append((t, self.calibration.to_radians(s["pos"]).tolist()))
     for i, memory in enumerate(self._ram):
-      load = float(np.clip(s["acc"][i] / dyn.acceleration * dyn.load_at_max_accel, -1, 1))
+      load = float(s["load"][i])
       for name, value in (
         ("present_position", np.clip(round(s["pos"][i]), 0, MAX_COUNT)), ("present_velocity", round(s["vel"][i])),
         ("present_load", round(load * 1000)), ("present_voltage", round(self.voltage * 10)),
         ("present_temperature", round(self.temperature)),
-        ("present_current", round(abs(load) * dyn.stall_current_a / 0.0065)),
+        ("present_current", round(abs(load) * ServoDynamics.stall_current_a / 0.0065)),
       ):
         self._store(memory, name, int(value))
 
@@ -166,6 +207,7 @@ class Servos:
     holding       = [bool(self._load(m, "torque_enable")) for m in self._ram]
     self.let_go  += sum(was and not now for was, now in zip(self._holding, holding))
     self._holding = holding
+    self.arm.hold(holding)
     at    = self.arm.sample(t)["pos"]
     goals = [
       np.clip(self._load(m, "goal_position"), self._load(m, "min_position_limit"), self._load(m, "max_position_limit"))
@@ -176,8 +218,7 @@ class Servos:
     """Put the arm somewhere else, as a hand would. It stays if it is limp."""
     t = time.monotonic()
     self.arm.advance(t)
-    for servo, position in zip(self.arm.servos, self.calibration.to_counts(q)):
-      servo.pos, servo.vel = float(position), 0.0
+    self.arm.place(self.calibration.to_counts(q))
     self._apply_goals(t)
 
   # -- packets -----------------------------------------------------------------
