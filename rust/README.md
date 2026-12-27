@@ -172,6 +172,25 @@ uv run python -m chuck_dreamer.sim_camera --device /tmp/camera --size 640x480
   stop for that: the policy decides. The daemon keeps trying to open the camera,
   and `status` says what is wrong.
 
+## Status and buttons over HTTP
+
+```toml
+[http]
+listen = "0.0.0.0:8081"
+token_file = "http_token"    # at least 16 letters and digits; without it, no buttons
+```
+
+This is what fessel's supervisor asks of the computer at the arm: `GET /state` and
+`GET /healthz` for everybody, and `POST /control/pause`, `/control/stop` and
+`/control/resume` with `Authorization: Bearer <token>`.
+
+- `stop` is an e-stop. No button releases one: that takes
+  `python -m chuck_dreamer.daemon release`.
+- `resume` ends a pause of the running session, else it is `409`.
+- Between sessions the state is `paused`. A pause then does not keep the next
+  session from starting.
+- The connection is not encrypted. Keep it to a network you trust.
+
 ## Recordings
 
 A session that asks for it is recorded to one Rerun file in `recording.dir`:
