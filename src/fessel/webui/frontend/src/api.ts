@@ -14,11 +14,12 @@
 import type { ZodType } from "zod";
 import type {
   AnomalyLogEntry,
+  ArmCameras,
   Capabilities,
   ModeTriplet,
   StateResponse,
 } from "../../shared/schemas";
-import { CapabilitiesSchema, StateResponseSchema } from "./generated/validators";
+import { ArmCamerasSchema, CapabilitiesSchema, StateResponseSchema } from "./generated/validators";
 
 // Thrown on a 401 from any backend call. Callers treat this as terminal for
 // the current session and hand off to reauthenticate() rather than retrying.
@@ -207,6 +208,34 @@ export interface SnapshotMeta {
 // showing a stale age.
 export function fetchSnapshotMeta(): Promise<SnapshotMeta> {
   return getJson<SnapshotMeta>("/api/snapshot/meta");
+}
+
+// The names of the cameras at the arm's computer (chuckd).
+export async function fetchArmCameras(): Promise<string[]> {
+  return (await getJson<ArmCameras>("/api/arm/cameras", ArmCamerasSchema)).cameras;
+}
+
+export interface ArmCameraImage {
+  jpeg: Blob;
+  // Since the camera took it, when it left the Pi; null if nobody said.
+  ageMs: number | null;
+}
+
+// The latest image of an arm camera. Not a plain <img src>, which could show
+// neither the image's age nor why there is none, nor notice a 401.
+export async function fetchArmCameraImage(
+  name: string,
+  signal: AbortSignal,
+): Promise<ArmCameraImage> {
+  const res = await fetch(`/api/arm/cameras/${encodeURIComponent(name)}`, { signal });
+  if (res.status === 401) throw new AuthError();
+  clearReauthGuard();
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail?.message ?? body?.message ?? `HTTP ${res.status}`);
+  }
+  const age = res.headers.get("X-Image-Age-Ms");
+  return { jpeg: await res.blob(), ageMs: age === null ? null : Number(age) };
 }
 
 // Result of an operator-triggered connection check: a timed round trip to

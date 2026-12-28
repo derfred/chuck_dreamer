@@ -52,7 +52,7 @@ from fessel_schemas import (
 from fessel_shared import topics
 
 from .anomalies import AnomalyTracker
-from .jetson import JetsonClient, JetsonConfig, JetsonError
+from .jetson import CameraImage, JetsonClient, JetsonConfig, JetsonError
 from .wiz import PlugConfig, PlugController, PlugError
 
 log = logging.getLogger(__name__)
@@ -323,9 +323,7 @@ class ControlPlane:
     return self._jetson_action("resume", SafetyState.RUNNING)
 
   def _jetson_action(self, action: str, new_state: SafetyState) -> dict:
-    jetson = self._jetson
-    if jetson is None:
-      raise JetsonError(action, "jetson client not configured")
+    jetson = self._jetson_or_raise(action)
     result = getattr(jetson, action)()
     changed = False
     with self._lock:
@@ -336,6 +334,20 @@ class ControlPlane:
     if changed:
       self._publish_safety_state(new_state)
     return result
+
+  # --- the arm's cameras -----------------------------------------------------
+
+  def arm_cameras(self) -> list[str]:
+    return self._jetson_or_raise("cameras").cameras()
+
+  def arm_camera_image(self, name: str) -> CameraImage:
+    return self._jetson_or_raise("cameras").camera_image(name)
+
+  def _jetson_or_raise(self, action: str) -> JetsonClient:
+    jetson = self._jetson
+    if jetson is None:
+      raise JetsonError(action, "jetson client not configured")
+    return jetson
 
   # --- plug actions ----------------------------------------------------------
 

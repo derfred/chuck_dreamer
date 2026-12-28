@@ -59,7 +59,7 @@ description = "the table, from the front"
 # reach it can stop and move the arm. Also the status for fessel, and its buttons.
 # [http]
 # listen = "0.0.0.0:8081"
-# token_file = "http_token"   # of fessel's supervisor; without it fessel has no buttons
+# token_file = "http_token"   # of fessel's supervisor; without it fessel has neither buttons nor cameras
 
 [recording]
 dir = "../../runtime_logs/rrd"   # one .rrd per session that asks for it

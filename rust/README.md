@@ -331,12 +331,14 @@ is no page then: the reason is in its log.
 ```toml
 [http]
 listen = "0.0.0.0:8081"
-token_file = "http_token"    # at least 16 letters and digits; without it, no buttons for fessel
+token_file = "http_token"    # at least 16 letters and digits; without it, neither buttons nor cameras for fessel
 ```
 
 This is what fessel's supervisor asks of the computer at the arm: `GET /state` and
 `GET /healthz` for everybody, and `POST /control/pause`, `/control/stop` and
-`/control/resume` with `Authorization: Bearer <token>`.
+`/control/resume` with `Authorization: Bearer <token>`. With the token there are
+also `GET /cameras`, the names of the cameras, and `GET /camera/<name>`, the latest
+image as a JPEG, its age in the header `X-Image-Age-Ms`.
 
 - `stop` is an e-stop. None of these releases one: that takes the operator's page,
   or `python -m chuck_dreamer.daemon release`.

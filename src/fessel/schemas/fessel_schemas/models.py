@@ -539,6 +539,14 @@ class ArmState(BaseModel):
   ticks: int | None = None
 
 
+class ArmCameras(BaseModel):
+  """Body of supervisor GET /arm/cameras and backend GET /api/arm/cameras: the
+  names of the cameras at the arm's computer (chuckd). The latest image of each
+  is at .../<name>, a JPEG with its age in the header X-Image-Age-Ms."""
+
+  cameras: list[str]
+
+
 class StateResponse(BaseModel):
   """Body of supervisor GET /state and backend GET /api/state (S3.3).
 

@@ -12,6 +12,7 @@
 // (MonitorVideo / useLiveSession). The ring buffer is never viewed here — it is
 // on the Pi behind cellular and only serves the record dialog's look-back.
 
+import { ArmCameras } from "./ArmCameras";
 import { Dashboard } from "./Dashboard";
 import { MonitorVideo } from "./MonitorVideo";
 import { useMonitorState } from "./useMonitorState";
@@ -28,10 +29,13 @@ export function Monitor() {
       </h1>
       {/* Two columns on desktop; stacks (video first) on phones — see index.html. */}
       <div className="fx-monitor-grid">
-        <MonitorVideo
-          recording={monitorState.state?.recording}
-          backlog={monitorState.state?.upload_backlog}
-        />
+        <div>
+          <MonitorVideo
+            recording={monitorState.state?.recording}
+            backlog={monitorState.state?.upload_backlog}
+          />
+          <ArmCameras />
+        </div>
         <div>
           <Dashboard embedded injectedState={monitorState} />
         </div>

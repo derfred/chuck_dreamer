@@ -777,3 +777,40 @@ func TestDeleteRequiresAuth(t *testing.T) {
 		t.Fatal("unauthenticated DELETE removed the recording")
 	}
 }
+
+// --- the arm's cameras -------------------------------------------------------
+
+func TestArmCamerasPassThrough(t *testing.T) {
+	sup := newFakeSupervisor()
+	sup.results["/arm/cameras"] = supervisor.ForwardResult{
+		StatusCode: 200, Body: map[string]any{"cameras": []string{"front"}},
+	}
+	sup.proxies["/arm/cameras/front"] = supervisor.ProxyResult{
+		StatusCode: 200, Body: []byte("jpeg"),
+		Headers: map[string]string{"Content-Type": "image/jpeg", "X-Image-Age-Ms": "120"},
+	}
+	h := newPublic(sup, nil).Handler()
+	if w := do(t, h, "GET", "/api/arm/cameras", "", true); w.Code != 200 || !strings.Contains(w.Body.String(), "front") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	w := do(t, h, "GET", "/api/arm/cameras/front?t=1", "", true)
+	if w.Code != 200 || w.Body.String() != "jpeg" || w.Header().Get("X-Image-Age-Ms") != "120" ||
+		w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("%d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+}
+
+func TestArmCamerasRequireIdentityAndASafeName(t *testing.T) {
+	sup := newFakeSupervisor()
+	// What an unsafe name would reach.
+	sup.proxies["/arm/cameras/../../state"] = supervisor.ProxyResult{StatusCode: 200}
+	h := newPublic(sup, nil).Handler()
+	for _, path := range []string{"/api/arm/cameras", "/api/arm/cameras/front"} {
+		if w := do(t, h, "GET", path, "", false); w.Code != 401 {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+	}
+	if w := do(t, h, "GET", "/api/arm/cameras/..%2F..%2Fstate", "", true); w.Code != 404 {
+		t.Fatalf("%d", w.Code)
+	}
+}

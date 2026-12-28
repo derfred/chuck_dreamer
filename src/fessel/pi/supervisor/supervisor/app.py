@@ -23,6 +23,7 @@ Endpoints (authenticated at the network layer by Tailscale identity):
   POST /control/pause            -> Jetson POST /control/pause
   POST /control/stop             -> Jetson POST /control/stop
   POST /control/resume           -> Jetson POST /control/resume
+  GET  /arm/cameras[/<name>]     -> Jetson GET /cameras, /camera/<name>
   POST /control/plugs/{name}/on  -> WiZ turn_on  (send-and-verify; starts auto-off)
   POST /control/plugs/{name}/off -> WiZ turn_off (send-and-verify)
 """
@@ -42,6 +43,7 @@ from fastapi.responses import Response
 from fessel_schemas import (
   AnomalyRecordingMetadata,
   AnomalyType,
+  ArmCameras,
   LiveActivate,
   LiveDeactivate,
   LiveState,
@@ -60,7 +62,7 @@ from pydantic import BaseModel, Field
 
 from .bandwidth import BandwidthCoordinator
 from .control import ControlPlane, build_control_plane
-from .jetson import JetsonError
+from .jetson import IMAGE_AGE_HEADER, JetsonError
 from .recordings import RecordingProxy
 from .wiz import PlugError
 
@@ -521,6 +523,32 @@ def create_app(
     # action + a slow background refresh). It does NOT re-query the Jetson or
     # the plugs per call (that would amplify load and add latency, S3.3).
     return ctl.state().model_dump()
+
+  # The arm's cameras, for a glance. Not logged per call: whoever watches asks
+  # every second.
+  def _camera_failure(e: JetsonError) -> HTTPException:
+    return HTTPException(
+      status_code=404 if e.status == 404 else 503,
+      detail={"error": "jetson_call_failed", "jetson_status": e.status, "message": e.detail},
+    )
+
+  @app.get("/arm/cameras")
+  def arm_cameras() -> dict:
+    try:
+      return ArmCameras(cameras=ctl.arm_cameras()).model_dump()
+    except JetsonError as e:
+      raise _camera_failure(e) from e
+
+  @app.get("/arm/cameras/{name}")
+  def arm_camera(name: str) -> Response:
+    try:
+      image = ctl.arm_camera_image(name)
+    except JetsonError as e:
+      raise _camera_failure(e) from e
+    headers = {"Cache-Control": "no-store"}
+    if image.age_s is not None:
+      headers[IMAGE_AGE_HEADER] = str(int(max(0.0, image.age_s) * 1000))
+    return Response(content=image.jpeg, media_type="image/jpeg", headers=headers)
 
   @app.post("/control/pause")
   def control_pause(request: Request) -> dict:

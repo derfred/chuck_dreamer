@@ -9,9 +9,14 @@ import socket
 import subprocess
 import sys
 
+import cv2
+import numpy as np
 import pytest
 
+from chuck_dreamer.sim_camera import bar
+
 from ..chuckd import ROOT, Chuckd, wait_until
+from .test_cameras import HEIGHT, WIDTH, make_scene, table  # noqa: F401
 
 TOKEN = "correct-horse-battery-staple"
 
@@ -79,12 +84,18 @@ def test_the_buttons_pause_resume_and_stop_the_arm(rig, web):
   rig.watch.assert_stays()
 
 
-def test_fessels_own_client_understands_it(rig, web):
+@pytest.fixture
+def jetson():
+  """The module of fessel's client."""
   pytest.importorskip("httpx")
   spec   = importlib.util.spec_from_file_location("fessel_jetson", ROOT / "src/fessel/pi/supervisor/supervisor/jetson.py")
   jetson = importlib.util.module_from_spec(spec)
   sys.modules[spec.name] = jetson      # for its dataclasses
   spec.loader.exec_module(jetson)
+  return jetson
+
+
+def test_fessels_own_client_understands_it(rig, web, jetson):
   client = jetson.JetsonClient(jetson.JetsonConfig(f"http://127.0.0.1:{web.port}", auth_token=TOKEN))
   try:
     said = client.state()
@@ -96,6 +107,24 @@ def test_fessels_own_client_understands_it(rig, web):
     assert refused.value.status == 409
   finally:
     client.close()
+
+
+def test_fessel_sees_the_cameras(make_rig, make_scene, web, token_file, jetson):    # noqa: F811
+  scene = make_scene(bar(WIDTH, HEIGHT, 0.5))
+  make_rig(cameras=table(scene.camera.device), http={"listen": f"127.0.0.1:{web.port}", "token_file": str(token_file)})
+  client = jetson.JetsonClient(jetson.JetsonConfig(f"http://127.0.0.1:{web.port}", auth_token=TOKEN))
+  try:
+    assert client.cameras() == ["front"]
+    image = client.camera_image("front")
+    assert cv2.imdecode(np.frombuffer(image.jpeg, np.uint8), cv2.IMREAD_COLOR).shape == (HEIGHT, WIDTH, 3)
+    assert 0 <= image.age_s < 1
+    with pytest.raises(jetson.JetsonError) as missing:
+      client.camera_image("back")
+    assert missing.value.status == 404
+  finally:
+    client.close()
+  for path in ("/cameras", "/camera/front"):
+    assert web.ask("GET", path)[0] == 401
 
 
 def test_a_breach_is_told(make_rig, web):

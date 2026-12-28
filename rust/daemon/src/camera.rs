@@ -65,7 +65,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn age(&self, now: f64) -> f64 {
+    pub fn age(&self, now: f64) -> f64 {
         (now - self.at).max(0.0)
     }
 

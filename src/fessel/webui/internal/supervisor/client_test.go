@@ -97,6 +97,7 @@ func TestGetBytesForwardsRangeAndFiltersHeaders(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		w.Header().Set("Content-Range", "bytes 0-3/100")
+		w.Header().Set("X-Image-Age-Ms", "120")
 		w.Header().Set("X-Internal", "secret")
 		w.WriteHeader(206)
 		_, _ = w.Write([]byte("part"))
@@ -106,7 +107,7 @@ func TestGetBytesForwardsRangeAndFiltersHeaders(t *testing.T) {
 	if res.StatusCode != 206 || string(res.Body) != "part" {
 		t.Fatalf("%+v", res)
 	}
-	if res.Headers["Content-Range"] != "bytes 0-3/100" {
+	if res.Headers["Content-Range"] != "bytes 0-3/100" || res.Headers["X-Image-Age-Ms"] != "120" {
 		t.Fatalf("%v", res.Headers)
 	}
 	if _, leaked := res.Headers["X-Internal"]; leaked {

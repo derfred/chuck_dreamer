@@ -40,4 +40,9 @@ export const config = {
   // roughly every 10s (video.snapshot.interval_s), so polling much faster than
   // that only re-reads the same cached age.
   snapshotPollMs: num("VITE_SNAPSHOT_POLL_MS", 5000),
+  // Pause between two images of an arm camera, from the arrival of one to the
+  // request for the next, so a slow link gets fewer of them. An image that
+  // takes longer than the timeout is given up.
+  armCameraPollMs: num("VITE_ARM_CAMERA_POLL_MS", 1000),
+  armCameraTimeoutMs: num("VITE_ARM_CAMERA_TIMEOUT_MS", 15000),
 };
