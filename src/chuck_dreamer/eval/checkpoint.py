@@ -47,7 +47,7 @@ def load_checkpoint(path: str, *, device: str | None = None) -> LoadedCheckpoint
   re-saved by the current trainer first.
   """
   from ..dreamer import build_model
-  from ..dreamer.mlx_model import load_config_from_checkpoint
+  from ..dreamer.torch_model import load_config_from_checkpoint
   from ..sim.pushing_env import PushingEnv
 
   config = load_config_from_checkpoint(path)
