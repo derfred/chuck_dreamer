@@ -5,14 +5,19 @@ from fessel_schemas import (
   ArmMode,
   ArmState,
   Capabilities,
+  DEFAULT_LIVE_STREAM,
   LiveActivate,
+  LiveDeactivate,
   LiveState,
   LiveStateValue,
+  LiveStream,
   ModeTriplet,
   PlugState,
   RecordingStartCmd,
   SafetyState,
   StateResponse,
+  arm_stream_id,
+  is_live_stream_id,
   mode_from_canonical,
   mode_to_canonical,
 )
@@ -57,14 +62,31 @@ def test_recording_start_cmd_lookback_and_upload():
     RecordingStartCmd(recording_id="r3", lookback_seconds=-1.0)
 
 
-def test_live_activate_is_parameterless():
-  # Parameterless activation (§2.2): no fields at all in the live commands.
+def test_live_commands_name_only_their_stream():
+  # No mode in activation (§2.2): the live commands name a stream, and an old
+  # parameterless one means the Pi's own camera.
   a = LiveActivate()
-  assert a.model_dump() == {}
+  assert a.model_dump() == {"stream": DEFAULT_LIVE_STREAM} == {"stream": "pi"}
   # Unknown wire fields are ignored (pydantic default), not an error.
-  assert LiveActivate.model_validate({"stray": "x"}).model_dump() == {}
+  assert LiveActivate.model_validate({"stray": "x"}).model_dump() == {"stream": "pi"}
+  assert LiveDeactivate.model_validate({"stream": "arm-front"}).stream == "arm-front"
+  for bad in ("", "Pi", "arm/front", "-x", "a" * 33):
+    with pytest.raises(ValidationError):
+      LiveActivate(stream=bad)
+    assert not is_live_stream_id(bad)
   st = LiveState(state=LiveStateValue.running)
-  assert st.model_dump()["state"] == "running"
+  assert st.model_dump()["state"] == "running" and st.stream == "pi"
+  assert arm_stream_id("front") == "arm-front" and is_live_stream_id("arm-wrist_cam")
+
+
+def test_live_streams_are_told_with_their_state():
+  caps = Capabilities.model_validate(
+    {"recording_mode": {"resolution": "1280x720", "fps": 30, "bitrate_bps": 1}, "max_lookback_seconds": 1}
+  )
+  assert caps.live_streams == {}
+  st = StateResponse(live_streams={"pi": LiveStream(label="Pi camera", state=LiveStateValue.off)})
+  assert st.model_dump(mode="json")["live_streams"] == {"pi": {"label": "Pi camera", "state": "off"}}
+  assert StateResponse().live_streams == {}
 
 
 def test_state_response_defaults():

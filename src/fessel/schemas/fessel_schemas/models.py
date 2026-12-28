@@ -36,6 +36,39 @@ class LiveStateValue(str, Enum):
   stopping = "stopping"
 
 
+# Live streams (architecture §2.2/§2.3). `pi` is the Pi's own camera; the arm's
+# cameras, which chuckd serves on the computer at the arm, are `arm-<name>`: the
+# Pi pulls each as MJPEG, encodes it and sends it to the relay like its own.
+# Every live surface (WHIP ingest, WHEP, supervisor's /control/live/*, the MQTT
+# commands and live state) names its stream; without a name it is `pi`, which
+# keeps every caller from before there were several streams working.
+DEFAULT_LIVE_STREAM = "pi"
+ARM_STREAM_PREFIX = "arm-"
+LIVE_STREAM_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+_LIVE_STREAM_RE = re.compile(LIVE_STREAM_PATTERN)
+
+
+def is_live_stream_id(stream: str) -> bool:
+  """Whether `stream` is a well-formed stream id (not whether it exists)."""
+  return bool(_LIVE_STREAM_RE.match(stream))
+
+
+def arm_stream_id(camera: str) -> str:
+  """The stream id of chuckd's camera `camera` (its name without `camera/`)."""
+  return f"{ARM_STREAM_PREFIX}{camera}"
+
+
+class LiveStream(BaseModel):
+  """A live stream the Pi can send, keyed by its id.
+
+  In Capabilities: what exists (video's config). In StateResponse: that plus
+  the stream's live state, so the dashboard can offer the streams there are.
+  """
+
+  label: str
+  state: LiveStateValue | None = None
+
+
 class Capabilities(BaseModel):
   """Retained payload on arm/video/capabilities.
 
@@ -49,19 +82,25 @@ class Capabilities(BaseModel):
 
   recording_mode: ModeTriplet
   max_lookback_seconds: float
+  # The live streams video can send, by id (see DEFAULT_LIVE_STREAM).
+  live_streams: dict[str, LiveStream] = Field(default_factory=dict)
 
 
 class LiveActivate(BaseModel):
   """Payload of arm/video/cmd/live/activate.
 
-  Parameterless (architecture §2.2): the live profile is a deploy-time config
-  setting on video, not a per-session parameter. The message carries no
-  fields; it means "a viewer wants the live stream; attach the sender."
+  No mode (architecture §2.2): the live profile is a deploy-time config
+  setting on video, not a per-session parameter. It means "a viewer wants
+  this live stream; attach its sender." Only the stream is named.
   """
+
+  stream: str = Field(default=DEFAULT_LIVE_STREAM, pattern=LIVE_STREAM_PATTERN)
 
 
 class LiveDeactivate(BaseModel):
-  """Payload of arm/video/cmd/live/deactivate. Parameterless."""
+  """Payload of arm/video/cmd/live/deactivate: the stream nobody watches."""
+
+  stream: str = Field(default=DEFAULT_LIVE_STREAM, pattern=LIVE_STREAM_PATTERN)
 
 
 class LiveViewErrorCode(str, Enum):
@@ -87,9 +126,11 @@ class LiveViewError(BaseModel):
 
 
 class LiveState(BaseModel):
-  """Retained payload on arm/video/state/live."""
+  """Retained payload on arm/video/state/live (`pi`) and
+  arm/video/state/live/<stream> (every other stream)."""
 
   state: LiveStateValue
+  stream: str = Field(default=DEFAULT_LIVE_STREAM, pattern=LIVE_STREAM_PATTERN)
   path: str | None = None
   mode: ModeTriplet | None = None
 
@@ -554,6 +595,9 @@ class StateResponse(BaseModel):
   Slice 5 adds `vision` and `audio` (live sensing values + health) and
   `recent_anomalies` (a short tail of the in-memory anomaly log), so the
   dashboard's sensing strip and recent-anomalies panel read from the same poll.
+
+  `live_streams` tells the dashboard which live views it can offer: the Pi's
+  camera and the arm's, from video's capabilities, with their live state.
   """
 
   safety_state: SafetyState = SafetyState.IDLE
@@ -566,6 +610,8 @@ class StateResponse(BaseModel):
   audio: AudioState = Field(default_factory=AudioState)
   recent_anomalies: list[AnomalyLogEntry] = Field(default_factory=list)
   version: VersionState | None = None
+  # The live streams there are and their state; empty until video has said.
+  live_streams: dict[str, LiveStream] = Field(default_factory=dict)
 
 
 def mode_to_canonical(mode: ModeTriplet) -> str:

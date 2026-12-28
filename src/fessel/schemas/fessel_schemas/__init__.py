@@ -33,6 +33,7 @@ from .models import (
     LiveActivate,
     LiveDeactivate,
     LiveState,
+    LiveStream,
     LiveStateValue,
     LiveViewError,
     LiveViewErrorCode,
@@ -57,12 +58,20 @@ from .models import (
     VisionHeartbeat,
     VisionState,
     VisionSummary,
+    ARM_STREAM_PREFIX,
+    DEFAULT_LIVE_STREAM,
+    LIVE_STREAM_PATTERN,
+    arm_stream_id,
+    is_live_stream_id,
     mode_from_canonical,
     mode_to_canonical,
 )
 from .version import fessel_version
 
 __all__ = [
+    "ARM_STREAM_PREFIX",
+    "DEFAULT_LIVE_STREAM",
+    "LIVE_STREAM_PATTERN",
     "AnomalyLogEntry",
     "ArmBreach",
     "ArmMode",
@@ -79,6 +88,7 @@ __all__ = [
     "LiveDeactivate",
     "LiveState",
     "LiveStateValue",
+    "LiveStream",
     "LiveViewError",
     "LiveViewErrorCode",
     "ModeTriplet",
@@ -102,7 +112,9 @@ __all__ = [
     "VisionHeartbeat",
     "VisionState",
     "VisionSummary",
+    "arm_stream_id",
     "fessel_version",
+    "is_live_stream_id",
     "mode_from_canonical",
     "mode_to_canonical",
 ]

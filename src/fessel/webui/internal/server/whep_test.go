@@ -10,10 +10,12 @@ import (
 
 // fakeViewerRelay stands in for the Pion relay on the WHEP route.
 type fakeViewerRelay struct {
-	closed []int64
+	closed  []int64
+	streams []string
 }
 
-func (f *fakeViewerRelay) HandleViewerOffer(offer, peer string) (string, int64, error) {
+func (f *fakeViewerRelay) HandleViewerOffer(stream, offer, peer string) (string, int64, error) {
+	f.streams = append(f.streams, stream)
 	return "v=0 answer", 42, nil
 }
 func (f *fakeViewerRelay) CloseViewer(id int64) { f.closed = append(f.closed, id) }
@@ -21,25 +23,32 @@ func (f *fakeViewerRelay) CloseViewer(id int64) { f.closed = append(f.closed, id
 func newLivePublic(gateOK bool, gateReason string, live bool) (*Public, *fakeViewerRelay, *countingActivator) {
 	rly := &fakeViewerRelay{}
 	act := &countingActivator{}
-	ctrl := &relay.Controller{
-		Gate:       func() (bool, string) { return gateOK, gateReason },
-		Activate:   act.activate,
-		Deactivate: act.deactivate,
-		IngestLive: func() bool { return live },
-		WaitIngest: func(ctx context.Context) bool {
-			act.waited = true
-			return act.ingestComesUp
-		},
-		ActivationTimeout: 50 * time.Millisecond,
-		IdleTimeout:       20 * time.Millisecond,
-	}
+	ctrls := &relay.Controllers{New: func(stream string) *relay.Controller {
+		return &relay.Controller{
+			Stream: stream,
+			Gate:   func() (bool, string) { return gateOK, gateReason },
+			Activate: func() error {
+				act.streams = append(act.streams, stream)
+				return act.activate()
+			},
+			Deactivate: act.deactivate,
+			IngestLive: func() bool { return live },
+			WaitIngest: func(ctx context.Context) bool {
+				act.waited = true
+				return act.ingestComesUp
+			},
+			ActivationTimeout: 50 * time.Millisecond,
+			IdleTimeout:       20 * time.Millisecond,
+		}
+	}}
 	p := newPublic(newFakeSupervisor(), nil)
 	p.Relay = rly
-	p.Controller = ctrl
+	p.Controllers = ctrls
 	return p, rly, act
 }
 
 type countingActivator struct {
+	streams       []string
 	activated     int
 	deactivated   int
 	waited        bool
@@ -125,5 +134,25 @@ func TestWhepDeleteClosesViewer(t *testing.T) {
 	w := do(t, p.Handler(), "DELETE", "/whep/42", "", true)
 	if w.Code != 200 || len(rly.closed) != 1 || rly.closed[0] != 42 {
 		t.Fatalf("%d %v", w.Code, rly.closed)
+	}
+}
+
+func TestWhepActivatesTheStreamItNames(t *testing.T) {
+	p, rly, act := newLivePublic(true, "", false)
+	act.ingestComesUp = true
+	if w := do(t, p.Handler(), "POST", "/whep?stream=arm-front", "v=0 offer", true); w.Code != 201 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, p.Handler(), "POST", "/whep", "v=0 offer", true); w.Code != 201 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if len(act.streams) != 2 || act.streams[0] != "arm-front" || act.streams[1] != "pi" {
+		t.Fatalf("activated %v", act.streams)
+	}
+	if len(rly.streams) != 2 || rly.streams[0] != "arm-front" || rly.streams[1] != "pi" {
+		t.Fatalf("answered %v", rly.streams)
+	}
+	if w := do(t, p.Handler(), "POST", "/whep?stream=Arm%2Ffront", "v=0 offer", true); w.Code != 400 {
+		t.Fatalf("a malformed stream: %d", w.Code)
 	}
 }

@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { config } from "./config";
 import { AuthError, reauthenticate } from "./api";
-import { deleteWhepSession, startWhep } from "./whep";
+import { DEFAULT_STREAM, deleteWhepSession, startWhep } from "./whep";
 
 export type LiveState =
   | "Idle"
@@ -41,8 +41,12 @@ interface Sample {
 
 // Drive the live session for a given <video> element. The caller owns the
 // element ref. There is no mode: the live profile is fixed (§4.4 — no
-// resolution selector).
-export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null>): LiveSession {
+// resolution selector). `stream` is the live stream to watch: the Pi's own
+// camera, or one of the arm's; a session that is on moves to a new one.
+export function useLiveSession(
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  stream: string = DEFAULT_STREAM,
+): LiveSession {
   const [state, setState] = useState<LiveState>("Idle");
   const [detail, setDetail] = useState<string>("");
   const [attempt, setAttempt] = useState<number>(0);
@@ -64,6 +68,8 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
   // declared earlier, so they reach beginReconnect through this ref (kept in
   // sync by a layout effect below) instead of referencing it before declaration.
   const beginReconnectRef = useRef<(gen: number, reason: string) => void>(() => {});
+  // The stream to (re)connect to, read by connectOnce at each attempt.
+  const streamRef = useRef<string>(stream);
 
   const setLiveState = useCallback((s: LiveState, d = "") => {
     stateRef.current = s;
@@ -193,9 +199,13 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
         try {
           // Requesting ("Connecting…") covers building the offer; the callback
           // flips to Signaling when the (possibly ~15s-blocking) POST starts.
-          session = await startWhep(video, () => {
-            if (gen === genRef.current) setLiveState("Signaling");
-          });
+          session = await startWhep(
+            video,
+            () => {
+              if (gen === genRef.current) setLiveState("Signaling");
+            },
+            streamRef.current,
+          );
         } catch (e) {
           if (e instanceof AuthError) {
             escalateReauth();
@@ -308,6 +318,14 @@ export function useLiveSession(videoRef: React.RefObject<HTMLVideoElement | null
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [stop]);
+
+  // Another stream: a session that is on starts over on it (a fresh WHEP
+  // session; the old viewer is released). One that is off stays off.
+  useEffect(() => {
+    if (streamRef.current === stream) return;
+    streamRef.current = stream;
+    if (stateRef.current !== "Idle" && stateRef.current !== "Error") start();
+  }, [stream, start]);
 
   // Tear down on unmount so timers/PC don't leak.
   useEffect(() => () => teardown(), [teardown]);

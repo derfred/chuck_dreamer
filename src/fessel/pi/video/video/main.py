@@ -29,6 +29,9 @@ into the shape below:
       # unless snapshot: sets its own (including "" to disable the push).
   watchdog: {frame_stall_s}  # exit (-> systemd restart) when no camera frame
                              # reached vision for this long; 0 disables
+  arm: {base_url, cameras, resolution, fps, bitrate_bps, connect_timeout_s}
+      # the arm's cameras, which chuckd serves as MJPEG: each one more live
+      # stream (arm-<name>) besides the Pi's own (pi), see arm_cameras.py
   webui_base: "http://..."  # shared; also whip.endpoint's base + the
                             # uploader's default ingest_url_base
 """
@@ -44,13 +47,16 @@ import threading
 import time
 
 from fessel_schemas import (
+  DEFAULT_LIVE_STREAM,
   AnomalyRecordingEvent,
   AnomalyType,
   CameraState,
   Capabilities,
   LiveActivate,
   LiveDeactivate,
+  LiveState,
   LiveStateValue,
+  LiveStream,
   ModeTriplet,
   RecordingFlagUploadCmd,
   RecordingMetadata,
@@ -71,10 +77,13 @@ from fessel_shared import topics
 
 from .analysis import AnalysisCoordinator
 from .anomaly_recording import AnomalyRecorder, AnomalyWindow
+from .arm_cameras import PI_STREAM_LABEL, ArmCamera, ArmCameras, arm_cameras_from_config
 from .audio import AudioAnalyzer, audio_config_from_dict
+from .gst_arm_camera_handle import GstArmCameraPipeline
 from .gst_capture import GstCapturePipeline
 from .gst_pipeline_handle import GstLivePipeline
 from .gst_recording_handle import GstRecordingPipeline
+from .pipeline import build_arm_camera_launch, whip_endpoint_for_stream
 from .recording_state_machine import RecordingStateMachine
 from .state_machine import LiveStateMachine
 from .vision import VisionAnalyzer, vision_config_from_dict
@@ -177,9 +186,22 @@ class VideoApp:
 
     self._sm = LiveStateMachine(
       pipeline_factory=self._make_pipeline,
-      publish_state=self._publish_live_state,
+      publish_state=lambda state: self._publish_live_state(DEFAULT_LIVE_STREAM, state),
       connect_timeout_s=float(live_cfg.get("connect_timeout_s", 15.0)),
     )
+    # Every live stream's state machine, by stream id: the Pi's own camera,
+    # and the arm's (chuckd's) cameras. A bad `arm` section costs only the
+    # arm's streams, never the Pi's own safety view.
+    self._live: dict[str, LiveStateMachine] = {DEFAULT_LIVE_STREAM: self._sm}
+    self._live_labels: dict[str, str] = {DEFAULT_LIVE_STREAM: PI_STREAM_LABEL}
+    try:
+      self._arm = arm_cameras_from_config(config.get("arm"))
+    except ValueError as e:
+      log.error('{"event":"config","note":"video.arm ignored: %s"}', e)
+      self._arm = arm_cameras_from_config(None)
+    for camera in self._arm.cameras:
+      self._live[camera.stream] = self._arm_state_machine(camera)
+      self._live_labels[camera.stream] = camera.label
     self._stop = threading.Event()
     self._watchdog_cfg = {**DEFAULT_WATCHDOG, **(config.get("watchdog") or {})}
     # time.monotonic() when vision attached: the watchdog's reference until
@@ -206,6 +228,7 @@ class VideoApp:
     # warm live encoder is baked into the capture pipeline at startup.
     self._boot_whip = whip_cfg or None
     self._boot_live = config.get("live") or None
+    self._boot_arm = config.get("arm") or None
     self._boot_camera = cam_cfg or None
     self._boot_mqtt = mqtt_cfg or None
     self._boot_storage = storage_cfg or None
@@ -271,26 +294,57 @@ class VideoApp:
       whip_endpoint=self._whip_endpoint,
     )
 
-  def _publish_live_state(self, state: LiveStateValue) -> None:
-    from fessel_schemas import LiveState
+  def _arm_state_machine(self, camera: ArmCamera) -> LiveStateMachine:
+    """The live state machine of one of the arm's cameras; its pipeline pulls
+    chuckd's MJPEG and sends it as stream `camera.stream`."""
+    arm: ArmCameras = self._arm
+    launch = build_arm_camera_launch(
+      stream=camera.stream,
+      url=camera.url,
+      whip_endpoint=whip_endpoint_for_stream(self._whip_endpoint, camera.stream),
+      resolution=arm.resolution,
+      fps=arm.fps,
+      bitrate_bps=arm.bitrate_bps,
+      allow_software_encoder=self._allow_software_encoder,
+    )
+    sm: LiveStateMachine
 
-    payload = LiveState(state=state)
+    def make() -> GstArmCameraPipeline:
+      return GstArmCameraPipeline(sm=sm, stream=camera.stream, launch=launch)
+
+    sm = LiveStateMachine(
+      pipeline_factory=make,
+      publish_state=lambda state: self._publish_live_state(camera.stream, state),
+      connect_timeout_s=arm.connect_timeout_s,
+    )
+    return sm
+
+  def _publish_live_state(self, stream: str, state: LiveStateValue) -> None:
+    payload = LiveState(state=state, stream=stream)
     self._mqtt.publish(
-      topics.STATE_LIVE,
+      topics.live_state_topic(stream),
       payload.model_dump(),
       qos=topics.QOS_STATE,
       retain=topics.RETAIN_STATE,
     )
 
-  def _on_activate(self, _topic: str, _cmd: LiveActivate) -> None:
+  def _on_activate(self, _topic: str, cmd: LiveActivate) -> None:
     # Validated by subscribe_model; a malformed payload was already dropped.
-    # Parameterless (§2.2): any legacy fields on the wire are ignored.
-    log.info("activate")
-    self._sm.request_activate()
+    # No mode (§2.2): the command names only its stream (`pi` if it does not).
+    sm = self._live.get(cmd.stream)
+    if sm is None:
+      log.warning("activate of unknown live stream %r ignored", cmd.stream)
+      return
+    log.info("activate %s", cmd.stream)
+    sm.request_activate()
 
-  def _on_deactivate(self, _topic: str, _cmd: LiveDeactivate) -> None:
-    log.info("deactivate")
-    self._sm.request_deactivate()
+  def _on_deactivate(self, _topic: str, cmd: LiveDeactivate) -> None:
+    sm = self._live.get(cmd.stream)
+    if sm is None:
+      log.warning("deactivate of unknown live stream %r ignored", cmd.stream)
+      return
+    log.info("deactivate %s", cmd.stream)
+    sm.request_deactivate()
 
   # --- Slice 4: ring buffer (V4.1) -------------------------------------------
 
@@ -322,6 +376,7 @@ class VideoApp:
     vis = cfg.get("vision") or {}
     if isinstance(vis, dict) and isinstance(vis.get("safe_box"), dict):
       vision_config_from_dict(vis)  # raises on a malformed safe_box
+    arm_cameras_from_config(cfg.get("arm"))  # raises on an arm section that cannot work
 
   def apply_config(self, cfg: dict) -> None:
     """Apply the hot-reloadable subset (§2.13 conservative scope): the
@@ -330,7 +385,7 @@ class VideoApp:
     (re)spawn (e.g. after a camera blip); the start-timeout applies to the next
     recording. The running ring is deliberately NOT torn down to apply new params
     (that would punch a gap in the always-on ring and churn the reserved-core
-    pipeline). whip / live / camera / mqtt / storage are restart-only; a change
+    pipeline). whip / live / camera / arm / mqtt / storage are restart-only; a change
     is logged."""
     self._rec_cfg = {**DEFAULT_RECORDING, **(cfg.get("recording") or {})}
     self._rec_sm.set_start_timeout(float(self._rec_cfg["start_timeout_s"]))
@@ -359,9 +414,10 @@ class VideoApp:
       cfg.get("whip") != self._boot_whip
       or cfg.get("live") != self._boot_live
       or cfg.get("camera") != self._boot_camera
+      or cfg.get("arm") != self._boot_arm
     ):
       log.warning(
-        '{"event":"config_reload","note":"whip/live/camera changed; restart required to apply"}'
+        '{"event":"config_reload","note":"whip/live/camera/arm changed; restart required to apply"}'
       )
     if cfg.get("mqtt") != self._boot_mqtt or cfg.get("storage") != self._boot_storage:
       log.warning(
@@ -726,6 +782,7 @@ class VideoApp:
     caps = Capabilities(
       recording_mode=self._recording_mode(),
       max_lookback_seconds=self._max_lookback_seconds(),
+      live_streams={stream: LiveStream(label=label) for stream, label in self._live_labels.items()},
     )
     self._mqtt.publish(
       topics.CAPABILITIES,
@@ -779,7 +836,8 @@ class VideoApp:
     )
     self._mqtt.subscribe(topics.STATE_SUPERVISOR, self._on_supervisor_state, qos=topics.QOS_STATE)
     self._mqtt.loop_start()
-    self._sm.start()
+    for sm in self._live.values():
+      sm.start()
     self._rec_sm.start()
     # The capture pipeline (camera open + tee + ring) must be up BEFORE vision/
     # audio attach to its appsink/level elements and before live/recording can
@@ -821,7 +879,8 @@ class VideoApp:
 
     log.info("video shutting down")
     reloader.close()
-    self._sm.shutdown()
+    for sm in self._live.values():
+      sm.shutdown()
     self._rec_sm.shutdown()
     self._recorder.shutdown()
     # Detach the analysis consumers, then tear down the one capture pipeline

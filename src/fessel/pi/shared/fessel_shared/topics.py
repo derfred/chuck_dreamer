@@ -11,8 +11,11 @@ Slice-1 topics:
 | arm/video/cmd/live/activate  | supervisor         | video              | no       | 1   |
 | arm/video/cmd/live/deactivate| supervisor         | video              | no       | 1   |
 | arm/video/state/live         | video              | supervisor         | yes      | 1   |
+| arm/video/state/live/<stream>| video              | supervisor         | yes      | 1   |
 | arm/video/heartbeat          | video, supervisor  | each other         | no       | 0   |
 """
+
+from fessel_schemas import DEFAULT_LIVE_STREAM
 
 SITE_PREFIX = "arm"
 
@@ -21,6 +24,17 @@ CMD_LIVE_ACTIVATE = f"{SITE_PREFIX}/video/cmd/live/activate"
 CMD_LIVE_DEACTIVATE = f"{SITE_PREFIX}/video/cmd/live/deactivate"
 STATE_LIVE = f"{SITE_PREFIX}/video/state/live"
 HEARTBEAT = f"{SITE_PREFIX}/video/heartbeat"
+
+# Live streams other than the Pi's own camera (`pi`, on STATE_LIVE) retain
+# their state one level below it. The commands stay on CMD_LIVE_*: their
+# payload names the stream.
+STATE_LIVE_STREAMS = f"{STATE_LIVE}/+"
+
+
+def live_state_topic(stream: str) -> str:
+  """Retained topic carrying the LiveState of live stream `stream`."""
+  return STATE_LIVE if stream == DEFAULT_LIVE_STREAM else f"{STATE_LIVE}/{stream}"
+
 
 # Camera up/down, retained by video (architecture §7.4). supervisor reads this
 # for the `camera` field of GET /state (S3.3).

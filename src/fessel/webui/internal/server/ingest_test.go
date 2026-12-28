@@ -82,15 +82,19 @@ func TestIngestListenerHasNoAPIRoutes(t *testing.T) {
 
 // fakeIngestRelay stands in for the Pion relay on the WHIP route.
 type fakeIngestRelay struct {
-	offers []string
-	closed int
+	offers   []string
+	streams  []string
+	closed   []string
+	sessions []int64
 }
 
-func (f *fakeIngestRelay) HandleIngestOffer(offer, peer string) (string, int64, error) {
+func (f *fakeIngestRelay) HandleIngestOffer(stream, offer, peer string) (string, int64, error) {
 	f.offers = append(f.offers, offer)
+	f.streams = append(f.streams, stream)
 	return "v=0 answer", 7, nil
 }
-func (f *fakeIngestRelay) CloseIngest() { f.closed++ }
+func (f *fakeIngestRelay) CloseIngest(stream string)   { f.closed = append(f.closed, stream) }
+func (f *fakeIngestRelay) CloseIngestSession(id int64) { f.sessions = append(f.sessions, id) }
 
 func TestWhipIngestAnswersOffer(t *testing.T) {
 	rly := &fakeIngestRelay{}
@@ -102,10 +106,31 @@ func TestWhipIngestAnswersOffer(t *testing.T) {
 	if w.Header().Get("Location") != "/whip/ingest/7" || w.Header().Get("Content-Type") != "application/sdp" {
 		t.Fatalf("headers: %v", w.Header())
 	}
-	// Teardown.
+	// Teardown, of the session the Pi was given.
 	w = do(t, h, "DELETE", "/whip/ingest/7", "", false)
-	if w.Code != 200 || rly.closed != 1 {
-		t.Fatalf("%d closed=%d", w.Code, rly.closed)
+	if w.Code != 200 || len(rly.sessions) != 1 || rly.sessions[0] != 7 {
+		t.Fatalf("%d sessions=%v", w.Code, rly.sessions)
+	}
+	// Without a stream, the offer is the Pi's own camera.
+	if len(rly.streams) != 1 || rly.streams[0] != "pi" {
+		t.Fatalf("streams %v", rly.streams)
+	}
+}
+
+func TestWhipIngestNamesItsStream(t *testing.T) {
+	rly := &fakeIngestRelay{}
+	h := (&Ingest{Storage: storage.NewFakeBackend(), Relay: rly}).Handler()
+	if w := do(t, h, "POST", "/whip/ingest?stream=arm-front", "v=0 offer", false); w.Code != 201 {
+		t.Fatalf("%d", w.Code)
+	}
+	if w := do(t, h, "POST", "/whip/ingest?stream=Arm%2Ffront", "v=0 offer", false); w.Code != 400 {
+		t.Fatalf("a malformed stream: %d", w.Code)
+	}
+	if w := do(t, h, "DELETE", "/whip/ingest?stream=arm-front", "", false); w.Code != 200 {
+		t.Fatalf("%d", w.Code)
+	}
+	if len(rly.streams) != 1 || rly.streams[0] != "arm-front" || len(rly.closed) != 1 || rly.closed[0] != "arm-front" {
+		t.Fatalf("streams %v closed %v", rly.streams, rly.closed)
 	}
 }
 

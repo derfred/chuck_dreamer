@@ -7,7 +7,9 @@ Robot-arm monitoring system. This tree is self-contained under
   activate/deactivate relay + heartbeat, plus the Slice 3 action surface
   (Jetson pause/stop/resume, WiZ plug power control with send-and-verify, and
   the `/state` aggregation).
-- **video** — Pi-side GStreamer pipeline + live state machine.
+- **video** — Pi-side GStreamer pipeline + live state machines: one per live
+  stream, the Pi's own camera (`pi`) and the arm's cameras (`arm-<name>`),
+  which it pulls from chuckd as MJPEG and encodes (`video.arm`).
 - **webui** — the single cluster-side Go service: frontend (React) + API +
   the in-process Pion WHIP/WHEP live relay + the recording-store front. It
   forwards `/api/control/*` and `/api/state` to supervisor; the frontend

@@ -18,8 +18,9 @@ Endpoints (authenticated at the network layer by Tailscale identity):
   GET  /diag/payload?size=N      -> N bytes (clamped), for the cluster-side
                                      connection bandwidth probe
   GET  /state                    -> aggregated control-plane state (S3.3)
-  POST /control/live/activate    parameterless      -> arm/video/cmd/live/activate
-  POST /control/live/deactivate  parameterless      -> arm/video/cmd/live/deactivate
+  POST /control/live/activate?stream=S    -> arm/video/cmd/live/activate {stream}
+  POST /control/live/deactivate?stream=S  -> arm/video/cmd/live/deactivate {stream}
+                                 (S: a live stream video announced; default `pi`)
   POST /control/pause            -> Jetson POST /control/pause
   POST /control/stop             -> Jetson POST /control/stop
   POST /control/resume           -> Jetson POST /control/resume
@@ -40,12 +41,15 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
 from fessel_schemas import (
+  DEFAULT_LIVE_STREAM,
   AnomalyRecordingMetadata,
   AnomalyType,
+  Capabilities,
   LiveActivate,
   LiveDeactivate,
   LiveState,
   LiveStateValue,
+  LiveStream,
   RecordingFlagUploadCmd,
   RecordingListItem,
   RecordingMetadata,
@@ -54,6 +58,7 @@ from fessel_schemas import (
   UploadBacklog,
   UploadProgress,
   fessel_version,
+  is_live_stream_id,
 )
 from fessel_shared import ConfigReloader, MqttClient, Storage, load_component_config, topics
 from pydantic import BaseModel, Field
@@ -107,11 +112,14 @@ class Relay:
     )
     self._stop = threading.Event()
     self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="hb", daemon=True)
-    # Cache of the latest retained live state + an ordered history of state
-    # values, so the integration test can assert the off->starting->running
-    # ->off progression via an HTTP read path (no MQTT exposed off-Pi).
-    self._live_state: dict | None = None
-    self._live_history: list[str] = []
+    # Per live stream: the latest retained live state + an ordered history of
+    # state values, so the integration test can assert the off->starting->
+    # running->off progression via an HTTP read path (no MQTT exposed off-Pi).
+    self._live_state: dict[str, dict] = {}
+    self._live_history: dict[str, list[str]] = {}
+    # The live streams video announced (retained capabilities), id -> label;
+    # None until it has.
+    self._live_labels: dict[str, str] | None = None
     self._lock = threading.Lock()
     self.on_camera: Callable[[bool | None], None] | None = None
     # Slice 4: recording state + upload backlog pushed into the control plane,
@@ -120,7 +128,7 @@ class Relay:
     self.on_backlog: Callable[[UploadBacklog], None] | None = None
     self.on_uploader_heartbeat: Callable[[], None] | None = None
     # §2.12: the bandwidth coordinator needs live-viewer presence; fired with
-    # True when the live state machine is `running`, else False.
+    # True while any live stream is `running`, else False.
     self.on_live_running: Callable[[bool], None] | None = None
     self._backlog_count = 0
     self._backlog_oldest: int | None = None
@@ -131,9 +139,18 @@ class Relay:
 
   def start(self) -> None:
     self._mqtt.connect()
-    # STATE_LIVE has a model (LiveState) -> validate at the transport.
+    # STATE_LIVE has a model (LiveState) -> validate at the transport. The Pi's
+    # own stream retains its state there, every other one a level below.
+    for topic in (topics.STATE_LIVE, topics.STATE_LIVE_STREAMS):
+      self._mqtt.subscribe_model(
+        topic, LiveState.model_validate, self._on_live_state, qos=topics.QOS_STATE
+      )
+    # Which live streams there are: video's retained capabilities.
     self._mqtt.subscribe_model(
-      topics.STATE_LIVE, LiveState.model_validate, self._on_live_state, qos=topics.QOS_STATE
+      topics.CAPABILITIES,
+      Capabilities.model_validate,
+      self._on_capabilities,
+      qos=topics.QOS_CAPABILITIES,
     )
     # STATE_CAMERA has no dedicated payload model yet (video may publish a
     # richer body than {"up": bool}); stay on raw subscribe and read defensively.
@@ -195,17 +212,29 @@ class Relay:
     """Publish helper the control plane uses for verified plug state."""
     self._mqtt.publish(topic, payload, qos=qos, retain=retain)
 
-  def _on_live_state(self, _topic: str, live: LiveState) -> None:
+  def _on_live_state(self, topic: str, live: LiveState) -> None:
     # Validated by subscribe_model. Cache the dumped dict (JSON-serialisable
-    # for the /state/live read path) and track the ordered state history.
+    # for the /state/live read path) and track the ordered state history. The
+    # topic says whose state it is: the payload of an older video names none.
+    stream = (
+      DEFAULT_LIVE_STREAM if topic == topics.STATE_LIVE else topic.rsplit("/", 1)[-1]
+    )
     with self._lock:
-      self._live_state = live.model_dump(mode="json")
+      self._live_state[stream] = {**live.model_dump(mode="json"), "stream": stream}
+      history = self._live_history.setdefault(stream, [])
       state = live.state.value
-      if not self._live_history or self._live_history[-1] != state:
-        self._live_history.append(state)
-    # §2.12: a live viewer is present exactly while the live branch is running.
+      if not history or history[-1] != state:
+        history.append(state)
+      running = any(
+        st["state"] == LiveStateValue.running.value for st in self._live_state.values()
+      )
+    # §2.12: a live viewer is present exactly while a live stream is running.
     if self.on_live_running is not None:
-      self.on_live_running(live.state is LiveStateValue.running)
+      self.on_live_running(running)
+
+  def _on_capabilities(self, _topic: str, caps: Capabilities) -> None:
+    with self._lock:
+      self._live_labels = {stream: s.label for stream, s in caps.live_streams.items()}
 
   def _on_camera_state(self, _topic: str, payload: dict) -> None:
     # video publishes {"up": true|false} (or a richer body with an `up` field)
@@ -280,11 +309,31 @@ class Relay:
       return dict(got) if got is not None else None
 
   def live_state(self) -> dict:
+    """The Pi's own stream at the top (as before there were several), and
+    every stream under `streams`."""
     with self._lock:
-      return {
-        "current": self._live_state,
-        "history": list(self._live_history),
+      streams = {
+        stream: {"current": self._live_state.get(stream), "history": list(history)}
+        for stream, history in self._live_history.items()
       }
+    pi = streams.get(DEFAULT_LIVE_STREAM, {"current": None, "history": []})
+    return {**pi, "streams": streams}
+
+  def is_live_stream(self, stream: str) -> bool:
+    """Whether video sends `stream`. Before it has said which streams there
+    are, only the Pi's own."""
+    with self._lock:
+      labels = self._live_labels
+    return stream in labels if labels is not None else stream == DEFAULT_LIVE_STREAM
+
+  def live_streams(self) -> dict[str, LiveStream]:
+    """The live streams there are, with their state, for /state."""
+    with self._lock:
+      labels = dict(self._live_labels or {})
+      states = {stream: st["state"] for stream, st in self._live_state.items()}
+    return {
+      stream: LiveStream(label=label, state=states.get(stream)) for stream, label in labels.items()
+    }
 
   def stop(self) -> None:
     self._stop.set()
@@ -438,24 +487,31 @@ def create_app(
     # retained arm/video/state/live plus the ordered state history.
     return relay.live_state()
 
+  def _live_stream(stream: str) -> str:
+    if not is_live_stream_id(stream):
+      raise HTTPException(status_code=400, detail="malformed live stream id")
+    if not relay.is_live_stream(stream):
+      raise HTTPException(status_code=404, detail=f"no live stream {stream!r}")
+    return stream
+
   @app.post("/control/live/activate")
-  def live_activate() -> dict:
-    # Parameterless (architecture §2.2/§2.9): no mode, no path. Any legacy
-    # JSON body a caller still sends ({"path": ...}, {"mode": ...}, the old
-    # raw-query form) is accepted and IGNORED — no body parameter is declared,
-    # so FastAPI never parses or validates it.
-    cmd = LiveActivate()
-    log.info("relay activate")
+  def live_activate(stream: str = DEFAULT_LIVE_STREAM) -> dict:
+    # No mode (architecture §2.2/§2.9): only the stream, as ?stream=, and the
+    # Pi's own camera without it. Any legacy JSON body a caller still sends
+    # ({"path": ...}, {"mode": ...}, the old raw-query form) is accepted and
+    # IGNORED — no body parameter is declared, so FastAPI never parses it.
+    cmd = LiveActivate(stream=_live_stream(stream))
+    log.info("relay activate %s", cmd.stream)
     relay.publish_activate(cmd)
-    return {"relayed": "activate"}
+    return {"relayed": "activate", "stream": cmd.stream}
 
   @app.post("/control/live/deactivate")
-  def live_deactivate() -> dict:
-    # Parameterless; legacy bodies accepted and ignored (see activate).
-    cmd = LiveDeactivate()
-    log.info("relay deactivate")
+  def live_deactivate(stream: str = DEFAULT_LIVE_STREAM) -> dict:
+    # Legacy bodies accepted and ignored (see activate).
+    cmd = LiveDeactivate(stream=_live_stream(stream))
+    log.info("relay deactivate %s", cmd.stream)
     relay.publish_deactivate(cmd)
-    return {"relayed": "deactivate"}
+    return {"relayed": "deactivate", "stream": cmd.stream}
 
   # --- Slice 3 control surface (S3.3, S3.4) ---------------------------------
   # Authenticated at the network layer (Tailscale identity); no app-level auth,
@@ -520,7 +576,8 @@ def create_app(
     # Read-only, idempotent: returns the locally cached view (updated on every
     # action + a slow background refresh). It does NOT re-query the Jetson or
     # the plugs per call (that would amplify load and add latency, S3.3).
-    return ctl.state().model_dump()
+    st = ctl.state()
+    return st.model_copy(update={"live_streams": relay.live_streams()}).model_dump()
 
   @app.post("/control/pause")
   def control_pause(request: Request) -> dict:

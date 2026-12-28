@@ -12,9 +12,24 @@ type ModeTriplet struct {
 }
 
 type Capabilities struct {
-	RecordingMode      ModeTriplet `json:"recording_mode"`
-	MaxLookbackSeconds float64     `json:"max_lookback_seconds"`
+	RecordingMode      ModeTriplet           `json:"recording_mode"`
+	MaxLookbackSeconds float64               `json:"max_lookback_seconds"`
+	LiveStreams        map[string]LiveStream `json:"live_streams,omitempty"`
 }
+
+type LiveStream struct {
+	Label string          `json:"label"`
+	State *LiveStateValue `json:"state"`
+}
+
+type LiveStateValue string
+
+const (
+	LiveStateValueOff      LiveStateValue = "off"
+	LiveStateValueStarting LiveStateValue = "starting"
+	LiveStateValueRunning  LiveStateValue = "running"
+	LiveStateValueStopping LiveStateValue = "stopping"
+)
 
 type LiveViewError struct {
 	Error  LiveViewErrorCode `json:"error"`

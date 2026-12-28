@@ -360,7 +360,12 @@ func (m *Monitor) Snapshot() map[string]any {
 //
 // The gate is an optimisation for *sustained, confident* outages only, never
 // load-bearing for correctness.
-func (m *Monitor) GateLiveView() (ok bool, reason string) {
+func (m *Monitor) GateLiveView() (ok bool, reason string) { return m.GateStream(true) }
+
+// GateStream is GateLiveView for a live stream: ownCamera for the Pi's own
+// camera; the arm's cameras (chuckd's) do without it, so a missing Pi camera
+// does not keep them from being watched.
+func (m *Monitor) GateStream(ownCamera bool) (ok bool, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	byID := map[string]Fact{}
@@ -375,7 +380,7 @@ func (m *Monitor) GateLiveView() (ok bool, reason string) {
 		return false, "Pi unreachable"
 	}
 	if pi.State == "green" {
-		if byID["camera"].State == "red" {
+		if ownCamera && byID["camera"].State == "red" {
 			return false, "camera not detected"
 		}
 		if byID["video"].State == "red" {

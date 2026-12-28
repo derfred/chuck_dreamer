@@ -53,6 +53,26 @@ video:
     # Pi-side complement of the relay's live_activation_timeout.
     connect_timeout_s: 15.0
 
+  arm:
+    # The arm's cameras, as live streams besides the Pi's own. chuckd, on the
+    # computer at the arm, serves each as MJPEG (GET /ui/camera/<name>/stream);
+    # while someone watches one in the web UI, the Pi pulls it over the LAN,
+    # encodes it and sends it to the relay like its own camera, as the stream
+    # arm-<name>. Each watched camera costs one more hardware encoder session
+    # on the Pi and its bitrate on the uplink. Restart-only.
+    # chuckd's [http] address: the host of supervisor.control.jetson.base_url.
+    base_url: http://192.168.1.40:8080
+    # chuckd's camera names (its [cameras.<name>] tables), each with an
+    # optional label for the camera picker. None: only the Pi's own camera.
+    cameras: {}
+    #   front: {}
+    #   wrist: {label: "Gripper"}
+    # The live profile the Pi encodes them at.
+    resolution: 640x480
+    fps: 10
+    bitrate_bps: 800000
+    connect_timeout_s: 15.0
+
   recording:
     # The always-on ring buffer IS the recording buffer (V4.1/V4.2): a recording
     # copies the relevant window out of the ring, so one section describes both.

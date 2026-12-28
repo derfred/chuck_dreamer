@@ -338,6 +338,13 @@ This is what fessel's supervisor asks of the computer at the arm: `GET /state` a
 `GET /healthz` for everybody, and `POST /control/pause`, `/control/stop` and
 `/control/resume` with `Authorization: Bearer <token>`.
 
+fessel's Pi also shows the cameras in fessel's web UI. It reads
+`GET /ui/camera/<name>/stream`, the stream the operator's page shows too: every
+image of the camera as it comes, as MJPEG (`multipart/x-mixed-replace`). It
+ends once the camera has no image younger than its `stale_after_s`, and is
+`503` while there is none; the Pi then asks again. At most 8 streams are open
+at once, so that the page always gets an answer.
+
 - `stop` is an e-stop. None of these releases one: that takes the operator's page,
   or `python -m chuck_dreamer.daemon release`.
 - `resume` ends a pause of the running session, else it is `409`.

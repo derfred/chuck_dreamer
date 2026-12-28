@@ -24,7 +24,7 @@ use chuck_rt_core::telemetry::{Event, Sink as _};
 use nalgebra::{Isometry3, Quaternion, UnitQuaternion};
 use serde::Serialize;
 
-use crate::camera::Cameras;
+use crate::camera::{Camera, Cameras};
 use crate::config::{Config, Error, JOINTS, Joints, Profile};
 use crate::leader::{self, Leader};
 use crate::protocol::{
@@ -610,6 +610,11 @@ impl Daemon {
                 .collect(),
             status,
         })
+    }
+
+    /// A camera, by its modality.
+    pub fn camera(&self, camera: &str) -> Option<Arc<Camera>> {
+        self.cameras.get(camera).cloned()
     }
 
     /// The latest image of a camera, by its modality.

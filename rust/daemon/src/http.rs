@@ -3,6 +3,9 @@
 //! For the operator, in a browser, with neither login nor encryption:
 //! - `GET /`: a page with what the arm is doing, and buttons
 //! - `GET /ui/state`, `GET /ui/camera/<name>`: what it shows
+//! - `GET /ui/camera/<name>/stream`: every image of a camera as it comes, as
+//!   `multipart/x-mixed-replace`, for the page and for fessel's Pi, which
+//!   sends it on. It ends once the camera has no recent image.
 //! - `POST /ui/<button>`, maybe with `?estop=<number>`: only from that page, not
 //!   from others that are open in the same browser
 //!
@@ -24,6 +27,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::camera::{Camera, Frame};
 use crate::config::{self, Error, Token};
 use crate::protocol::{Code, Estop, Fault, Limp, Pose, Return, Status};
 use crate::server::Until;
@@ -34,6 +38,9 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const MAX_HEAD: u64 = 8 * 1024;
 const MAX_BODY: u64 = 64 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+/// Of those, the streams, which stay: the rest are for the page's questions.
+const MAX_STREAMS: usize = 8;
+const BOUNDARY: &str = "frame";
 
 const PAGE: &str = include_str!("page.html");
 
@@ -52,6 +59,7 @@ pub fn serve(
     let accept = move || {
         let token = Arc::new(token);
         let open = Arc::new(AtomicUsize::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 thread::sleep(Duration::from_millis(100));
@@ -61,11 +69,15 @@ pub fn serve(
                 continue;
             }
             open.fetch_add(1, Ordering::Relaxed);
-            let (daemon, token, count) =
-                (Arc::clone(&daemon), Arc::clone(&token), Arc::clone(&open));
+            let (daemon, token, count, streams) = (
+                Arc::clone(&daemon),
+                Arc::clone(&token),
+                Arc::clone(&open),
+                Arc::clone(&streams),
+            );
             let started = thread::Builder::new().name("http".into()).spawn(move || {
                 // Whoever has gone needs no answer.
-                let _ = answer(&daemon, token.as_ref().as_ref(), stream);
+                let _ = answer(&daemon, token.as_ref().as_ref(), &streams, stream);
                 count.fetch_sub(1, Ordering::Relaxed);
             });
             if started.is_err() {
@@ -106,7 +118,12 @@ impl From<(u16, Value)> for Answer {
     }
 }
 
-fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io::Result<()> {
+fn answer(
+    daemon: &Daemon,
+    token: Option<&Token>,
+    streams: &AtomicUsize,
+    stream: TcpStream,
+) -> std::io::Result<()> {
     stream.set_write_timeout(Some(PATIENCE))?;
     let mut input = BufReader::new(Until::after(PATIENCE, &stream));
     let Answer { code, kind, body } = match head(&mut input) {
@@ -114,7 +131,24 @@ fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io:
             // Left unread, it would have the connection reset under our answer.
             let body = (&mut input).take(head.length.min(MAX_BODY));
             std::io::copy(&mut { body }, &mut std::io::sink())?;
-            respond(daemon, token, &head)
+            match streamed(daemon, &head) {
+                Some(camera) if streams.fetch_add(1, Ordering::Relaxed) < MAX_STREAMS => {
+                    let sent = match camera.next_frame(None) {
+                        Some(first) => send_stream(&camera, first, &stream).map(|()| None),
+                        None => Ok(Some((503, json!({"error": "no recent image"})).into())),
+                    };
+                    streams.fetch_sub(1, Ordering::Relaxed);
+                    match sent? {
+                        Some(answer) => answer,
+                        None => return Ok(()),
+                    }
+                }
+                Some(_) => {
+                    streams.fetch_sub(1, Ordering::Relaxed);
+                    (503, json!({"error": "too many streams"})).into()
+                }
+                None => respond(daemon, token, &head),
+            }
         }
         Err(e) if e.kind() == ErrorKind::InvalidData => {
             (400, json!({"error": "bad request"})).into()
@@ -139,6 +173,42 @@ fn answer(daemon: &Daemon, token: Option<&Token>, stream: TcpStream) -> std::io:
         body.len()
     );
     (&stream).write_all(&[head.as_bytes(), &body].concat())
+}
+
+/// The camera whose stream this asks for, if there is one.
+fn streamed(daemon: &Daemon, head: &Head) -> Option<Arc<Camera>> {
+    let path = head.path.strip_prefix("/ui/")?.strip_suffix("/stream")?;
+    if head.method != "GET" || !path.starts_with("camera/") {
+        return None;
+    }
+    daemon.camera(path)
+}
+
+/// Every image of the camera as it comes, from `frame` on, until it has no
+/// recent one or the other side is gone.
+fn send_stream(camera: &Camera, frame: Arc<Frame>, stream: &TcpStream) -> std::io::Result<()> {
+    // An image should not wait for the one after it.
+    stream.set_nodelay(true)?;
+    let mut out = stream;
+    out.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={BOUNDARY}\r\n\
+             Cache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\
+             Content-Security-Policy: frame-ancestors 'none'\r\n\r\n"
+        )
+        .as_bytes(),
+    )?;
+    let mut frame = Some(frame);
+    while let Some(now) = frame {
+        let Some(jpeg) = now.compressed() else { break };
+        let part = format!(
+            "--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.jpeg.len()
+        );
+        out.write_all(&[part.as_bytes(), &jpeg.jpeg, b"\r\n"].concat())?;
+        frame = camera.next_frame(Some(&now));
+    }
+    out.write_all(format!("--{BOUNDARY}--\r\n").as_bytes())
 }
 
 fn head(input: &mut impl BufRead) -> std::io::Result<Head> {

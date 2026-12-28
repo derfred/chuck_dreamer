@@ -7,7 +7,11 @@ export type Resolution = string;
 export type Fps = number;
 export type BitrateBps = number;
 export type MaxLookbackSeconds = number;
+export type Label = string;
 export type LiveStateValue = "off" | "starting" | "running" | "stopping";
+export type Stream = string;
+export type Stream1 = string;
+export type Stream2 = string;
 export type Path = string | null;
 /**
  * Error codes of a rejected POST /whep (webui relay, architecture §2.3).
@@ -18,7 +22,7 @@ export type Reason = string;
 export type On = boolean | null;
 export type Verified = boolean;
 export type VerifiedAt = string | null;
-export type Label = string | null;
+export type Label1 = string | null;
 export type AutoOffAt = string | null;
 export type Up = boolean | null;
 /**
@@ -138,6 +142,7 @@ export interface FesselSchemas {
   LiveActivate?: LiveActivate;
   LiveDeactivate?: LiveDeactivate;
   LiveState?: LiveState;
+  LiveStream?: LiveStream;
   LiveViewError?: LiveViewError;
   PlugState?: PlugState;
   CameraState?: CameraState;
@@ -180,29 +185,48 @@ export interface ModeTriplet {
 export interface Capabilities {
   recording_mode: ModeTriplet;
   max_lookback_seconds: MaxLookbackSeconds;
+  live_streams?: LiveStreams;
+  [k: string]: unknown;
+}
+export interface LiveStreams {
+  [k: string]: LiveStream;
+}
+/**
+ * A live stream the Pi can send, keyed by its id.
+ *
+ * In Capabilities: what exists (video's config). In StateResponse: that plus
+ * the stream's live state, so the dashboard can offer the streams there are.
+ */
+export interface LiveStream {
+  label: Label;
+  state?: LiveStateValue | null;
   [k: string]: unknown;
 }
 /**
  * Payload of arm/video/cmd/live/activate.
  *
- * Parameterless (architecture §2.2): the live profile is a deploy-time config
- * setting on video, not a per-session parameter. The message carries no
- * fields; it means "a viewer wants the live stream; attach the sender."
+ * No mode (architecture §2.2): the live profile is a deploy-time config
+ * setting on video, not a per-session parameter. It means "a viewer wants
+ * this live stream; attach its sender." Only the stream is named.
  */
 export interface LiveActivate {
+  stream?: Stream;
   [k: string]: unknown;
 }
 /**
- * Payload of arm/video/cmd/live/deactivate. Parameterless.
+ * Payload of arm/video/cmd/live/deactivate: the stream nobody watches.
  */
 export interface LiveDeactivate {
+  stream?: Stream1;
   [k: string]: unknown;
 }
 /**
- * Retained payload on arm/video/state/live.
+ * Retained payload on arm/video/state/live (`pi`) and
+ * arm/video/state/live/<stream> (every other stream).
  */
 export interface LiveState {
   state: LiveStateValue;
+  stream?: Stream2;
   path?: Path;
   mode?: ModeTriplet | null;
   [k: string]: unknown;
@@ -237,7 +261,7 @@ export interface PlugState {
   on?: On;
   verified?: Verified;
   verified_at?: VerifiedAt;
-  label?: Label;
+  label?: Label1;
   auto_off_at?: AutoOffAt;
   [k: string]: unknown;
 }
@@ -426,6 +450,9 @@ export interface ArmBreach {
  * Slice 5 adds `vision` and `audio` (live sensing values + health) and
  * `recent_anomalies` (a short tail of the in-memory anomaly log), so the
  * dashboard's sensing strip and recent-anomalies panel read from the same poll.
+ *
+ * `live_streams` tells the dashboard which live views it can offer: the Pi's
+ * camera and the arm's, from video's capabilities, with their live state.
  */
 export interface StateResponse {
   safety_state?: SafetyState;
@@ -438,8 +465,12 @@ export interface StateResponse {
   audio?: AudioState;
   recent_anomalies?: RecentAnomalies;
   version?: VersionState | null;
+  live_streams?: LiveStreams1;
   [k: string]: unknown;
 }
 export interface Plugs {
   [k: string]: PlugState;
+}
+export interface LiveStreams1 {
+  [k: string]: LiveStream;
 }

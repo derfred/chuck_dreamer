@@ -249,6 +249,7 @@ function drawCameras(s) {
   const c = s.status.cameras[camera];
   $("cam").classList.toggle("lost", !!c.trouble);
   put("camsaid", c.trouble ? `<b>No new image${c.age_s === null ? "" : ` for ${time(c.age_s)}`}: ${esc(c.trouble)}</b>` : "");
+  look();
 }
 
 function draw(s) {
@@ -267,6 +268,7 @@ function lost(why) {
   put("word", "No connection");
   put("next", `The daemon does not answer (${esc(why)}). What is below is old. <b>STOP on this page may not work: use the switch of the power supply.</b>`);
   put("acts", "");
+  look();
 }
 
 const patient = () => AbortSignal.timeout(PATIENCE_MS);
@@ -322,14 +324,22 @@ $("acts").addEventListener("click", e => {
 $("cams").addEventListener("click", e => { if (e.target.dataset.cam) { camera = e.target.dataset.cam; if (state) drawCameras(state); } });
 
 const image = document.querySelector("#cam img");
+// The stream the image shows, if any. The daemon ends it when the camera has
+// no new image, and the image keeps the last one.
+let streaming = null;
 function look() {
-  if (camera && state && !document.hidden) image.src = `ui/${camera}?${Date.now()}`;
-  else setTimeout(look, 500);
+  const c = camera && state && state.status.cameras[camera];
+  const want = c && !c.trouble && !document.hidden ? camera : null;
+  if (want === streaming) return;
+  // A still ends a stream that nobody sees, and keeps what it showed.
+  if (want) image.src = `ui/${want}/stream?${Date.now()}`;
+  else if (streaming && document.hidden) image.src = `ui/${streaming}?${Date.now()}`;
+  streaming = want;
 }
-image.addEventListener("load", () => setTimeout(look, POLL_MS));
-image.addEventListener("error", () => setTimeout(look, 1000));
+// Lost, or never there: the next state tried again.
+image.addEventListener("error", () => { streaming = null; });
+document.addEventListener("visibilitychange", look);
 poll();
-look();
 </script>
 </body>
 </html>

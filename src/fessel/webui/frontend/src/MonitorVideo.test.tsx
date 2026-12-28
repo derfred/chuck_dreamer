@@ -162,3 +162,59 @@ describe("resting-stage freeze-frame", () => {
     await tick(config.snapshotPollMs); // drain the next scheduled poll before unmount
   });
 });
+
+describe("choosing the camera", () => {
+  const streams = {
+    "arm-front": { label: "Arm: front", state: null },
+    pi: { label: "Pi camera", state: "off" as const },
+  };
+  const whepPosts = () =>
+    (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls
+      .filter(([, init]) => (init as RequestInit | undefined)?.method === "POST")
+      .map(([url]) => url as string);
+
+  it("offers no choice while there is only the Pi's camera", async () => {
+    render(<MonitorVideo streams={{ pi: streams.pi }} />);
+    await tick(0);
+    expect(screen.queryByRole("group", { name: "Camera" })).toBeNull();
+  });
+
+  it("watches the camera chosen, and moves a running stream to another", async () => {
+    render(<MonitorVideo streams={streams} />);
+    await tick(0);
+    // The Pi's own first, chosen until another is.
+    const choice = (name: string) => screen.getByRole("button", { name });
+    expect(choice("Pi camera").getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      fireEvent.click(choice("Arm: front"));
+    });
+    // The snapshot is the Pi camera's, so the arm's resting stage shows none.
+    expect(screen.queryByAltText("Recent camera snapshot (not live)")).toBeNull();
+    await act(async () => {
+      fireEvent.click(choice("Stream On"));
+    });
+    await tick(0);
+    expect(whepPosts()).toEqual(["/whep?stream=arm-front"]);
+    const armPc = createdPcs[createdPcs.length - 1];
+    await act(async () => {
+      fireEvent.click(choice("Pi camera"));
+    });
+    await tick(0);
+    expect(armPc.closed).toBe(true);
+    expect(whepPosts()).toEqual(["/whep?stream=arm-front", "/whep"]);
+  });
+
+  it("falls back to the Pi's camera when the chosen one is gone", async () => {
+    const { rerender } = render(<MonitorVideo streams={streams} />);
+    await tick(0);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Arm: front" }));
+    });
+    rerender(<MonitorVideo streams={{ pi: streams.pi }} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stream On" }));
+    });
+    await tick(0);
+    expect(whepPosts()).toEqual(["/whep"]);
+  });
+});

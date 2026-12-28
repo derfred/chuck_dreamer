@@ -904,3 +904,76 @@ def test_validate_config_rejects_bad_tunables():
       "anomalies": {"log_cap": 50, "recent_cap": 5, "heartbeat_staleness_s": 6.0},
     }
   )
+
+
+# --- several live streams: the Pi's camera and the arm's ----------------------
+
+CAPS = {
+  "recording_mode": {"resolution": "1280x720", "fps": 30, "bitrate_bps": 2_000_000},
+  "max_lookback_seconds": 120,
+  "live_streams": {"pi": {"label": "Pi camera"}, "arm-front": {"label": "Arm: front"}},
+}
+
+
+def test_a_stream_is_activated_once_video_has_announced_it(monkeypatch):
+  client, published = make_client(monkeypatch)
+  with client:
+    relay = client.app.state.relay
+    # Before video's capabilities, there is only the Pi's own camera.
+    assert client.post("/control/live/activate?stream=arm-front").status_code == 404
+    assert client.post("/control/live/activate").status_code == 200
+    relay._mqtt.deliver("arm/video/capabilities", CAPS)
+    r = client.post("/control/live/activate?stream=arm-front")
+    assert r.status_code == 200 and r.json() == {"relayed": "activate", "stream": "arm-front"}
+    assert client.post("/control/live/deactivate?stream=arm-front").status_code == 200
+    assert client.post("/control/live/activate?stream=arm-back").status_code == 404
+    assert client.post("/control/live/activate?stream=Arm%2Ffront").status_code == 400
+  commands = [(p[0].rsplit("/", 1)[-1], p[1]) for p in published if "/cmd/live/" in p[0]]
+  assert commands == [
+    ("activate", {"stream": "pi"}),
+    ("activate", {"stream": "arm-front"}),
+    ("deactivate", {"stream": "arm-front"}),
+  ]
+
+
+def test_state_tells_the_streams_and_their_state(monkeypatch):
+  from fessel_schemas import LiveState
+
+  client, _ = make_client(monkeypatch)
+  with client:
+    relay = client.app.state.relay
+    assert client.get("/state").json()["live_streams"] == {}
+    relay._mqtt.deliver("arm/video/capabilities", CAPS)
+    relay._on_live_state(
+      "arm/video/state/live/arm-front", LiveState(state="running", stream="arm-front")
+    )
+    relay._on_live_state("arm/video/state/live", LiveState(state="off"))
+    assert client.get("/state").json()["live_streams"] == {
+      "pi": {"label": "Pi camera", "state": "off"},
+      "arm-front": {"label": "Arm: front", "state": "running"},
+    }
+    live = client.get("/state/live").json()
+    # The Pi's own at the top, as before; every stream below.
+    assert (live["current"]["state"], live["history"]) == ("off", ["off"])
+    assert live["streams"]["arm-front"]["history"] == ["running"]
+    assert live["streams"]["arm-front"]["current"]["stream"] == "arm-front"
+
+
+def test_any_running_stream_is_a_live_viewer(monkeypatch):
+  from fessel_schemas import LiveState
+
+  client, _ = make_client(monkeypatch)
+  with client:
+    relay = client.app.state.relay
+    seen: list[bool] = []
+    relay.on_live_running = seen.append
+    relay._on_live_state(
+      "arm/video/state/live/arm-front", LiveState(state="running", stream="arm-front")
+    )
+    relay._on_live_state("arm/video/state/live", LiveState(state="running"))
+    relay._on_live_state(
+      "arm/video/state/live/arm-front", LiveState(state="off", stream="arm-front")
+    )
+    relay._on_live_state("arm/video/state/live", LiveState(state="off"))
+  # Uploads may resume only once neither stream is watched.
+  assert seen == [True, True, True, False]
