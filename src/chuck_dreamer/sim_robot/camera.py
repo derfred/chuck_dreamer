@@ -49,6 +49,10 @@ def _film(model: Any, state: Any, device: str, width: int, height: int, fps: flo
   signal.signal(signal.SIGINT, signal.SIG_IGN)               # the parent ends us
   data     = mujoco.MjData(model)
   renderer = mujoco.Renderer(model, height, width)
+  # The first image takes longest. Only then is the camera there.
+  mujoco.mj_forward(model, data)
+  renderer.update_scene(data, camera="main_camera")
+  renderer.render()
   camera   = SimCamera(device)
   due      = time.monotonic()
   while os.getppid() == parent:
