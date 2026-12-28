@@ -63,18 +63,18 @@ type HealthAPI interface {
 
 // ViewerRelay is the slice of the relay the WHEP endpoints use.
 type ViewerRelay interface {
-	HandleViewerOffer(offer, peer string) (answer string, id int64, err error)
+	HandleViewerOffer(stream, offer, peer string) (answer string, id int64, err error)
 	CloseViewer(id int64)
 }
 
 type Public struct {
-	Auth       auth.Headers
-	Supervisor SupervisorAPI
-	Storage    storage.Backend
-	Health     HealthAPI
-	Relay      ViewerRelay       // nil -> /whep returns 503 "relay disabled"
-	Controller *relay.Controller // nil -> no gate/activation (tests)
-	StaticDir  string
+	Auth        auth.Headers
+	Supervisor  SupervisorAPI
+	Storage     storage.Backend
+	Health      HealthAPI
+	Relay       ViewerRelay        // nil -> /whep returns 503 "relay disabled"
+	Controllers *relay.Controllers // nil -> no gate/activation (tests)
+	StaticDir   string
 }
 
 func (p *Public) Handler() http.Handler {
@@ -364,7 +364,9 @@ func spaFileServer(dir string) http.Handler {
 // the presence of valid identity headers IS the authorisation (no token). It
 // runs the health gate + first-viewer activation, blocking up to
 // live_activation_timeout before answering, so camera-down surfaces as a WHEP
-// error rather than black frames.
+// error rather than black frames. `?stream=` names the live stream (the Pi's
+// own camera without it); whether the Pi sends it is supervisor's to say, so
+// an unknown one fails its activation.
 func (p *Public) handleWHEP(w http.ResponseWriter, r *http.Request) {
 	identity := p.Auth.Read(r)
 	if identity == nil {
@@ -377,14 +379,26 @@ func (p *Public) handleWHEP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	stream := r.URL.Query().Get("stream")
+	if stream == "" {
+		stream = relay.DefaultStream
+	}
+	if !relay.ValidStream(stream) {
+		writeDetail(w, http.StatusBadRequest, "malformed live stream id")
+		return
+	}
 	offer, err := io.ReadAll(r.Body)
 	if err != nil || len(offer) == 0 {
 		writeDetail(w, http.StatusBadRequest, "missing SDP offer")
 		return
 	}
 
-	if p.Controller != nil {
-		if err := p.Controller.ViewerJoining(r.Context()); err != nil {
+	if p.Controllers != nil {
+		ctrl, err := p.Controllers.For(stream)
+		if err == nil {
+			err = ctrl.ViewerJoining(r.Context())
+		}
+		if err != nil {
 			var gate *relay.GateRejectedError
 			var actFail *relay.ActivationFailedError
 			switch {
@@ -400,17 +414,21 @@ func (p *Public) handleWHEP(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadGateway, schemas.LiveViewError{
 					Error: schemas.LiveViewErrorCodeLiveActivationFailed, Reason: actFail.Detail,
 				})
+			case errors.Is(err, relay.ErrTooManyStreams):
+				writeJSON(w, http.StatusServiceUnavailable, schemas.LiveViewError{
+					Error: schemas.LiveViewErrorCodeLiveUnavailable, Reason: err.Error(),
+				})
 			default:
 				writeJSON(w, http.StatusInternalServerError, schemas.LiveViewError{
 					Error: schemas.LiveViewErrorCodeLiveError, Reason: err.Error(),
 				})
 			}
-			slog.Info("whep rejected", "operator", identity.User, "err", err)
+			slog.Info("whep rejected", "operator", identity.User, "stream", stream, "err", err)
 			return
 		}
 	}
 
-	answer, id, err := p.Relay.HandleViewerOffer(string(offer), r.RemoteAddr)
+	answer, id, err := p.Relay.HandleViewerOffer(stream, string(offer), r.RemoteAddr)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, schemas.LiveViewError{
 			Error: schemas.LiveViewErrorCodeWhepNegotiateFailed, Reason: err.Error(),

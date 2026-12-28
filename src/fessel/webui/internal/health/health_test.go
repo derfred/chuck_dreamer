@@ -246,6 +246,10 @@ func TestGateLiveView(t *testing.T) {
 	if ok, reason := m.GateLiveView(); ok || reason != "camera not detected" {
 		t.Fatalf("gate: %v %q", ok, reason)
 	}
+	// ...which says nothing about the arm's cameras (chuckd's).
+	if ok, reason := m.GateStream(false); !ok {
+		t.Fatalf("arm gate: %v %q", ok, reason)
+	}
 
 	// Video down -> differentiated reject.
 	body = healthyState()

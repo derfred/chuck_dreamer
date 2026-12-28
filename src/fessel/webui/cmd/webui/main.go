@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -73,7 +74,7 @@ func main() {
 		slog.Error("init relay", "err", err)
 		os.Exit(1)
 	}
-	mon := health.NewMonitor(sup, rly, health.Config{
+	mon := health.NewMonitor(sup, rly.Status(), health.Config{
 		RefreshInterval: cfg.HealthRefresh,
 		FreshThreshold:  cfg.HealthFresh,
 		StaleThreshold:  cfg.HealthStale,
@@ -81,31 +82,29 @@ func main() {
 	mon.Start()
 	defer mon.Stop()
 
-	// Activation ownership (§2.3): the controller drives supervisor's
-	// parameterless live activate/deactivate.
-	ctrl := &relay.Controller{
-		Gate: mon.GateLiveView,
-		Activate: func() error {
-			res := sup.Post("/control/live/activate", nil)
-			if res.StatusCode < 200 || res.StatusCode >= 300 {
-				return fmt.Errorf("supervisor activate returned %d: %v", res.StatusCode, res.Body)
-			}
-			return nil
-		},
-		Deactivate: func() error {
-			res := sup.Post("/control/live/deactivate", nil)
-			if res.StatusCode < 200 || res.StatusCode >= 300 {
-				return fmt.Errorf("supervisor deactivate returned %d: %v", res.StatusCode, res.Body)
-			}
-			return nil
-		},
-		IngestLive:        rly.IngestLive,
-		WaitIngest:        rly.WaitIngest,
-		ActivationTimeout: cfg.LiveActivationTimeout,
-		IdleTimeout:       cfg.LiveIdleTimeout,
-		Metrics:           metrics,
+	// Activation ownership (§2.3): one controller per live stream drives
+	// supervisor's live activate/deactivate of that stream.
+	liveControl := func(action, stream string) error {
+		res := sup.Post("/control/live/"+action+"?stream="+url.QueryEscape(stream), nil)
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			return fmt.Errorf("supervisor %s of %s returned %d: %v", action, stream, res.StatusCode, res.Body)
+		}
+		return nil
 	}
-	rly.SetViewerCountHook(ctrl.ViewerCountChanged)
+	ctrls := &relay.Controllers{New: func(stream string) *relay.Controller {
+		return &relay.Controller{
+			Stream:            stream,
+			Gate:              func() (bool, string) { return mon.GateStream(stream == relay.DefaultStream) },
+			Activate:          func() error { return liveControl("activate", stream) },
+			Deactivate:        func() error { return liveControl("deactivate", stream) },
+			IngestLive:        func() bool { return rly.IngestLive(stream) },
+			WaitIngest:        func(ctx context.Context) bool { return rly.WaitIngest(ctx, stream) },
+			ActivationTimeout: cfg.LiveActivationTimeout,
+			IdleTimeout:       cfg.LiveIdleTimeout,
+			Metrics:           metrics,
+		}
+	}}
+	rly.SetViewerCountHook(ctrls.ViewerCountChanged)
 
 	headers := auth.Headers{
 		User: cfg.AuthUserHeader, Email: cfg.AuthEmailHeader, Groups: cfg.AuthGroupsHeader,
@@ -116,13 +115,13 @@ func main() {
 			"identity", cfg.DevIdentity)
 	}
 	public := &server.Public{
-		Auth:       headers,
-		Supervisor: sup,
-		Storage:    store,
-		Health:     mon,
-		Relay:      rly,
-		Controller: ctrl,
-		StaticDir:  cfg.StaticDir,
+		Auth:        headers,
+		Supervisor:  sup,
+		Storage:     store,
+		Health:      mon,
+		Relay:       rly,
+		Controllers: ctrls,
+		StaticDir:   cfg.StaticDir,
 	}
 	ingest := &server.Ingest{Storage: store, Relay: rly}
 

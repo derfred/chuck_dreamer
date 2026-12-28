@@ -42,8 +42,9 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fessel_schemas import ModeTriplet
+from fessel_schemas import DEFAULT_LIVE_STREAM, ModeTriplet
 
 from .platform import BitrateStyle, EncoderProfile, encoder_profile
 
@@ -263,6 +264,84 @@ def whip_sender_chain(*, whip_endpoint: str) -> str:
   # congestion control internally. Feeding it application/x-rtp fails to link
   # at parse time ("could not link rtph264pay to live_whip").
   return f'queue ! whipclientsink name={WHIP_SINK_NAME} signaller::whip-endpoint="{whip_endpoint}"'
+
+
+# --- the arm's cameras (chuckd) ----------------------------------------------
+# chuckd, on the computer at the arm, serves every image of each of its cameras
+# as MJPEG (`GET /ui/camera/<name>/stream`, multipart/x-mixed-replace). The Pi
+# pulls it over the LAN, encodes it like its own live view and sends it to the
+# relay as one more WHIP stream (`?stream=arm-<name>`). Not a branch of the
+# capture pipeline: a pipeline of its own per camera, built while somebody
+# watches. chuckd ends a stream when its camera has no recent image; that EOS
+# is a dropped session, which the live state machine re-attaches with backoff.
+
+# How long souphttpsrc waits on chuckd (seconds). chuckd sends every image as
+# it comes, so a few seconds of silence means it, or the LAN, is gone.
+ARM_HTTP_TIMEOUT_S = 5
+
+
+def arm_encoder_name(stream: str) -> str:
+  """Element name of an arm stream's encoder (for force-key-unit on attach)."""
+  return f"{stream}_enc"
+
+
+def arm_whip_sink_name(stream: str) -> str:
+  return f"{stream}_whip"
+
+
+def chuckd_stream_url(base_url: str, camera: str) -> str:
+  """chuckd's MJPEG stream of camera `camera` (its name, without `camera/`)."""
+  return f"{base_url.rstrip('/')}/ui/camera/{camera}/stream"
+
+
+def whip_endpoint_for_stream(endpoint: str, stream: str) -> str:
+  """The relay's WHIP ingest URL for `stream`: `endpoint?stream=<stream>`.
+
+  The Pi's own camera (`pi`) keeps the bare endpoint, as before there were
+  several streams.
+  """
+  if stream == DEFAULT_LIVE_STREAM:
+    return endpoint
+  parts = urlsplit(endpoint)
+  query = [(k, v) for k, v in parse_qsl(parts.query) if k != "stream"] + [("stream", stream)]
+  return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def build_arm_camera_launch(
+  *,
+  stream: str,
+  url: str,
+  whip_endpoint: str,
+  resolution: str,
+  fps: int,
+  bitrate_bps: int,
+  allow_software_encoder: bool = False,
+) -> str:
+  """A whole pipeline: chuckd's MJPEG stream -> H.264 -> the relay's WHIP ingest.
+
+  The encode is the live branch's (constrained-baseline, ~1s GOP, see
+  live_warm_branch), at the arm cameras' own profile. `do-timestamp` stamps
+  each image as it arrives, so videorate can hold the fixed live rate however
+  fast chuckd's camera runs. whipclientsink takes the encoded stream as the
+  Pi's live sender does (whip_sender_chain).
+  """
+  prof = encoder_profile(allow_software=allow_software_encoder)
+  width, height = _wh(resolution)
+  encoder = _encoder_chain(
+    prof,
+    bitrate_bps,
+    max(1, fps),
+    name=arm_encoder_name(stream),
+    h264_profile="constrained-baseline",
+  )
+  return (
+    f'souphttpsrc location="{url}" is-live=true do-timestamp=true timeout={ARM_HTTP_TIMEOUT_S} '
+    f"! multipartdemux single-stream=true ! image/jpeg ! jpegdec ! videoconvert ! "
+    f"videoscale ! videorate ! "
+    f"video/x-raw,width={width},height={height},framerate={fps}/1,format=I420 ! "
+    f"{encoder} ! queue ! "
+    f'whipclientsink name={arm_whip_sink_name(stream)} signaller::whip-endpoint="{whip_endpoint}"'
+  )
 
 
 def build_capture_launch(

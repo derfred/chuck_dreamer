@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -44,6 +44,8 @@ pub struct Camera {
     modality: String,
     cfg: config::Camera,
     latest: Mutex<Latest>,
+    /// Told of every new frame.
+    fresh: Condvar,
 }
 
 #[derive(Default)]
@@ -132,6 +134,7 @@ impl Camera {
             modality: format!("camera/{name}"),
             cfg,
             latest: Mutex::default(),
+            fresh: Condvar::new(),
         });
         let (tell, first) = sync_channel(1);
         let weak = Arc::downgrade(&camera);
@@ -163,6 +166,32 @@ impl Camera {
         let latest = self.latest();
         let frame = latest.frame.as_ref()?;
         (frame.age(now) <= self.cfg.stale_after_s).then(|| Arc::clone(frame))
+    }
+
+    /// The first frame after `seen`, or the latest if nothing was seen,
+    /// waiting for it. `None` once there is no frame recent enough to pass for
+    /// the present: `seen` has grown too old, or nothing came in that time.
+    pub fn next_frame(&self, seen: Option<&Arc<Frame>>) -> Option<Arc<Frame>> {
+        let stale = self.cfg.stale_after_s;
+        let deadline = seen.map_or_else(clock::monotonic, |f| f.at) + stale;
+        let mut latest = self.latest();
+        loop {
+            let now = clock::monotonic();
+            if let Some(frame) = &latest.frame
+                && seen.is_none_or(|seen| !Arc::ptr_eq(frame, seen))
+                && frame.age(now) <= stale
+            {
+                return Some(Arc::clone(frame));
+            }
+            let left = deadline - now;
+            if left <= 0.0 {
+                return None;
+            }
+            let wait = self
+                .fresh
+                .wait_timeout(latest, Duration::from_secs_f64(left));
+            latest = wait.unwrap_or_else(PoisonError::into_inner).0;
+        }
     }
 
     /// Why there is no frame, if there is none.
@@ -211,6 +240,7 @@ impl Camera {
                     jpeg,
                     sent: OnceLock::new(),
                 }));
+                self.fresh.notify_all();
                 true
             }
             Err(e) => {

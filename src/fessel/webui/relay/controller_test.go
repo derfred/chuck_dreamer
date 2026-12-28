@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -156,5 +157,49 @@ func TestControllerRepeatedZeroDoesNotStackTimers(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	if _, d := f.counts(); d != 1 {
 		t.Fatalf("deactivates: %d (timers stacked?)", d)
+	}
+}
+
+// TestEachStreamIdlesOutOnItsOwn: the last viewer of the arm's camera leaving
+// deactivates the arm's stream, not the Pi's, which still has viewers.
+func TestEachStreamIdlesOutOnItsOwn(t *testing.T) {
+	lifecycles := map[string]*fakeLifecycle{}
+	cs := &Controllers{New: func(stream string) *Controller {
+		f := &fakeLifecycle{}
+		lifecycles[stream] = f
+		return &Controller{
+			Stream:      stream,
+			Activate:    f.activate,
+			Deactivate:  f.deactivate,
+			IngestLive:  f.ingestLive,
+			WaitIngest:  f.waitIngest,
+			IdleTimeout: 10 * time.Millisecond,
+		}
+	}}
+	pi, _ := cs.For("pi")
+	again, _ := cs.For("pi")
+	if pi != again {
+		t.Fatal("a stream has one controller")
+	}
+	cs.ViewerCountChanged("pi", 1)
+	cs.ViewerCountChanged("arm-front", 1)
+	cs.ViewerCountChanged("arm-front", 0)
+	time.Sleep(50 * time.Millisecond)
+	deactivated := func(stream string) int {
+		f := lifecycles[stream]
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.deactivates
+	}
+	if deactivated("arm-front") != 1 || deactivated("pi") != 0 {
+		t.Fatalf("deactivated arm=%d pi=%d", deactivated("arm-front"), deactivated("pi"))
+	}
+	for i := len(lifecycles); i < MaxStreams; i++ {
+		if _, err := cs.For(fmt.Sprintf("arm-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := cs.For("arm-one-too-many"); err != ErrTooManyStreams {
+		t.Fatalf("err %v", err)
 	}
 }

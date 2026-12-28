@@ -2,10 +2,15 @@
 //
 // Ingest: the Pi's whipclientsink POSTs a WHIP offer to /whip/ingest on the
 // tailnet-only listener; Pion terminates the session and, on OnTrack, copies
-// incoming RTP into a single PERMANENT shared TrackLocalStaticRTP. Viewer: a
-// browser POSTs a WHEP offer to /whep behind oauth2-proxy; the shared track is
-// added to a per-viewer PeerConnection. Single active ingest, fan-out to N
-// viewers.
+// incoming RTP into the stream's PERMANENT shared TrackLocalStaticRTP. Viewer:
+// a browser POSTs a WHEP offer to /whep behind oauth2-proxy; the stream's track
+// is added to a per-viewer PeerConnection.
+//
+// There are several streams, each named (?stream=): `pi`, the Pi's own camera,
+// and `arm-<name>`, the arm's cameras, which the Pi pulls from chuckd and sends
+// the same way. Each stream has a single active ingest and fans out to N
+// viewers, independently of the others. A request that names no stream is for
+// `pi`, as before there were several.
 //
 // Two separate webrtc.APIs because the two legs have different reachability
 // (§5.1): the ingest plane advertises the pod's tailnet address (the
@@ -15,11 +20,13 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,24 +83,50 @@ type ICEConfig struct {
 }
 
 type viewer struct {
-	pc *webrtc.PeerConnection
+	pc     *webrtc.PeerConnection
+	stream *stream
 }
 
-type Relay struct {
-	mu         sync.RWMutex
+// DefaultStream is the stream of a request that names none: the Pi's own camera.
+const DefaultStream = "pi"
+
+// MaxStreams bounds how many streams the relay (and the controllers) keep.
+const MaxStreams = 32
+
+// ErrTooManyStreams: a stream beyond MaxStreams was asked for.
+var ErrTooManyStreams = errors.New("too many live streams")
+
+// streamRE matches fessel_schemas.LIVE_STREAM_PATTERN.
+var streamRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// ValidStream reports whether name is a well-formed stream id; whether the Pi
+// sends such a stream is for supervisor to say, on activation.
+func ValidStream(name string) bool { return streamRE.MatchString(name) }
+
+// stream is one live stream's ingest and viewers. Guarded by Relay.mu.
+type stream struct {
+	name       string
 	ingestPC   *webrtc.PeerConnection
 	ingestSSRC uint32
+	ingestID   int64
 	live       bool
 	liveWait   []chan struct{}
 
 	viewers map[int64]*viewer
 
-	// track is PERMANENT: created once at startup and never swapped. Every
+	// track is PERMANENT: created with the stream and never swapped. Every
 	// ingest OnTrack writes its RTP into this same track, so viewers stay bound
 	// across Pi reconnects — a viewer's PeerConnection survives the Pi dropping
 	// and coming back. A fresh track per ingest would silently orphan every
 	// already-connected viewer.
 	track *webrtc.TrackLocalStaticRTP
+}
+
+type Relay struct {
+	mu      sync.RWMutex
+	streams map[string]*stream
+	// Of every viewer of every stream, by session id (for DELETE /whep/{id}).
+	viewers map[int64]*viewer
 
 	sessions atomic.Int64
 
@@ -104,9 +137,9 @@ type Relay struct {
 
 	metrics *Metrics
 
-	// onViewerCount is invoked (outside the lock) whenever the viewer count
-	// changes; the activation controller hooks the idle-timeout logic here.
-	onViewerCount atomic.Pointer[func(count int)]
+	// onViewerCount is invoked (outside the lock) whenever a stream's viewer
+	// count changes; the activation controllers hook the idle timeout here.
+	onViewerCount atomic.Pointer[func(stream string, count int)]
 }
 
 func New(ingestICE, viewerICE ICEConfig, metrics *Metrics) (*Relay, error) {
@@ -118,27 +151,55 @@ func New(ingestICE, viewerICE ICEConfig, metrics *Metrics) (*Relay, error) {
 	if err != nil {
 		return nil, fmt.Errorf("viewer api: %w", err)
 	}
-	track, err := webrtc.NewTrackLocalStaticRTP(h264Codec.RTPCodecCapability, "video", "fessel")
-	if err != nil {
-		return nil, fmt.Errorf("shared track: %w", err)
-	}
 	if metrics == nil {
 		metrics = NopMetrics()
 	}
-	return &Relay{
+	r := &Relay{
 		ingestAPI:  ingestAPI,
 		viewerAPI:  viewerAPI,
 		ingestConf: pcConfig(ingestICE),
 		viewerConf: pcConfig(viewerICE),
-		track:      track,
+		streams:    map[string]*stream{},
 		viewers:    map[int64]*viewer{},
 		metrics:    metrics,
-	}, nil
+	}
+	// The Pi's own stream is always there.
+	r.mu.Lock()
+	_, err = r.streamLocked(DefaultStream)
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
-// SetViewerCountHook registers the callback the controller uses for the idle
+// streamLocked returns the named stream, making it on first use. Caller must
+// hold r.mu for writing.
+func (r *Relay) streamLocked(name string) (*stream, error) {
+	if s, ok := r.streams[name]; ok {
+		return s, nil
+	}
+	if len(r.streams) >= MaxStreams {
+		return nil, ErrTooManyStreams
+	}
+	track, err := webrtc.NewTrackLocalStaticRTP(h264Codec.RTPCodecCapability, "video", "fessel-"+name)
+	if err != nil {
+		return nil, fmt.Errorf("shared track of %s: %w", name, err)
+	}
+	s := &stream{name: name, track: track, viewers: map[int64]*viewer{}}
+	r.streams[name] = s
+	return s, nil
+}
+
+func (r *Relay) stream(name string) (*stream, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.streamLocked(name)
+}
+
+// SetViewerCountHook registers the callback the controllers use for the idle
 // timeout. Must be set before serving.
-func (r *Relay) SetViewerCountHook(fn func(count int)) { r.onViewerCount.Store(&fn) }
+func (r *Relay) SetViewerCountHook(fn func(stream string, count int)) { r.onViewerCount.Store(&fn) }
 
 func buildAPI(c ICEConfig) (*webrtc.API, error) {
 	var mux ice.UDPMux
@@ -203,29 +264,57 @@ func newAPI(se webrtc.SettingEngine) (*webrtc.API, error) {
 
 // --- observability ------------------------------------------------------------
 
-func (r *Relay) IngestLive() bool {
+// IngestLive reports whether the named stream's ingest is live.
+func (r *Relay) IngestLive(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.live
+	s, ok := r.streams[name]
+	return ok && s.live
 }
 
-func (r *Relay) ViewerCount() int {
+// ViewerCount is the number of viewers of the named stream.
+func (r *Relay) ViewerCount(name string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if s, ok := r.streams[name]; ok {
+		return len(s.viewers)
+	}
+	return 0
+}
+
+// TotalViewers is the number of viewers of all streams.
+func (r *Relay) TotalViewers() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.viewers)
 }
 
-// WaitIngest blocks until the ingest is live or ctx is done; reports whether
-// the ingest became live. This is what lets the /whep handler block until the
-// WHIP ingest is established or live_activation_timeout expires (§2.3).
-func (r *Relay) WaitIngest(ctx context.Context) bool {
+// Status is the health monitor's view of the relay: whether the Pi's own
+// camera is live, and how many watch anything.
+func (r *Relay) Status() Status { return Status{r} }
+
+type Status struct{ r *Relay }
+
+func (s Status) IngestLive() bool { return s.r.IngestLive(DefaultStream) }
+func (s Status) ViewerCount() int { return s.r.TotalViewers() }
+
+// WaitIngest blocks until the named stream's ingest is live or ctx is done;
+// reports whether it became live. This is what lets the /whep handler block
+// until the WHIP ingest is established or live_activation_timeout expires
+// (§2.3).
+func (r *Relay) WaitIngest(ctx context.Context, name string) bool {
 	r.mu.Lock()
-	if r.live {
+	s, err := r.streamLocked(name)
+	if err != nil {
+		r.mu.Unlock()
+		return false
+	}
+	if s.live {
 		r.mu.Unlock()
 		return true
 	}
 	ch := make(chan struct{})
-	r.liveWait = append(r.liveWait, ch)
+	s.liveWait = append(s.liveWait, ch)
 	r.mu.Unlock()
 	select {
 	case <-ch:
@@ -235,35 +324,40 @@ func (r *Relay) WaitIngest(ctx context.Context) bool {
 	}
 }
 
-// setLive updates liveness and wakes WaitIngest callers on a rising edge.
-// Caller must hold r.mu.
-func (r *Relay) setLiveLocked(live bool) {
-	r.live = live
-	r.metrics.SetIngestLive(live)
+// setLiveLocked updates a stream's liveness and wakes WaitIngest callers on a
+// rising edge. Caller must hold r.mu.
+func (r *Relay) setLiveLocked(s *stream, live bool) {
+	s.live = live
+	if s.name == DefaultStream {
+		r.metrics.SetIngestLive(live)
+	}
 	if live {
-		for _, ch := range r.liveWait {
+		for _, ch := range s.liveWait {
 			close(ch)
 		}
-		r.liveWait = nil
+		s.liveWait = nil
 	}
 }
 
-func (r *Relay) notifyViewerCount() {
-	count := r.ViewerCount()
-	r.metrics.SetViewers(count)
+func (r *Relay) notifyViewerCount(name string) {
+	r.metrics.SetViewers(r.TotalViewers())
 	if fn := r.onViewerCount.Load(); fn != nil {
-		(*fn)(count)
+		(*fn)(name, r.ViewerCount(name))
 	}
 }
 
 // --- ingest ---------------------------------------------------------------------
 
-// HandleIngestOffer terminates an ingest WHIP session: it answers the SDP
-// offer and wires OnTrack into the permanent shared track. Returns the SDP
-// answer and a session id for the WHIP Location header.
-func (r *Relay) HandleIngestOffer(offer, peer string) (answer string, id int64, err error) {
+// HandleIngestOffer terminates an ingest WHIP session of the named stream: it
+// answers the SDP offer and wires OnTrack into the stream's permanent shared
+// track. Returns the SDP answer and a session id for the WHIP Location header.
+func (r *Relay) HandleIngestOffer(name, offer, peer string) (answer string, id int64, err error) {
+	s, err := r.stream(name)
+	if err != nil {
+		return "", 0, err
+	}
 	id = r.sessions.Add(1)
-	l := slog.With("dir", "ingest", "session", id, "peer", peer)
+	l := slog.With("dir", "ingest", "stream", name, "session", id, "peer", peer)
 	l.Info("WHIP offer received", "bytes", len(offer))
 
 	pc, err := r.ingestAPI.NewPeerConnection(r.ingestConf)
@@ -279,7 +373,7 @@ func (r *Relay) HandleIngestOffer(offer, peer string) (answer string, id int64, 
 		return "", 0, fmt.Errorf("transceiver: %w", err)
 	}
 
-	r.attachIngest(pc, l)
+	r.attachIngest(s, id, pc, l)
 
 	answer, err = setRemoteAndAnswer(pc, offer)
 	if err != nil {
@@ -291,31 +385,48 @@ func (r *Relay) HandleIngestOffer(offer, peer string) (answer string, id int64, 
 	return answer, id, nil
 }
 
-// CloseIngest is the WHIP teardown (DELETE). Single-stream: closing the
+// CloseIngest is the WHIP teardown (DELETE) of the named stream: closing its
 // current ingest is enough.
-func (r *Relay) CloseIngest() {
+func (r *Relay) CloseIngest(name string) {
 	r.mu.Lock()
-	if r.ingestPC != nil {
-		_ = r.ingestPC.Close()
-		r.ingestPC = nil
-		r.setLiveLocked(false)
+	defer r.mu.Unlock()
+	if s, ok := r.streams[name]; ok {
+		r.closeIngestLocked(s)
 	}
-	r.mu.Unlock()
 }
 
-// attachIngest wires an ingest PeerConnection (from either the WHIP server or
-// the WHEP-pull client) to the shared track: OnTrack copies RTP into the
-// permanent track and logs a throughput heartbeat; the connection-state
-// handler clears liveness on drop. It also registers pc as the current
-// ingest, closing any prior one (single-stream).
-func (r *Relay) attachIngest(pc *webrtc.PeerConnection, l *slog.Logger) {
+// CloseIngestSession is the WHIP teardown of the session the Pi was given in
+// its Location header; a session that is no longer current is gone already.
+func (r *Relay) CloseIngestSession(id int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.streams {
+		if s.ingestPC != nil && s.ingestID == id {
+			r.closeIngestLocked(s)
+		}
+	}
+}
+
+func (r *Relay) closeIngestLocked(s *stream) {
+	if s.ingestPC != nil {
+		_ = s.ingestPC.Close()
+		s.ingestPC = nil
+		r.setLiveLocked(s, false)
+	}
+}
+
+// attachIngest wires an ingest PeerConnection to its stream's shared track:
+// OnTrack copies RTP into the permanent track and logs a throughput heartbeat;
+// the connection-state handler clears liveness on drop. It also registers pc
+// as the stream's current ingest, closing any prior one (one per stream).
+func (r *Relay) attachIngest(s *stream, id int64, pc *webrtc.PeerConnection, l *slog.Logger) {
 	pc.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		l.Info("ingest track started", "codec", remote.Codec().MimeType,
 			"ssrc", uint32(remote.SSRC()), "pt", remote.PayloadType())
 
 		r.mu.Lock()
-		r.ingestSSRC = uint32(remote.SSRC())
-		r.setLiveLocked(true)
+		s.ingestSSRC = uint32(remote.SSRC())
+		r.setLiveLocked(s, true)
 		r.mu.Unlock()
 
 		// Drain RTCP on the receiver so interceptors keep working, and send a
@@ -336,8 +447,8 @@ func (r *Relay) attachIngest(pc *webrtc.PeerConnection, l *slog.Logger) {
 			if readErr != nil {
 				l.Info("ingest track ended", "err", readErr, "packets", pkts, "bytes", bytes)
 				r.mu.Lock()
-				if r.ingestPC == pc {
-					r.setLiveLocked(false)
+				if s.ingestPC == pc {
+					r.setLiveLocked(s, false)
 				}
 				r.mu.Unlock()
 				return
@@ -350,32 +461,33 @@ func (r *Relay) attachIngest(pc *webrtc.PeerConnection, l *slog.Logger) {
 				l.Info("ingest media", "kbps", int(float64(bytes)*8/1000/secs), "pps", int(float64(pkts)/secs))
 				pkts, bytes, lastLog = 0, 0, now
 			}
-			if _, writeErr := r.track.Write(buf[:n]); writeErr != nil && writeErr != io.ErrClosedPipe {
+			if _, writeErr := s.track.Write(buf[:n]); writeErr != nil && writeErr != io.ErrClosedPipe {
 				l.Error("shared track write", "err", writeErr)
 				return
 			}
 		}
 	})
 
-	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		l.Info("ingest connection state", "state", s.String())
-		if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
+	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		l.Info("ingest connection state", "state", st.String())
+		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
 			r.mu.Lock()
-			if r.ingestPC == pc {
-				r.ingestPC = nil
-				r.setLiveLocked(false)
+			if s.ingestPC == pc {
+				s.ingestPC = nil
+				r.setLiveLocked(s, false)
 			}
 			r.mu.Unlock()
 		}
 	})
 
-	// Replace any prior ingest (single-stream assumption).
+	// Replace any prior ingest of this stream (one per stream).
 	r.mu.Lock()
-	if r.ingestPC != nil {
-		l.Warn("replacing existing ingest (single-stream)")
-		_ = r.ingestPC.Close()
+	if s.ingestPC != nil {
+		l.Warn("replacing existing ingest of the stream")
+		_ = s.ingestPC.Close()
 	}
-	r.ingestPC = pc
+	s.ingestPC = pc
+	s.ingestID = id
 	r.mu.Unlock()
 }
 
@@ -399,12 +511,16 @@ func (r *Relay) drainAndKeepAlive(pc *webrtc.PeerConnection, receiver *webrtc.RT
 	}
 }
 
-// RequestKeyframe asks the current ingest to produce a fresh keyframe (called
-// on viewer join so a late viewer doesn't wait for the next natural IDR; §4.2
-// "PLI on viewer-join").
-func (r *Relay) RequestKeyframe() {
+// RequestKeyframe asks the named stream's ingest to produce a fresh keyframe
+// (called on viewer join so a late viewer doesn't wait for the next natural
+// IDR; §4.2 "PLI on viewer-join").
+func (r *Relay) RequestKeyframe(name string) {
 	r.mu.RLock()
-	pc, ssrc := r.ingestPC, r.ingestSSRC
+	var pc *webrtc.PeerConnection
+	var ssrc uint32
+	if s, ok := r.streams[name]; ok {
+		pc, ssrc = s.ingestPC, s.ingestSSRC
+	}
 	r.mu.RUnlock()
 	if pc == nil {
 		return
@@ -416,15 +532,19 @@ func (r *Relay) RequestKeyframe() {
 
 // --- viewers --------------------------------------------------------------------
 
-// HandleViewerOffer serves a viewer: it adds the permanent shared track to a
-// new per-viewer PeerConnection and answers the browser's offer. The caller
-// (server) has already run the health gate + activation; by the time this is
-// called the ingest is expected live, but a viewer connecting before ingest is
-// harmless — the track is permanent.
-func (r *Relay) HandleViewerOffer(offer, peer string) (answer string, id int64, err error) {
+// HandleViewerOffer serves a viewer of the named stream: it adds the stream's
+// permanent shared track to a new per-viewer PeerConnection and answers the
+// browser's offer. The caller (server) has already run the health gate +
+// activation; by the time this is called the ingest is expected live, but a
+// viewer connecting before ingest is harmless — the track is permanent.
+func (r *Relay) HandleViewerOffer(name, offer, peer string) (answer string, id int64, err error) {
+	s, err := r.stream(name)
+	if err != nil {
+		return "", 0, err
+	}
 	id = r.sessions.Add(1)
-	l := slog.With("dir", "viewer", "session", id, "peer", peer)
-	l.Info("WHEP offer received", "bytes", len(offer), "ingest_live", r.IngestLive())
+	l := slog.With("dir", "viewer", "stream", name, "session", id, "peer", peer)
+	l.Info("WHEP offer received", "bytes", len(offer), "ingest_live", r.IngestLive(name))
 
 	pc, err := r.viewerAPI.NewPeerConnection(r.viewerConf)
 	if err != nil {
@@ -432,7 +552,7 @@ func (r *Relay) HandleViewerOffer(offer, peer string) (answer string, id int64, 
 	}
 	logCandidates(l, pc)
 
-	rtpSender, err := pc.AddTrack(r.track)
+	rtpSender, err := pc.AddTrack(s.track)
 	if err != nil {
 		_ = pc.Close()
 		return "", 0, fmt.Errorf("add track: %w", err)
@@ -447,15 +567,15 @@ func (r *Relay) HandleViewerOffer(offer, peer string) (answer string, id int64, 
 			}
 			for _, p := range pkts {
 				if _, ok := p.(*rtcp.PictureLossIndication); ok {
-					r.RequestKeyframe()
+					r.RequestKeyframe(name)
 				}
 			}
 		}
 	}()
 
-	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		l.Info("viewer connection state", "state", s.String())
-		if s == webrtc.PeerConnectionStateFailed || s == webrtc.PeerConnectionStateClosed {
+	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		l.Info("viewer connection state", "state", st.String())
+		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
 			r.removeViewer(id, pc)
 		}
 	})
@@ -466,20 +586,22 @@ func (r *Relay) HandleViewerOffer(offer, peer string) (answer string, id int64, 
 		return "", 0, fmt.Errorf("negotiate: %w", err)
 	}
 
+	v := &viewer{pc: pc, stream: s}
 	r.mu.Lock()
-	r.viewers[id] = &viewer{pc: pc}
+	r.viewers[id] = v
+	s.viewers[id] = v
 	r.mu.Unlock()
 	r.metrics.ViewerSessionStarted()
-	r.notifyViewerCount()
+	r.notifyViewerCount(name)
 
 	// Kick a keyframe so the viewer paints immediately.
-	r.RequestKeyframe()
+	r.RequestKeyframe(name)
 	l.Info("WHEP answered")
 	return answer, id, nil
 }
 
 // CloseViewer is the WHEP DELETE teardown for a well-behaved client; PC state
-// changes cover misbehaving ones.
+// changes cover misbehaving ones. Session ids are unique across streams.
 func (r *Relay) CloseViewer(id int64) {
 	r.mu.Lock()
 	v, ok := r.viewers[id]
@@ -498,9 +620,10 @@ func (r *Relay) removeViewer(id int64, pc *webrtc.PeerConnection) {
 		return
 	}
 	delete(r.viewers, id)
+	delete(v.stream.viewers, id)
 	r.mu.Unlock()
 	_ = pc.Close()
-	r.notifyViewerCount()
+	r.notifyViewerCount(v.stream.name)
 }
 
 // --- helpers --------------------------------------------------------------------

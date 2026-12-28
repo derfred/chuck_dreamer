@@ -44,9 +44,18 @@ export interface WhepSession {
 // is never reused (F2.4). `onSignaling` (optional) fires just before the POST
 // goes out, so the state machine can flip Requesting ("Connecting…") →
 // Signaling ("Establishing connection…") exactly when the blocking wait starts.
+// The live stream of a request that names none: the Pi's own camera. The
+// arm's cameras are `arm-<name>` (see StateResponse.live_streams).
+export const DEFAULT_STREAM = "pi";
+
+export function whepUrl(stream: string = DEFAULT_STREAM): string {
+  return stream === DEFAULT_STREAM ? "/whep" : `/whep?stream=${encodeURIComponent(stream)}`;
+}
+
 export async function startWhep(
   video: HTMLVideoElement,
   onSignaling?: () => void,
+  stream: string = DEFAULT_STREAM,
 ): Promise<WhepSession> {
   const pc = new RTCPeerConnection();
   // We are a receiver only.
@@ -77,7 +86,7 @@ export async function startWhep(
   onSignaling?.();
   let res: Response;
   try {
-    res = await fetch("/whep", {
+    res = await fetch(whepUrl(stream), {
       method: "POST",
       headers: { "Content-Type": "application/sdp" },
       body: offer.sdp ?? "",

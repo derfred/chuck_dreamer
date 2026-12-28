@@ -31,6 +31,7 @@ export function Monitor() {
         <MonitorVideo
           recording={monitorState.state?.recording}
           backlog={monitorState.state?.upload_backlog}
+          streams={monitorState.state?.live_streams}
         />
         <div>
           <Dashboard embedded injectedState={monitorState} />

@@ -22,6 +22,7 @@ import (
 
 	"github.com/derfred/fessel/webui/internal/storage"
 	"github.com/derfred/fessel/webui/internal/version"
+	"github.com/derfred/fessel/webui/relay"
 )
 
 // maxSnapshotBytes bounds the freeze-frame PUT body (a downscaled single JPEG
@@ -46,8 +47,22 @@ const maxSnapshotAge = time.Hour
 
 // IngestRelay is the slice of the relay the WHIP endpoints use.
 type IngestRelay interface {
-	HandleIngestOffer(offer, peer string) (answer string, id int64, err error)
-	CloseIngest()
+	HandleIngestOffer(stream, offer, peer string) (answer string, id int64, err error)
+	CloseIngest(stream string)
+	CloseIngestSession(id int64)
+}
+
+// ingestStream is the live stream a WHIP request names (?stream=), the Pi's
+// own camera without one; "" if the name is malformed.
+func ingestStream(r *http.Request) string {
+	stream := r.URL.Query().Get("stream")
+	if stream == "" {
+		return relay.DefaultStream
+	}
+	if !relay.ValidStream(stream) {
+		return ""
+	}
+	return stream
 }
 
 type Ingest struct {
@@ -129,10 +144,16 @@ func (in *Ingest) Handler() http.Handler {
 
 	// Live WHIP ingest from the Pi (tailnet, not browser-facing, not behind
 	// oauth2-proxy). Trust is by network position: the Pi dials the tsnet
-	// sidecar's tailnet address, which terminates here.
+	// sidecar's tailnet address, which terminates here. `?stream=` names the
+	// live stream: the Pi's own camera without it, `arm-<name>` for the arm's.
 	mux.HandleFunc("POST /whip/ingest", func(w http.ResponseWriter, r *http.Request) {
 		if in.Relay == nil {
 			writeDetail(w, http.StatusServiceUnavailable, "relay disabled")
+			return
+		}
+		stream := ingestStream(r)
+		if stream == "" {
+			writeDetail(w, http.StatusBadRequest, "malformed live stream id")
 			return
 		}
 		offer, err := io.ReadAll(r.Body)
@@ -140,7 +161,7 @@ func (in *Ingest) Handler() http.Handler {
 			writeDetail(w, http.StatusBadRequest, "missing SDP offer")
 			return
 		}
-		answer, id, err := in.Relay.HandleIngestOffer(string(offer), r.RemoteAddr)
+		answer, id, err := in.Relay.HandleIngestOffer(stream, string(offer), r.RemoteAddr)
 		if err != nil {
 			writeDetail(w, http.StatusInternalServerError, err.Error())
 			return
@@ -151,16 +172,21 @@ func (in *Ingest) Handler() http.Handler {
 		_, _ = io.WriteString(w, answer)
 	})
 
-	// WHIP teardown. Single-stream: closing the current ingest is enough; the
-	// id is accepted for spec compliance but ignored.
-	closeIngest := func(w http.ResponseWriter, r *http.Request) {
-		if in.Relay != nil {
-			in.Relay.CloseIngest()
+	// WHIP teardown: of the session in the Location header the Pi was given,
+	// or of the named stream's current ingest.
+	mux.HandleFunc("DELETE /whip/ingest", func(w http.ResponseWriter, r *http.Request) {
+		if stream := ingestStream(r); in.Relay != nil && stream != "" {
+			in.Relay.CloseIngest(stream)
 		}
 		w.WriteHeader(http.StatusOK)
-	}
-	mux.HandleFunc("DELETE /whip/ingest", closeIngest)
-	mux.HandleFunc("DELETE /whip/ingest/{id}", closeIngest)
+	})
+	mux.HandleFunc("DELETE /whip/ingest/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var id int64
+		if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err == nil && in.Relay != nil {
+			in.Relay.CloseIngestSession(id)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 
 	return mux
 }

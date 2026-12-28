@@ -324,3 +324,51 @@ def test_capture_launch_without_audio_omits_audio_chain():
   assert "tee_live" in without  # the video branches are untouched
   with_audio = build_capture_launch(include_audio=True, **kwargs)
   assert "tee_a" in with_audio
+
+
+# --- the arm's cameras (chuckd) ----------------------------------------------
+
+
+def test_chuckd_stream_url_names_the_camera():
+  from video.pipeline import chuckd_stream_url
+
+  assert chuckd_stream_url("http://192.168.1.40:8080", "front") == (
+    "http://192.168.1.40:8080/ui/camera/front/stream"
+  )
+  assert chuckd_stream_url("http://jetson:8080/", "wrist") == "http://jetson:8080/ui/camera/wrist/stream"
+
+
+def test_each_stream_has_its_whip_endpoint():
+  from video.pipeline import whip_endpoint_for_stream
+
+  base = "http://webui:8001/whip/ingest"
+  # The Pi's own camera keeps the endpoint it always had.
+  assert whip_endpoint_for_stream(base, "pi") == base
+  assert whip_endpoint_for_stream(base, "arm-front") == base + "?stream=arm-front"
+  assert whip_endpoint_for_stream(base + "?x=1&stream=old", "arm-front") == base + "?x=1&stream=arm-front"
+
+
+def test_an_arm_camera_is_pulled_encoded_and_sent():
+  from video.pipeline import build_arm_camera_launch
+
+  launch = build_arm_camera_launch(
+    stream="arm-front",
+    url="http://jetson:8080/ui/camera/front/stream",
+    whip_endpoint="http://webui:8001/whip/ingest?stream=arm-front",
+    resolution="640x480",
+    fps=10,
+    bitrate_bps=800_000,
+    allow_software_encoder=True,
+  )
+  # A whole pipeline, from chuckd's MJPEG to the relay.
+  assert launch.startswith('souphttpsrc location="http://jetson:8080/ui/camera/front/stream" is-live=true ')
+  assert "do-timestamp=true" in launch
+  assert "! multipartdemux single-stream=true ! image/jpeg ! jpegdec !" in launch
+  assert "video/x-raw,width=640,height=480,framerate=10/1,format=I420" in launch
+  # Encoded like the live branch: its own named encoder, ~1s GOP, baseline.
+  assert "name=arm-front_enc" in launch and "key-int-max=10" in launch and "bitrate=800 " in launch
+  assert "profile=(string)constrained-baseline" in launch
+  assert launch.endswith(
+    'whipclientsink name=arm-front_whip signaller::whip-endpoint="http://webui:8001/whip/ingest?stream=arm-front"'
+  )
+  assert "rtph264pay" not in launch and "v4l2src" not in launch

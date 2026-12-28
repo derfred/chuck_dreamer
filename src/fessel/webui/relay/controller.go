@@ -12,7 +12,8 @@
 //     activation timeout stays the authoritative check.
 //
 // The controller is pure lifecycle logic over small function seams so it is
-// unit-testable without Pion or a supervisor.
+// unit-testable without Pion or a supervisor. There is one per live stream
+// (Controllers): each stream is activated, and idles out, on its own.
 package relay
 
 import (
@@ -42,6 +43,8 @@ type ActivationFailedError struct{ Detail string }
 func (e *ActivationFailedError) Error() string { return "live activation failed: " + e.Detail }
 
 type Controller struct {
+	// Stream is the live stream this controller activates (for its logs).
+	Stream string
 	// Gate is the cached-health fast-reject (health.Monitor.GateLiveView).
 	Gate func() (ok bool, reason string)
 	// Activate/Deactivate call supervisor's /control/live/* endpoints; the
@@ -81,7 +84,7 @@ func (c *Controller) ViewerJoining(ctx context.Context) error {
 	}
 
 	// First viewer with no live ingest: drive the Pi to attach its sender.
-	slog.Info("live activation: first viewer, activating Pi sender")
+	slog.Info("live activation: first viewer, activating Pi sender", "stream", c.Stream)
 	if err := c.Activate(); err != nil {
 		c.metrics().ActivationOutcome("activate_failed")
 		return &ActivationFailedError{Detail: err.Error()}
@@ -110,17 +113,17 @@ func (c *Controller) ViewerCountChanged(count int) {
 	if c.idleTimer != nil {
 		return // already pending
 	}
-	slog.Info("live teardown: no viewers, starting idle timeout", "idle_timeout", c.IdleTimeout.String())
+	slog.Info("live teardown: no viewers, starting idle timeout", "stream", c.Stream, "idle_timeout", c.IdleTimeout.String())
 	c.idleTimer = time.AfterFunc(c.IdleTimeout, func() {
 		c.mu.Lock()
 		c.idleTimer = nil
 		c.mu.Unlock()
-		slog.Info("live teardown: idle timeout expired, deactivating Pi sender")
+		slog.Info("live teardown: idle timeout expired, deactivating Pi sender", "stream", c.Stream)
 		if err := c.Deactivate(); err != nil {
 			// Deactivate failure is not fatal: the Pi-side state machine also
 			// recovers on the next activate, and a dangling sender only costs
 			// uplink bandwidth until then.
-			slog.Warn("live deactivate failed", "err", err)
+			slog.Warn("live deactivate failed", "stream", c.Stream, "err", err)
 		}
 	})
 }
@@ -131,7 +134,40 @@ func (c *Controller) cancelIdleTimer() {
 	if c.idleTimer != nil {
 		c.idleTimer.Stop()
 		c.idleTimer = nil
-		slog.Info("live teardown cancelled: viewer arrived within idle window")
+		slog.Info("live teardown cancelled: viewer arrived within idle window", "stream", c.Stream)
+	}
+}
+
+// Controllers holds one Controller per live stream, made by New on first use.
+type Controllers struct {
+	New func(stream string) *Controller
+
+	mu sync.Mutex
+	m  map[string]*Controller
+}
+
+// For returns the stream's controller; ErrTooManyStreams beyond MaxStreams.
+func (cs *Controllers) For(stream string) (*Controller, error) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if c, ok := cs.m[stream]; ok {
+		return c, nil
+	}
+	if len(cs.m) >= MaxStreams {
+		return nil, ErrTooManyStreams
+	}
+	if cs.m == nil {
+		cs.m = map[string]*Controller{}
+	}
+	c := cs.New(stream)
+	cs.m[stream] = c
+	return c, nil
+}
+
+// ViewerCountChanged is the relay's viewer-count hook for all streams.
+func (cs *Controllers) ViewerCountChanged(stream string, count int) {
+	if c, err := cs.For(stream); err == nil {
+		c.ViewerCountChanged(count)
 	}
 }
 

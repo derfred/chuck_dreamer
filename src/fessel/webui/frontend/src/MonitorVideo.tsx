@@ -15,6 +15,11 @@
 // active at all. It defaults to OFF (0 bandwidth): the operator turns it on
 // deliberately, and it tears itself down on tab-hide (useLiveSession) and on
 // navigate-away (unmount).
+//
+// There may be several cameras to watch: the Pi's own, and the arm's, which
+// chuckd serves and the Pi sends on (StateResponse.live_streams). With more
+// than one, a picker in the bar chooses which one the stream shows. The
+// freeze-frame snapshot is the Pi camera's, so it is shown for that one only.
 
 import { useEffect, useRef, useState } from "react";
 import type { StateResponse } from "../../shared/schemas";
@@ -22,6 +27,7 @@ import { AuthError, fetchSnapshotMeta, reauthenticate } from "./api";
 import { config } from "./config";
 import { RecordingControls } from "./RecordingControls";
 import { useLiveSession } from "./useLiveSession";
+import { DEFAULT_STREAM } from "./whep";
 
 const SPINNER: Partial<Record<string, string>> = {
   Requesting: "Connecting…",
@@ -29,16 +35,35 @@ const SPINNER: Partial<Record<string, string>> = {
   WaitingForVideo: "Waiting for video…",
 };
 
+interface StreamChoice {
+  id: string;
+  label: string;
+}
+
+// The streams there are, the Pi's own first. Until supervisor says (an older
+// Pi, or before video has announced them), just the Pi's own.
+export function streamChoices(streams?: StateResponse["live_streams"]): StreamChoice[] {
+  const named = Object.entries(streams ?? {}).map(([id, s]) => ({ id, label: s.label }));
+  const pi = named.find((c) => c.id === DEFAULT_STREAM) ?? { id: DEFAULT_STREAM, label: "Pi camera" };
+  return [pi, ...named.filter((c) => c.id !== DEFAULT_STREAM)];
+}
+
 export function MonitorVideo({
   recording,
   backlog,
+  streams,
 }: {
   recording?: StateResponse["recording"];
   backlog?: StateResponse["upload_backlog"];
+  streams?: StateResponse["live_streams"];
 } = {}) {
   // Default OFF: opening Monitor must not open a stream. The operator turns the
   // live view on when they want it (and pays the bandwidth then, not before).
   const [streamOn, setStreamOn] = useState(false);
+  const [picked, setPicked] = useState<string>(DEFAULT_STREAM);
+  const choices = streamChoices(streams);
+  // A stream that is no longer there falls back to the Pi's own.
+  const stream = choices.some((c) => c.id === picked) ? picked : DEFAULT_STREAM;
   return (
     <div style={{ border: "1px solid #dde3e6", borderRadius: 14, overflow: "hidden", background: "#fff" }}>
       <div
@@ -52,9 +77,14 @@ export function MonitorVideo({
         }}
       >
         <StreamToggle on={streamOn} onChange={setStreamOn} />
+        {choices.length > 1 && <StreamPicker choices={choices} value={stream} onChange={setPicked} />}
         <RecordingControls recording={recording} backlog={backlog} />
       </div>
-      {streamOn ? <LiveStage /> : <StreamOffStage onTurnOn={() => setStreamOn(true)} />}
+      {streamOn ? (
+        <LiveStage stream={stream} />
+      ) : (
+        <StreamOffStage stream={stream} onTurnOn={() => setStreamOn(true)} />
+      )}
     </div>
   );
 }
@@ -76,6 +106,37 @@ function StreamToggle({ on, onChange }: { on: boolean; onChange: (on: boolean) =
     >
       <SegButton label="Stream On" mode="on" active={on} onClick={() => onChange(true)} />
       <SegButton label="Stream Off" mode="off" active={!on} onClick={() => onChange(false)} />
+    </div>
+  );
+}
+
+// Which camera the stream shows; a neutral control (choosing costs nothing,
+// only Stream On does).
+function StreamPicker({
+  choices,
+  value,
+  onChange,
+}: {
+  choices: StreamChoice[];
+  value: string;
+  onChange: (stream: string) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Camera"
+      style={{
+        display: "inline-flex",
+        flexWrap: "wrap",
+        background: "#eef1f3",
+        borderRadius: 10,
+        padding: 3,
+        border: "1px solid #dde3e6",
+      }}
+    >
+      {choices.map((c) => (
+        <SegButton key={c.id} label={c.label} mode="off" active={c.id === value} onClick={() => onChange(c.id)} />
+      ))}
     </div>
   );
 }
@@ -203,8 +264,10 @@ function useSnapshotMeta() {
   return { meta, ageMs, stale };
 }
 
-function StreamOffStage({ onTurnOn }: { onTurnOn: () => void }) {
-  const { meta, ageMs, stale } = useSnapshotMeta();
+function StreamOffStage({ stream, onTurnOn }: { stream: string; onTurnOn: () => void }) {
+  const { meta: piMeta, ageMs, stale } = useSnapshotMeta();
+  // The snapshot is the Pi camera's: not a picture of another one.
+  const meta = stream === DEFAULT_STREAM ? piMeta : null;
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
   return (
@@ -359,11 +422,12 @@ function SnapshotLightbox({
 
 // --- live stage (WebRTC) -----------------------------------------------------
 
-function LiveStage() {
+function LiveStage({ stream }: { stream: string }) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const session = useLiveSession(videoRef);
+  const session = useLiveSession(videoRef, stream);
   const { state, detail, attempt } = session;
-  const { meta, ageMs, stale } = useSnapshotMeta();
+  const { meta: piMeta, ageMs, stale } = useSnapshotMeta();
+  const meta = stream === DEFAULT_STREAM ? piMeta : null;
 
   // Start the WebRTC session as soon as the stream is turned on (mounted). Stop
   // it on unmount (toggled off / left Monitor) — useLiveSession's unmount effect

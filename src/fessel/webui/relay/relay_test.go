@@ -2,6 +2,8 @@ package relay
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +24,8 @@ func newLoopbackRelay(t *testing.T) *Relay {
 }
 
 // dialIngest stands in for the Pi's whipclientsink: a sendonly PC publishing
-// an H.264 track through HandleIngestOffer.
-func dialIngest(t *testing.T, r *Relay) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticSample) {
+// an H.264 track of the stream through HandleIngestOffer.
+func dialIngest(t *testing.T, r *Relay, stream string) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticSample, int64) {
 	t.Helper()
 	pc, err := webrtc.NewPeerConnection(stunConfig)
 	if err != nil {
@@ -47,18 +49,32 @@ func dialIngest(t *testing.T, r *Relay) (*webrtc.PeerConnection, *webrtc.TrackLo
 	}
 	<-gather
 
-	answer, _, err := r.HandleIngestOffer(pc.LocalDescription().SDP, "test-pi")
+	answer, id, err := r.HandleIngestOffer(stream, pc.LocalDescription().SDP, "test-pi")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
 		t.Fatal(err)
 	}
-	return pc, track
+	return pc, track, id
 }
 
-// dialViewer stands in for the browser's WHEP client.
-func dialViewer(t *testing.T, r *Relay) (*webrtc.PeerConnection, chan struct{}, int64) {
+// feed writes samples into an ingest track until stop is closed.
+func feed(track *webrtc.TrackLocalStaticSample, stop chan struct{}) {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_ = track.WriteSample(media.Sample{Data: []byte{0x65, 0x01, 0x02, 0x03}, Duration: 20 * time.Millisecond})
+		}
+	}
+}
+
+// dialViewer stands in for the browser's WHEP client of the stream.
+func dialViewer(t *testing.T, r *Relay, stream string) (*webrtc.PeerConnection, chan struct{}, int64) {
 	t.Helper()
 	pc, err := webrtc.NewPeerConnection(stunConfig)
 	if err != nil {
@@ -85,7 +101,7 @@ func dialViewer(t *testing.T, r *Relay) (*webrtc.PeerConnection, chan struct{}, 
 	}
 	<-gather
 
-	answer, id, err := r.HandleViewerOffer(pc.LocalDescription().SDP, "test-browser")
+	answer, id, err := r.HandleViewerOffer(stream, pc.LocalDescription().SDP, "test-browser")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +117,7 @@ func dialViewer(t *testing.T, r *Relay) (*webrtc.PeerConnection, chan struct{}, 
 func TestRelayEndToEnd(t *testing.T) {
 	r := newLoopbackRelay(t)
 
-	ingestPC, track := dialIngest(t, r)
+	ingestPC, track, _ := dialIngest(t, r, DefaultStream)
 	defer ingestPC.Close()
 
 	// Feed samples until the ingest goes live (OnTrack fires on first packet).
@@ -123,17 +139,17 @@ func TestRelayEndToEnd(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if !r.WaitIngest(ctx) {
+	if !r.WaitIngest(ctx, DefaultStream) {
 		t.Fatal("ingest never went live")
 	}
-	if !r.IngestLive() {
+	if !r.IngestLive(DefaultStream) || !r.Status().IngestLive() {
 		t.Fatal("IngestLive false after WaitIngest")
 	}
 
-	viewerPC, gotMedia, id := dialViewer(t, r)
+	viewerPC, gotMedia, id := dialViewer(t, r, DefaultStream)
 	defer viewerPC.Close()
-	if r.ViewerCount() != 1 {
-		t.Fatalf("viewer count %d", r.ViewerCount())
+	if r.ViewerCount(DefaultStream) != 1 || r.Status().ViewerCount() != 1 {
+		t.Fatalf("viewer count %d", r.ViewerCount(DefaultStream))
 	}
 
 	select {
@@ -146,20 +162,24 @@ func TestRelayEndToEnd(t *testing.T) {
 	// well-behaved WHEP DELETE path).
 	r.CloseViewer(id)
 	deadline := time.Now().Add(5 * time.Second)
-	for r.ViewerCount() != 0 && time.Now().Before(deadline) {
+	for r.ViewerCount(DefaultStream) != 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if r.ViewerCount() != 0 {
-		t.Fatalf("viewer count %d after close", r.ViewerCount())
+	if r.ViewerCount(DefaultStream) != 0 {
+		t.Fatalf("viewer count %d after close", r.ViewerCount(DefaultStream))
 	}
 }
 
 func TestViewerCountHookFires(t *testing.T) {
 	r := newLoopbackRelay(t)
 	counts := make(chan int, 8)
-	r.SetViewerCountHook(func(c int) { counts <- c })
+	r.SetViewerCountHook(func(stream string, c int) {
+		if stream == "arm-front" {
+			counts <- c
+		}
+	})
 
-	ingestPC, track := dialIngest(t, r)
+	ingestPC, track, _ := dialIngest(t, r, "arm-front")
 	defer ingestPC.Close()
 	stop := make(chan struct{})
 	defer close(stop)
@@ -176,7 +196,7 @@ func TestViewerCountHookFires(t *testing.T) {
 		}
 	}()
 
-	viewerPC, _, id := dialViewer(t, r)
+	viewerPC, _, id := dialViewer(t, r, "arm-front")
 	defer viewerPC.Close()
 
 	select {
@@ -203,7 +223,7 @@ func TestWaitIngestTimesOutWithoutIngest(t *testing.T) {
 	r := newLoopbackRelay(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if r.WaitIngest(ctx) {
+	if r.WaitIngest(ctx, DefaultStream) {
 		t.Fatal("WaitIngest reported live with no ingest")
 	}
 }
@@ -238,7 +258,7 @@ func TestViewerAnswerAdvertisesConfiguredCandidates(t *testing.T) {
 	}
 	<-gather
 
-	answer, id, err := r.HandleViewerOffer(pc.LocalDescription().SDP, "test")
+	answer, id, err := r.HandleViewerOffer(DefaultStream, pc.LocalDescription().SDP, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +279,77 @@ func TestViewerAnswerAdvertisesConfiguredCandidates(t *testing.T) {
 		}
 		if !strings.Contains(line, " 39877 typ") {
 			t.Fatalf("candidate not on the mux port: %s", line)
+		}
+	}
+}
+
+// TestStreamsAreIndependent: the arm's camera is a stream of its own, with its
+// own ingest and viewers; the Pi's own stream is neither live with it nor
+// closed with it.
+func TestStreamsAreIndependent(t *testing.T) {
+	r := newLoopbackRelay(t)
+	armPC, armTrack, armSession := dialIngest(t, r, "arm-front")
+	defer armPC.Close()
+	stop := make(chan struct{})
+	defer close(stop)
+	go feed(armTrack, stop)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !r.WaitIngest(ctx, "arm-front") {
+		t.Fatal("the arm's ingest never went live")
+	}
+	if r.IngestLive(DefaultStream) || r.Status().IngestLive() {
+		t.Fatal("the Pi's stream is live with the arm's")
+	}
+
+	armViewer, armMedia, _ := dialViewer(t, r, "arm-front")
+	defer armViewer.Close()
+	piViewer, piMedia, _ := dialViewer(t, r, DefaultStream)
+	defer piViewer.Close()
+	select {
+	case <-armMedia:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the arm's viewer received no media")
+	}
+	select {
+	case <-piMedia:
+		t.Fatal("the Pi's viewer received the arm's media")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if r.ViewerCount("arm-front") != 1 || r.ViewerCount(DefaultStream) != 1 || r.TotalViewers() != 2 {
+		t.Fatalf("viewers %d/%d/%d", r.ViewerCount("arm-front"), r.ViewerCount(DefaultStream), r.TotalViewers())
+	}
+
+	// The WHIP DELETE of the arm's session ends the arm's ingest only.
+	r.CloseIngestSession(armSession + 1000)
+	if !r.IngestLive("arm-front") {
+		t.Fatal("another session's DELETE closed the arm's ingest")
+	}
+	r.CloseIngestSession(armSession)
+	if r.IngestLive("arm-front") {
+		t.Fatal("the arm's ingest is live after its DELETE")
+	}
+}
+
+func TestStreamsAreBounded(t *testing.T) {
+	r := newLoopbackRelay(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 1; i < MaxStreams; i++ { // the Pi's own is there from the start
+		r.WaitIngest(ctx, fmt.Sprintf("arm-%d", i))
+	}
+	if _, _, err := r.HandleViewerOffer("arm-one-too-many", "v=0", "test"); !errors.Is(err, ErrTooManyStreams) {
+		t.Fatalf("err %v", err)
+	}
+	for _, name := range []string{"pi", "arm-front", "arm-wrist_cam"} {
+		if !ValidStream(name) {
+			t.Fatalf("%q is a stream", name)
+		}
+	}
+	for _, name := range []string{"", "Arm", "arm/front", "-x", strings.Repeat("a", 33)} {
+		if ValidStream(name) {
+			t.Fatalf("%q is no stream", name)
 		}
 	}
 }

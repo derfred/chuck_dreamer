@@ -50,6 +50,9 @@ class Generator:
       return title
     if schema.get("type") == "array":
       return "[]" + self.field_type(schema.get("items", {}), owner, field)
+    if schema.get("type") == "object" and isinstance(schema.get("additionalProperties"), dict):
+      # dict[str, X]: a JSON object keyed by name (e.g. live streams by id).
+      return "map[string]" + self.field_type(schema["additionalProperties"], owner, field)
     if schema.get("type") == "object" and "properties" in schema:
       title = schema.get("title") or f"{owner}{go_name(field)}"
       self.emit_struct(title, schema)
@@ -89,6 +92,11 @@ class Generator:
         sub = variants[0]
         pointer = True
       t = self.field_type(sub, title, name)
+      if t.startswith("map[") and name not in required:
+        # An optional map is left out while empty: a nil map would marshal to
+        # null, which the field's schema (an object, defaulting to {}) refuses.
+        fields.append(f'  {go_name(name)} {t} `json:"{name},omitempty"`')
+        continue
       star = "*" if pointer else ""
       fields.append(f'  {go_name(name)} {star}{t} `json:"{name}"`')
     body = "\n".join(fields) if fields else ""

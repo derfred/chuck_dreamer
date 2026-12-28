@@ -64,3 +64,10 @@ def test_slice5_vision_audio_topics():
   assert topics.QOS_VISION_EVENT == 1
   assert topics.QOS_AUDIO_EVENT == 1
   assert topics.QOS_ANOMALY_RECORDING == 1
+
+
+def test_each_live_stream_retains_its_state_on_its_own_topic():
+  # The Pi's own camera keeps the topic it always had.
+  assert topics.live_state_topic("pi") == topics.STATE_LIVE
+  assert topics.live_state_topic("arm-front") == "arm/video/state/live/arm-front"
+  assert topics.STATE_LIVE_STREAMS == "arm/video/state/live/+"
