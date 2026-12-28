@@ -122,7 +122,7 @@ def test_only_those_with_the_token_have_buttons(rig, web):
 
 def test_without_a_token_there_are_no_buttons(make_rig, web):
   rig = make_rig(http={"listen": f"127.0.0.1:{web.port}"})
-  assert web.ask("GET", "/healthz") == (200, {"status": "ok"})
+  assert web.ask("GET", "/healthz") == (200, {"status": "ok", "version": "dev"})
   assert web.press("stop")[0] == 403
   assert rig.operator.status()["estop"] is None
 

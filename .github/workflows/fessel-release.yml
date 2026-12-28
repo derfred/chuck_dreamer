@@ -3,13 +3,15 @@
 #   - Pi dpkg (fessel-monitor_*.deb) -> added to the SIGNED apt repo on the
 #     gh-pages branch (https://derfred.github.io/chuck_dreamer); the Pi
 #     installs/upgrades via apt. See src/fessel/pi/deploy/apt/README.md.
+#   - chuckd dpkg (chuckd_*.deb, arm64 + amd64) -> the same apt repo, for the
+#     computer at the arm. See rust/README.md.
 #
 # Triggered by a git tag (vX.Y.Z) or manually.
 #
 # The SINGLE SOURCE OF TRUTH for the release version is
 # src/fessel/schemas/pyproject.toml. The dpkg version, the webui image tag,
-# and the runtime /healthz stamp all derive from it, so the Pi package and
-# the cluster image of a release always share one version. To cut a release,
+# and the runtime /healthz stamp all derive from it, so the Pi package, the
+# chuckd package and the cluster image of a release always share one version. To cut a release,
 # bump that pyproject version (and tag `v<version>` to match). There is no
 # separate version input or image-tag knob — decoupling them is how the two
 # halves of a release drift out of sync.
@@ -155,8 +157,14 @@ jobs:
           path: src/fessel/dist/*.deb
           if-no-files-found: error
 
+  chuckd-dpkg:
+    needs: setup
+    uses: ./.github/workflows/chuckd-dpkg.yml
+    with:
+      version: ${{ needs.setup.outputs.version }}
+
   publish-apt-repo:
-    needs: [setup, pi-dpkg]
+    needs: [setup, pi-dpkg, chuckd-dpkg]
     runs-on: ubuntu-latest
     # Serialize with fessel-gst-plugins-rs.yml's publish job: both append to
     # the gh-pages apt repo, and a concurrent push would race.
@@ -170,10 +178,11 @@ jobs:
         with:
           ref: gh-pages
           path: gh-pages
-      - name: Download the built .deb
+      - name: Download the built .debs
         uses: actions/download-artifact@v8
         with:
-          name: fessel-monitor-dpkg
+          pattern: "*-dpkg*"
+          merge-multiple: true
           path: deb
       - name: Install apt-utils (apt-ftparchive) + gnupg
         run: sudo apt-get update && sudo apt-get install -y apt-utils gnupg
@@ -195,6 +204,6 @@ jobs:
           git config user.name "fessel-ci"
           git config user.email "fessel-ci@users.noreply.github.com"
           git add -A
-          git commit -m "apt repo (${{ needs.setup.outputs.apt_component }}): fessel-monitor ${{ needs.setup.outputs.version }}" || {
+          git commit -m "apt repo (${{ needs.setup.outputs.apt_component }}): fessel-monitor, chuckd ${{ needs.setup.outputs.version }}" || {
             echo "nothing to commit"; exit 0; }
           git push

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Recordings in /var/lib/chuckd stay, also when purged.
+set -e
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi

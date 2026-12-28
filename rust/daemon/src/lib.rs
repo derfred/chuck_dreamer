@@ -15,3 +15,10 @@ pub mod recording;
 pub mod server;
 pub mod session;
 pub mod simulator;
+
+/// That of the fessel release this is part of, as `deploy/dpkg/build-dpkg.sh`
+/// sets it.
+pub const VERSION: &str = match option_env!("CHUCKD_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};

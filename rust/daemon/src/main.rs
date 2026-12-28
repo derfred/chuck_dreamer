@@ -16,10 +16,14 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [arg] = &args[..] else {
         eprintln!(
-            "usage: chuckd CONFIG.toml\n       chuckd --cameras    (on macOS: list the webcams)"
+            "usage: chuckd CONFIG.toml\n       chuckd --version\n       chuckd --cameras    (on macOS: list the webcams)"
         );
         return ExitCode::from(2);
     };
+    if arg == "--version" {
+        println!("chuckd {}", chuckd::VERSION);
+        return ExitCode::SUCCESS;
+    }
     let done = if arg == "--cameras" {
         list_cameras()
     } else {
@@ -91,7 +95,7 @@ fn run(config: &Path) -> Result<(), Error> {
     let backend = arm::open(&hardware.arm)?;
     let about = BTreeMap::from([
         (CONFIG.into(), cfg.text.clone()),
-        ("daemon_version".into(), env!("CARGO_PKG_VERSION").into()),
+        ("daemon_version".into(), chuckd::VERSION.into()),
     ]);
     let recorder = Recorder::new(Log::start()?, cfg.recording.dir.clone(), about);
     let daemon = Daemon::start(cfg, backend, table, cameras, leader, recorder)?;
