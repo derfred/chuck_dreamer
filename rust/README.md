@@ -127,7 +127,13 @@ uv run python examples/go_to_pose.py 0 -0.6 0.6 1.2 0 0.3 --duration 10 --no-log
   moves nothing. A policy may refuse a profile, but cannot choose one: that is for
   the script and `--safety`. `python -m chuck_dreamer.daemon info` shows what the
   daemon offers.
-- The recording has the script and its command line.
+- The recording has the script and its command line, and what
+  `run(..., metadata={"checkpoint": ...})` or `survey.run` adds.
+- In `act`, `obs.log(cost=1.2, plan=points, phase="approach")` records numbers,
+  arrays and strings as `metrics/<name>`, at the time of the observation. They are
+  sent after the action, and what cannot be sent costs a warning, not the run.
+- Messages through Python's `logging`, from INFO up, are recorded as `policy/log`,
+  and so is the error that a policy ends with.
 
 ## From another computer
 

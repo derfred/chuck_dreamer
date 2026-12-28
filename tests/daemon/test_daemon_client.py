@@ -76,6 +76,23 @@ def test_a_policy_drives_the_arm_to_its_target(sock):
       arm.observe()
 
 
+def test_a_line_of_text_needs_a_level_and_a_past(sock):
+  with Daemon(sock) as daemon, daemon.session("test", rate_hz=10) as arm:
+    obs = arm.observe()
+    arm.record(obs, {}, [{"level": "warn", "text": "hm", "age_s": 0.5}])
+    for line in ({"level": "loud", "text": "hm"}, {"level": "info", "text": "hm", "age_s": -1.0}):
+      with pytest.raises(DaemonError) as e:
+        arm.record(obs, {}, [line])
+      assert e.value.code == "bad_request"
+
+
+@pytest.mark.parametrize("given, sent", [("int32", "i64"), ("uint16", "i64"), ("float16", "f32"), ("uint8", "u8"), ("bool", "bool")])
+def test_arrays_are_sent_as_a_type_that_holds_them(given, sent):
+  message = protocol.encode_array(np.ones(3, given))
+  assert message["dtype"] == sent
+  np.testing.assert_array_equal(protocol.decode_array(message), np.ones(3))
+
+
 def test_errors_have_codes_and_leave_the_connection_usable(sock):
   with Daemon(sock) as daemon, Daemon(sock) as other:
     with pytest.raises(DaemonError, match="careful") as e:

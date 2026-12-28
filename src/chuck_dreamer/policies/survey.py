@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Self
@@ -328,12 +329,14 @@ class Survey:
     rate_hz: float = 10.0,
     duration_s: float | None = None,
     record: bool = True,
+    metadata: Mapping[str, Any] | None = None,
   ) -> None:
     """Run ``policy`` on the daemon's arm with what was chosen, until it is done or Ctrl-C.
 
     ``--rate``, ``--duration`` and ``--no-log`` win over what is given here.
     ``name`` is what operators see, and how its recordings start; by default
     that of the class. ``duration_s``: by default the policy's own, or for ever.
+    ``metadata`` are facts about this run for the recording, such as the checkpoint.
     """
     logging.basicConfig(level=logging.INFO)
     plan = self.plan(policy)
@@ -344,8 +347,9 @@ class Survey:
     either = lambda option, given: given if self._option(option) is None else self._option(option)     # noqa: E731
     name   = name or snake_case(type(policy).__name__)
     record = record and not self._option("no_log")
+    about  = {**recording_metadata(), **{key: str(value) for key, value in (metadata or {}).items()}}
     Drive(policy, plan, rate_hz=either("rate", rate_hz), name=name, duration_s=either("duration", duration_s),
-          recording={"prefix": name, "metadata": recording_metadata()} if record else False).run(self.daemon)
+          recording={"prefix": name, "metadata": about} if record else False).run(self.daemon)
 
   def _option(self, name: str) -> Any:
     return getattr(self.args, name, None)
@@ -369,12 +373,14 @@ def run(
   perception: tuple[PerceptionModule, ...] | list[PerceptionModule] = (),
   leader: LeaderReader | None = None,
   record: bool = True,
+  metadata: Mapping[str, Any] | None = None,
   args: argparse.Namespace | None = None,
 ) -> None:
   """Run ``policy`` on the daemon's arm, with what it ``requires`` and ``prefers``.
 
   For scripts that need to choose nothing more; the command line wins over what
   is given here, and what cannot be had ends the script with the reason.
+  ``metadata`` are facts about this run for the recording, such as the checkpoint.
   """
   with Survey(args) as survey:
     survey.use_perception(*perception)
@@ -384,4 +390,4 @@ def run(
       survey.require_profile(safety)
     if camera is not None:
       survey.use_camera(camera)
-    survey.run(policy, name=name, rate_hz=rate_hz, duration_s=duration_s, record=record)
+    survey.run(policy, name=name, rate_hz=rate_hz, duration_s=duration_s, record=record, metadata=metadata)

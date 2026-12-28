@@ -31,6 +31,7 @@ import numpy as np
 from ..daemon.client import ActResult, Arm, Daemon, Observation
 from ..daemon.protocol import SOCKET
 from ..policy import Action, ActionSpaceError, Policy
+from .journal import Journal
 from .modalities import EE, IMAGE, JOINTS, LEADER_QPOS, PROPRIO, Q_MEAS, RuntimeObservation, T
 from .perception import PerceptionPipeline
 from .teleop import LeaderReader, LeaderState
@@ -95,9 +96,10 @@ class Drive:
                         profile=plan.profile.name, recording=self.recording) as arm:
       if arm.recording:
         logger.info("the daemon records this as %s", arm.recording)
-      self._steps(arm, translate, leader)
+      with Journal(arm) as journal:
+        self._steps(arm, translate, leader, journal)
 
-  def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None) -> None:
+  def _steps(self, arm: Arm, translate: Translation, leader: LeaderReader | None, journal: Journal) -> None:
     pipeline = PerceptionPipeline(list(self.plan.perception))
     pipeline.reset()
     self.policy.reset(arm.home_q)
@@ -119,11 +121,13 @@ class Drive:
         if not blind:
           logger.warning("waiting for %s", ", ".join(sorted(gone & set(translate.wanted) or gone)))
         blind = True
+        journal.send(obs, {})
         continue
       blind = False
       data = pipeline.run(data, t=t)
-      action = self.policy.act(RuntimeObservation(
-        t=t, q_meas=obs["joints"], leader_qpos=None if state is None else state.q, modalities=data, leader=state))
+      given  = RuntimeObservation(
+        t=t, q_meas=obs["joints"], leader_qpos=None if state is None else state.q, modalities=data, leader=state)
+      action = self.policy.act(given)
       jaw    = jaw if action.jaw is None else action.jaw
       result = send(arm, obs, action, jaw)
       if not result.accepted:
@@ -132,8 +136,7 @@ class Drive:
           logger.warning("%d actions refused so far, the last as %s: is the policy too slow for %g Hz?",
                          refused, result.reason, self.rate_hz)
       made = {name: value for name, value in data.items() if name not in seen}
-      if made and arm.recording:
-        arm.log(obs, **made)
+      journal.send(obs, {**made, **given.metrics})
 
 
 def _leader_state(leader: LeaderReader | None, obs: Observation) -> LeaderState | None:

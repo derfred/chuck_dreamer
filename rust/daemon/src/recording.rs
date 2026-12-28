@@ -62,7 +62,8 @@ enum Entry {
     Event(Event),
     Observed(Observed),
     Acted(Acted),
-    Log(f64, Log),
+    /// When the observation was made that it is about, and when it came.
+    Log(f64, f64, Log),
     Config(f64, String),
     End,
 }
@@ -205,8 +206,9 @@ impl Recorder {
         config.metadata.insert(CONFIG.into(), text.to_owned());
     }
 
-    pub fn logged(&self, log: Log) {
-        self.push(|| Entry::Log(clock::monotonic(), log));
+    /// `about`: when the observation was made that it is about.
+    pub fn logged(&self, about: f64, log: Log) {
+        self.push(|| Entry::Log(about, clock::monotonic(), log));
     }
 }
 
@@ -374,7 +376,7 @@ impl Writer {
                 }
                 Ok(())
             }
-            Entry::Log(t, log) => self.metrics(t, log),
+            Entry::Log(about, now, log) => self.metrics(about, now, log),
             Entry::Config(t, text) => {
                 self.at(t);
                 self.log(CONFIG, &TextDocument::new(text))
@@ -447,8 +449,13 @@ impl Writer {
         Ok(())
     }
 
-    fn metrics(&self, t_mono: f64, log: Log) -> Written {
-        self.at(t_mono);
+    fn metrics(&self, about: f64, now: f64, log: Log) -> Written {
+        for line in log.lines {
+            self.at(now - line.age_s);
+            let text = TextLog::new(line.text).with_level(line.level.as_str());
+            self.log("policy/log", &text)?;
+        }
+        self.at(about);
         self.stream.set_time_sequence("obs", log.obs as i64);
         for (name, value) in log.scalars {
             self.scalar(&format!("metrics/{name}"), value)?;
